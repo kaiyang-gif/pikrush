@@ -1,4 +1,5 @@
 use crate::bt_engine::BtEngine;
+use crate::hls_engine::{run_hls_download, try_ffmpeg_merge_av};
 use crate::http_engine::{
     build_http_client, build_segments, ensure_unique_file_path, part_path_for, probe_http_target,
     run_http_download, sanitize_filename, HttpRunOutcome, LiveSegmentProgress,
@@ -208,6 +209,13 @@ impl DownloadManager {
                 initial_name
             };
 
+            let headers = req.headers.clone().unwrap_or_default();
+            let audio_url = if !multiple {
+                req.audio_url.clone().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+
             let ts = now_ms();
             let task = DownloadTask {
                 id: Uuid::new_v4().to_string(),
@@ -235,6 +243,8 @@ impl DownloadManager {
                 segments: Vec::new(),
                 files: Vec::new(),
                 info_hash: extract_magnet_info_hash(&raw_line),
+                headers,
+                audio_url,
                 retry_count: 0,
                 max_retries: settings.max_retries,
                 error_message: None,
@@ -335,6 +345,8 @@ impl DownloadManager {
             segments: Vec::new(),
             files: snap.files,
             info_hash: Some(snap.info_hash),
+            headers: HashMap::new(),
+            audio_url: None,
             retry_count: 0,
             max_retries: settings.max_retries,
             error_message: snap.error,
@@ -393,7 +405,7 @@ impl DownloadManager {
         };
 
         match kind {
-            TaskKind::Http => {
+            TaskKind::Http | TaskKind::Hls => {
                 if let Some(rt) = self.http_runtimes.read().await.get(id) {
                     let _ = rt.cancel_tx.send(true);
                 }
@@ -482,7 +494,7 @@ impl DownloadManager {
                         let _ = tokio::fs::remove_file(&task.source).await;
                     }
                 }
-                TaskKind::Http => {
+                TaskKind::Http | TaskKind::Hls => {
                     if let Some(ref fp) = task.file_path {
                         let path = PathBuf::from(fp);
                         let part = part_path_for(&path);
@@ -588,15 +600,125 @@ impl DownloadManager {
             let _ = self.store.upsert_task(&task);
             match task.kind {
                 TaskKind::Http => self.spawn_http_task(task),
+                TaskKind::Hls => self.spawn_hls_task(task),
                 TaskKind::Torrent => self.spawn_torrent_task(task),
             }
         }
+    }
+
+    fn spawn_hls_task(self: &Arc<Self>, task: DownloadTask) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let task_id = task.id.clone();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let progress = Arc::new(LiveSegmentProgress::new(Vec::new(), 0));
+
+            {
+                let mut rts = mgr.http_runtimes.write().await;
+                rts.insert(
+                    task_id.clone(),
+                    ActiveHttpRuntime {
+                        cancel_tx,
+                        progress: progress.clone(),
+                        last_bytes: 0,
+                        last_tick: Instant::now(),
+                        smoothed_speed: 0.0,
+                    },
+                );
+            }
+
+            {
+                let mut map = mgr.tasks.write().await;
+                if let Some(t) = map.get_mut(&task_id) {
+                    t.status = TaskStatus::Downloading;
+                    t.updated_at = now_ms();
+                    let _ = mgr.store.upsert_task(t);
+                } else {
+                    mgr.http_runtimes.write().await.remove(&task_id);
+                    return;
+                }
+            }
+            mgr.emit_snapshot().await;
+
+            let result = run_hls_download(
+                mgr.http_client.clone(),
+                task.source.clone(),
+                PathBuf::from(&task.save_dir),
+                task.name.clone(),
+                task.threads,
+                task.max_retries,
+                task.headers.clone(),
+                progress.clone(),
+                mgr.rate_limiter.clone(),
+                cancel_rx,
+            )
+            .await;
+
+            mgr.http_runtimes.write().await.remove(&task_id);
+
+            match result {
+                Ok(HttpRunOutcome::Completed { file_path, total_bytes }) => {
+                    let final_name = file_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| task.name.clone());
+                    let ts = now_ms();
+                    let updated = {
+                        let mut map = mgr.tasks.write().await;
+                        if let Some(t) = map.get_mut(&task_id) {
+                            t.name = final_name;
+                            t.file_path = Some(file_path.to_string_lossy().to_string());
+                            t.total_bytes = total_bytes;
+                            t.downloaded_bytes = total_bytes;
+                            t.download_speed = 0;
+                            t.eta_seconds = None;
+                            t.status = TaskStatus::Completed;
+                            t.progress = 100.0;
+                            t.completed_at = Some(ts);
+                            t.updated_at = ts;
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = updated {
+                        let _ = mgr.store.upsert_task(&t);
+                    }
+                    mgr.schedule_queued_tasks().await;
+                    mgr.emit_snapshot().await;
+                }
+                Ok(HttpRunOutcome::Paused) => {
+                    let updated = {
+                        let mut map = mgr.tasks.write().await;
+                        if let Some(t) = map.get_mut(&task_id) {
+                            t.download_speed = 0;
+                            t.eta_seconds = None;
+                            t.status = TaskStatus::Paused;
+                            t.updated_at = now_ms();
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = updated {
+                        let _ = mgr.store.upsert_task(&t);
+                    }
+                    mgr.emit_snapshot().await;
+                }
+                Err(e) => {
+                    mgr.handle_task_error(&task_id, format!("HLS 视频下载失败: {e}"))
+                        .await;
+                }
+            }
+        });
     }
 
     fn spawn_http_task(self: &Arc<Self>, task: DownloadTask) {
         let mgr = self.clone();
         tokio::spawn(async move {
             let task_id = task.id.clone();
+            let custom_headers = task.headers.clone();
+            let audio_url = task.audio_url.clone();
             let (cancel_tx, cancel_rx) = watch::channel(false);
 
             // Probe if we don't yet have target file / segments
@@ -612,7 +734,14 @@ impl DownloadManager {
                             task.segments.clone(),
                         )
                     } else {
-                        match probe_http_target(&mgr.http_client, &task.source, Some(&task.name)).await {
+                        match probe_http_target(
+                            &mgr.http_client,
+                            &task.source,
+                            Some(&task.name),
+                            &custom_headers,
+                        )
+                        .await
+                        {
                             Ok(info) => {
                                 let segs = build_segments(info.total_bytes, task.threads, info.supports_range);
                                 (info.final_url, fp, info.total_bytes, info.supports_range, segs)
@@ -630,7 +759,14 @@ impl DownloadManager {
                     } else {
                         Some(task.name.as_str())
                     };
-                    match probe_http_target(&mgr.http_client, &task.source, custom_name).await {
+                    match probe_http_target(
+                        &mgr.http_client,
+                        &task.source,
+                        custom_name,
+                        &custom_headers,
+                    )
+                    .await
+                    {
                         Ok(info) => {
                             let fp = ensure_unique_file_path(Path::new(&task.save_dir), &info.file_name);
                             let segs = build_segments(info.total_bytes, task.threads, info.supports_range);
@@ -671,7 +807,6 @@ impl DownloadManager {
                 let mut map = mgr.tasks.write().await;
                 if let Some(t) = map.get_mut(&task_id) {
                     if t.status == TaskStatus::Paused {
-                        // User paused while probing
                         drop(map);
                         mgr.http_runtimes.write().await.remove(&task_id);
                         return;
@@ -696,13 +831,14 @@ impl DownloadManager {
             let result = run_http_download(
                 mgr.http_client.clone(),
                 final_url,
-                target_path,
+                target_path.clone(),
                 total_bytes,
                 supports_range,
                 task.max_retries,
+                custom_headers.clone(),
                 progress.clone(),
                 mgr.rate_limiter.clone(),
-                cancel_rx,
+                cancel_rx.clone(),
             )
             .await;
 
@@ -713,7 +849,59 @@ impl DownloadManager {
             mgr.http_runtimes.write().await.remove(&task_id);
 
             match result {
-                Ok(HttpRunOutcome::Completed { file_path, total_bytes }) => {
+                Ok(HttpRunOutcome::Completed { file_path, mut total_bytes }) => {
+                    // If a separate DASH audio track was provided (e.g. Bilibili highest quality),
+                    // download audio track and losslessly mux into MP4 via ffmpeg if available.
+                    if let Some(ref a_url) = audio_url {
+                        let audio_tmp = PathBuf::from(&task.save_dir).join(format!(
+                            ".pikrush_audio_{}.m4a",
+                            uuid::Uuid::new_v4().simple()
+                        ));
+                        if let Ok(a_probe) = probe_http_target(
+                            &mgr.http_client,
+                            a_url,
+                            Some("audio.m4a"),
+                            &custom_headers,
+                        )
+                        .await
+                        {
+                            let a_segs = build_segments(a_probe.total_bytes, 4, a_probe.supports_range);
+                            let a_prog = Arc::new(LiveSegmentProgress::new(a_segs, a_probe.total_bytes));
+                            if let Ok(HttpRunOutcome::Completed { file_path: audio_path, .. }) =
+                                run_http_download(
+                                    mgr.http_client.clone(),
+                                    a_probe.final_url,
+                                    audio_tmp,
+                                    a_probe.total_bytes,
+                                    a_probe.supports_range,
+                                    task.max_retries,
+                                    custom_headers.clone(),
+                                    a_prog,
+                                    mgr.rate_limiter.clone(),
+                                    cancel_rx,
+                                )
+                                .await
+                            {
+                                let merged_tmp = PathBuf::from(&task.save_dir).join(format!(
+                                    ".pikrush_merged_{}.mp4",
+                                    uuid::Uuid::new_v4().simple()
+                                ));
+                                if try_ffmpeg_merge_av(&file_path, &audio_path, &merged_tmp).await {
+                                    let _ = tokio::fs::remove_file(&file_path).await;
+                                    let _ = tokio::fs::remove_file(&audio_path).await;
+                                    let _ = tokio::fs::rename(&merged_tmp, &file_path).await;
+                                    if let Ok(meta) = tokio::fs::metadata(&file_path).await {
+                                        total_bytes = meta.len();
+                                    }
+                                } else {
+                                    // Keep clean audio file next to video when ffmpeg isn't installed
+                                    let side_audio = file_path.with_extension("m4a");
+                                    let _ = tokio::fs::rename(&audio_path, &side_audio).await;
+                                }
+                            }
+                        }
+                    }
+
                     info!(task_id = %task_id, file = %file_path.display(), "HTTP download completed");
                     let ts = now_ms();
                     let updated = {
@@ -1092,6 +1280,14 @@ pub fn classify_source(raw: &str) -> Result<(TaskKind, String, String)> {
 
         if path_lower.ends_with(".torrent") {
             return Ok((TaskKind::Torrent, trimmed.to_string(), file_name));
+        }
+        if path_lower.ends_with(".m3u8") || lower.contains(".m3u8?") {
+            let video_name = if file_name.to_ascii_lowercase().ends_with(".m3u8") {
+                format!("{}.mp4", file_name.trim_end_matches(".m3u8"))
+            } else {
+                format!("{file_name}.mp4")
+            };
+            return Ok((TaskKind::Hls, trimmed.to_string(), video_name));
         }
         return Ok((TaskKind::Http, trimmed.to_string(), file_name));
     }

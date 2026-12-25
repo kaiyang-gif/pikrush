@@ -20,18 +20,31 @@ use url::Url;
 
 /// Multi-region Mainline DHT bootstrap routers for fast cold-start routing table discovery.
 const DHT_BOOTSTRAP_NODES: &[&str] = &[
+    "router.bitcomet.com:6881",
     "router.bittorrent.com:6881",
     "router.utorrent.com:6881",
     "dht.transmissionbt.com:6881",
     "dht.libtorrent.org:25401",
     "dht.aelitis.com:6881",
     "router.silotis.us:6881",
+    "router.nuh.dev:6881",
     "dht.anacrolix.link:42069",
 ];
 
 /// Curated built-in fallback public trackers merged automatically in the background
 /// so users NEVER have to manually hunt for or paste tracker lists.
 const BUILTIN_PUBLIC_TRACKERS: &[&str] = &[
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "https://tracker.loligirl.cn:443/announce",
+    "https://tr.burnabyhighstar.com:443/announce",
+    "https://tracker.renfei.net:443/announce",
+    "http://tracker.bt4g.com:2095/announce",
+    "http://tracker.dler.org:6969/announce",
+    "http://tracker.files.fm:6969/announce",
+    "http://tracker.mywaifu.best:6969/announce",
+    "http://open.acgnxtracker.com:80/announce",
+    "http://t.nyaatracker.com:80/announce",
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
@@ -48,14 +61,6 @@ const BUILTIN_PUBLIC_TRACKERS: &[&str] = &[
     "udp://tracker.theoks.net:6969/announce",
     "udp://p4p.arenabg.com:1337/announce",
     "udp://tracker.tryhackx.org:6969/announce",
-    "udp://retracker01-msk-virt.corbina.net:80/announce",
-    "https://tracker.tamersunion.org:443/announce",
-    "https://tracker.gbitt.info:443/announce",
-    "https://tracker.loligirl.cn:443/announce",
-    "http://tracker.bt4g.com:2095/announce",
-    "http://tracker.dler.org:6969/announce",
-    "http://tracker.files.fm:6969/announce",
-    "http://tracker.mywaifu.best:6969/announce",
 ];
 
 /// Mirrors of public live-checked tracker lists fetched silently in the background.

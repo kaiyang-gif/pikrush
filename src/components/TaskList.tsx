@@ -44,6 +44,9 @@ function renderFileIcon(task: DownloadTask) {
   if (task.kind === "torrent") {
     return <Magnet size={20} />;
   }
+  if (task.kind === "hls") {
+    return <Film size={20} />;
+  }
   const lower = task.name.toLowerCase();
   if (/\.(mp4|mkv|avi|mov|webm|flv|ts|m4v)$/.test(lower)) return <Film size={20} />;
   if (/\.(zip|rar|7z|tar|gz|xz|zst|iso|dmg)$/.test(lower)) return <Archive size={20} />;
@@ -139,6 +142,8 @@ export const TaskList: React.FC<TaskListProps> = ({
                         ? task.peers_seen > 0
                           ? `BT/DHT · ${task.peers_live}/${task.peers_seen} 节点`
                           : `BT/DHT · ${task.peers_live} 节点`
+                        : task.kind === "hls"
+                        ? `HLS 最高画质 · ${task.threads} 线程`
                         : task.supports_range && task.segments.length > 1
                         ? `HTTP · ${task.segments.length} 线程分片`
                         : "HTTP 直链"}

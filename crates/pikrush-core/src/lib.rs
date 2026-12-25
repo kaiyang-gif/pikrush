@@ -1,4 +1,5 @@
 pub mod bt_engine;
+pub mod hls_engine;
 pub mod http_engine;
 pub mod manager;
 pub mod model;
@@ -138,6 +139,8 @@ mod tests {
                 file_name: None,
                 threads: Some(8),
                 start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
             })
             .await
             .unwrap();
@@ -278,5 +281,98 @@ mod tests {
 
         // Plain webpage URLs should not trigger false popups
         assert!(extract_clipboard_download_links("https://github.com/tauri-apps/tauri").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_hls_master_highest_resolution_and_anti_403_headers() {
+        let app = Router::new()
+            .route(
+                "/master.m3u8",
+                get(|headers: HeaderMap| async move {
+                    let ua = headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let referer = headers
+                        .get(header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !ua.contains("Mozilla/5.0") || referer != "https://www.douyin.com/" {
+                        return (StatusCode::FORBIDDEN, "403 Forbidden".to_string());
+                    }
+                    let master = "#EXTM3U\n\
+                        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480\n\
+                        low.m3u8\n\
+                        #EXT-X-STREAM-INF:BANDWIDTH=8500000,RESOLUTION=3840x2160\n\
+                        uhd4k.m3u8\n\
+                        #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1920x1080\n\
+                        hd1080.m3u8\n";
+                    (StatusCode::OK, master.to_string())
+                }),
+            )
+            .route(
+                "/uhd4k.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXT-X-ENDLIST\n"
+                }),
+            )
+            .route("/seg0.ts", get(|| async { vec![0x47u8; 4096] }))
+            .route("/seg1.ts", get(|| async { vec![0x48u8; 4096] }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = tmp.path().join("dl").to_string_lossy().to_string();
+        mgr.update_settings(settings).await.unwrap();
+
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("Referer".to_string(), "https://www.douyin.com/".to_string());
+
+        let tasks = mgr
+            .add_tasks(AddTaskRequest {
+                source: format!("http://{addr}/master.m3u8"),
+                save_dir: None,
+                file_name: Some("douyin_4k_demo.mp4".to_string()),
+                threads: Some(4),
+                start_immediately: Some(true),
+                headers: Some(headers),
+                audio_url: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(tasks[0].kind, TaskKind::Hls);
+        let id = tasks[0].id.clone();
+
+        let mut completed = None;
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                completed = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("HLS task failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let done = completed.expect("HLS task did not finish in time");
+        let saved = tokio::fs::read(done.file_path.unwrap()).await.unwrap();
+        assert_eq!(saved.len(), 8192);
+        assert_eq!(&saved[..4096], &[0x47u8; 4096]);
+        assert_eq!(&saved[4096..], &[0x48u8; 4096]);
+
+        mgr.shutdown().await;
     }
 }

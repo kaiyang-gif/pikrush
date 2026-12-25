@@ -1,11 +1,16 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+pub const DEFAULT_BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     Http,
     Torrent,
+    Hls,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +90,12 @@ pub struct DownloadTask {
     pub segments: Vec<SegmentState>,
     pub files: Vec<TorrentFileInfo>,
     pub info_hash: Option<String>,
+    /// Optional HTTP request headers (Referer, Cookie, Origin, User-Agent) captured by browser extension.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Optional separate DASH audio stream URL to merge with video stream.
+    #[serde(default)]
+    pub audio_url: Option<String>,
     pub retry_count: u32,
     pub max_retries: u32,
     pub error_message: Option<String>,
@@ -170,7 +181,7 @@ impl Default for EngineSettings {
             enable_dht: true,
             enable_upnp: true,
             seed_after_complete: false,
-            user_agent: "PikRush/0.1.0 (Rust High-Speed Downloader)".to_string(),
+            user_agent: DEFAULT_BROWSER_USER_AGENT.to_string(),
             clipboard_monitor: true,
             clipboard_auto_popup: true,
             minimize_to_tray_on_close: true,
@@ -188,6 +199,12 @@ pub struct AddTaskRequest {
     pub file_name: Option<String>,
     pub threads: Option<u32>,
     pub start_immediately: Option<bool>,
+    /// Optional per-request HTTP headers (Referer, Cookie, Origin, User-Agent).
+    #[serde(default)]
+    pub headers: Option<HashMap<String, String>>,
+    /// Optional separate audio URL for DASH (e.g. Bilibili / YouTube) highest-quality video+audio merging.
+    #[serde(default)]
+    pub audio_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

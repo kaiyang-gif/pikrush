@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>PikRush 嗅探助手</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="top-bar">
+      <div class="brand">
+        <img src="icons/icon64.png" alt="PikRush" class="logo" />
+        <span class="brand-name">PikRush</span>
+      </div>
+      <div id="bridge-pill" class="bridge-pill offline">
+        <span class="dot"></span>
+        <span id="bridge-text">检测客户端...</span>
+      </div>
+    </header>
+
+    <div id="hero-best-box" class="hero-best" style="display: none">
+      <div class="hero-meta">
+        <span id="hero-badge" class="gold-badge">最高画质</span>
+        <span id="hero-title" class="hero-title"></span>
+      </div>
+      <button id="btn-dl-highest" class="gold-btn">⬇ 一键下载最高画质到 PikRush</button>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="media">
+        视频嗅探 <span id="count-media" class="tab-count">0</span>
+      </button>
+      <button class="tab" data-tab="files">
+        文件 / 磁力 <span id="count-files" class="tab-count">0</span>
+      </button>
+      <button class="tab" data-tab="settings">接管设置</button>
+    </div>
+
+    <main class="body">
+      <section id="pane-media" class="pane active">
+        <div id="media-list" class="list"></div>
+      </section>
+
+      <section id="pane-files" class="pane">
+        <div id="files-list" class="list"></div>
+      </section>
+
+      <section id="pane-settings" class="pane">
+        <div class="setting-item">
+          <div>
+            <strong>自动接管浏览器文件下载</strong>
+            <p>检测到软件/压缩包/大文件下载时自动转交 PikRush 多线程下载</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="opt-auto-intercept" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-item">
+          <div>
+            <strong>网页视频右上角悬浮下载条</strong>
+            <p>在抖音、B站及通用视频播放器右上角显示黑金下载条</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="opt-floating-bar" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-item">
+          <div>
+            <strong>发送任务时自动弹出客户端窗口</strong>
+            <p>关闭后将在后台静默加入下载队列</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="opt-focus-win" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-field">
+          <label for="opt-min-size">自动接管最小体积 (MB)</label>
+          <input id="opt-min-size" type="number" min="1" max="500" value="3" />
+        </div>
+
+        <div class="setting-field">
+          <label for="opt-bridge-url">PikRush 客户端本地接口</label>
+          <input id="opt-bridge-url" type="text" value="http://127.0.0.1:16889" />
+        </div>
+
+        <button id="btn-save-opt" class="gold-btn" style="margin-top: 8px">保存设置</button>
+      </section>
+    </main>
+
+    <div id="toast" class="toast"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

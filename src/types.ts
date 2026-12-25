@@ -1,4 +1,4 @@
-export type TaskKind = "http" | "torrent";
+export type TaskKind = "http" | "torrent" | "hls";
 
 export type TaskStatus =
   | "queued"

@@ -1,9 +1,15 @@
+use axum::extract::State as AxumState;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use pikrush_core::{
     extract_clipboard_download_links, AddTaskRequest, AddTorrentBytesRequest, DownloadManager,
     DownloadTask, EngineSettings, EngineSnapshot, TorrentPreviewRequest, TorrentPreviewResponse,
     UpdateTorrentFilesRequest,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,16 +17,33 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
+
+const EXTENSION_BRIDGE_PORT: u16 = 16889;
 
 struct AppState {
     manager: Arc<DownloadManager>,
+}
+
+#[derive(Clone)]
+struct BridgeState {
+    manager: Arc<DownloadManager>,
+    app: AppHandle,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct ClipboardDetectedPayload {
     links: Vec<String>,
     raw: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeAddTaskRequest {
+    #[serde(flatten)]
+    task: AddTaskRequest,
+    #[serde(default)]
+    focus_window: bool,
 }
 
 #[tauri::command]
@@ -195,6 +218,93 @@ fn format_speed_short(bps: u64) -> String {
     }
 }
 
+/// Built-in localhost RPC bridge (http://127.0.0.1:16889) for the PikRush Chrome/Edge sniffer extension.
+fn spawn_extension_bridge(app: AppHandle, manager: Arc<DownloadManager>) {
+    tauri::async_runtime::spawn(async move {
+        let state = BridgeState { manager, app };
+
+        let cors = CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any);
+
+        let router = Router::new()
+            .route("/api/ping", get(bridge_ping))
+            .route("/api/snapshot", get(bridge_snapshot))
+            .route("/api/tasks", post(bridge_add_task))
+            .with_state(state)
+            .layer(cors)
+            .layer(axum::middleware::map_response(
+                |mut resp: axum::response::Response| async move {
+                    resp.headers_mut().insert(
+                        "access-control-allow-private-network",
+                        HeaderValue::from_static("true"),
+                    );
+                    resp
+                },
+            ));
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], EXTENSION_BRIDGE_PORT));
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                info!("PikRush browser extension bridge listening on http://{addr}");
+                if let Err(e) = axum::serve(listener, router).await {
+                    warn!("extension bridge server exited: {e}");
+                }
+            }
+            Err(e) => {
+                warn!("failed to bind extension bridge on {addr}: {e}");
+            }
+        }
+    });
+}
+
+async fn bridge_ping(AxumState(state): AxumState<BridgeState>) -> impl IntoResponse {
+    let snap = state.manager.snapshot().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "app": "PikRush",
+        "version": env!("CARGO_PKG_VERSION"),
+        "active_count": snap.stats.active_count,
+        "download_speed": snap.stats.download_speed,
+        "dht_peers": snap.stats.dht_peers,
+    }))
+}
+
+async fn bridge_snapshot(AxumState(state): AxumState<BridgeState>) -> impl IntoResponse {
+    Json(state.manager.snapshot().await)
+}
+
+async fn bridge_add_task(
+    AxumState(state): AxumState<BridgeState>,
+    Json(req): Json<BridgeAddTaskRequest>,
+) -> impl IntoResponse {
+    match state.manager.add_tasks(req.task).await {
+        Ok(tasks) => {
+            if req.focus_window {
+                show_and_focus_main(&state.app);
+            }
+            let _ = state.app.emit(
+                "extension-task-added",
+                serde_json::json!({
+                    "count": tasks.len(),
+                    "name": tasks.first().map(|t| t.name.clone()).unwrap_or_default(),
+                }),
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "tasks": tasks })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 fn setup_system_tray(app: &tauri::App, manager: Arc<DownloadManager>) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示 PikRush 主窗口", true, None::<&str>)?;
     let hide_item = MenuItem::with_id(app, "tray_hide", "隐藏到托盘", true, None::<&str>)?;
@@ -274,7 +384,6 @@ fn setup_system_tray(app: &tauri::App, manager: Arc<DownloadManager>) -> tauri::
 
 fn spawn_clipboard_watcher(app_handle: AppHandle, manager: Arc<DownloadManager>) {
     tauri::async_runtime::spawn(async move {
-        // Seed initial clipboard text so existing contents do not trigger a popup on launch
         let mut last_seen = app_handle.clipboard().read_text().unwrap_or_default();
         let mut interval = tokio::time::interval(Duration::from_millis(850));
 
@@ -341,6 +450,9 @@ pub fn run() {
                 warn!("failed to initialize system tray: {e}");
             }
 
+            // Start built-in browser extension bridge on 127.0.0.1:16889
+            spawn_extension_bridge(app.handle().clone(), manager.clone());
+
             // Forward live snapshots to frontend and update tray tooltip speed
             let mut rx = manager.subscribe();
             let app_handle = app.handle().clone();
@@ -367,7 +479,7 @@ pub fn run() {
 
             spawn_clipboard_watcher(app.handle().clone(), manager.clone());
 
-            info!("PikRush Tauri desktop application initialized with tray & clipboard watcher");
+            info!("PikRush Tauri desktop application initialized");
             app.manage(AppState { manager });
             Ok(())
         })

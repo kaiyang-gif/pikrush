@@ -2,7 +2,9 @@ use crate::model::SegmentState;
 use crate::ratelimit::RateLimiter;
 use anyhow::{anyhow, Context, Result};
 use percent_encoding::percent_decode_str;
-use reqwest::{header, Client, StatusCode};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::{header, Client, RequestBuilder, StatusCode};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -47,8 +49,16 @@ impl LiveSegmentProgress {
 }
 
 pub fn build_http_client(user_agent: &str) -> Result<Client> {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+    default_headers.insert(
+        header::ACCEPT_LANGUAGE,
+        HeaderValue::from_static("zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7"),
+    );
+
     Client::builder()
         .user_agent(user_agent)
+        .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(20))
         .pool_max_idle_per_host(64)
         .tcp_nodelay(true)
@@ -57,18 +67,42 @@ pub fn build_http_client(user_agent: &str) -> Result<Client> {
         .context("failed to build reqwest HTTP client")
 }
 
+pub fn apply_custom_headers(
+    mut req: RequestBuilder,
+    custom: &HashMap<String, String>,
+) -> RequestBuilder {
+    for (k, v) in custom {
+        let k_trim = k.trim();
+        let v_trim = v.trim();
+        if k_trim.is_empty() || v_trim.is_empty() {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k_trim.as_bytes()),
+            HeaderValue::from_str(v_trim),
+        ) {
+            req = req.header(name, val);
+        }
+    }
+    req
+}
+
 pub async fn probe_http_target(
     client: &Client,
     url: &str,
     preferred_name: Option<&str>,
+    custom_headers: &HashMap<String, String>,
 ) -> Result<HttpProbeInfo> {
     let mut final_url = url.to_string();
     let mut total_bytes = 0u64;
     let mut supports_range = false;
     let mut cd_filename: Option<String> = None;
 
-    // 1. Try HEAD first
-    if let Ok(resp) = client.head(url).send().await {
+    // 1. Try HEAD first (many CDNs succeed immediately; some reject HEAD with 403/405)
+    if let Ok(resp) = apply_custom_headers(client.head(url), custom_headers)
+        .send()
+        .await
+    {
         if resp.status().is_success() {
             final_url = resp.url().to_string();
             if let Some(len) = resp.content_length() {
@@ -89,49 +123,80 @@ pub async fn probe_http_target(
         }
     }
 
-    // 2. If HEAD didn't confirm range or length, probe with Range: bytes=0-0
+    // 2. If HEAD didn't confirm range or length, probe with GET Range: bytes=0-0
     if !supports_range || total_bytes == 0 {
-        let resp = client
-            .get(&final_url)
-            .header(header::RANGE, "bytes=0-0")
-            .send()
-            .await
-            .with_context(|| format!("failed to connect to {final_url}"))?;
+        let resp = apply_custom_headers(
+            client.get(&final_url).header(header::RANGE, "bytes=0-0"),
+            custom_headers,
+        )
+        .send()
+        .await
+        .with_context(|| format!("failed to connect to {final_url}"))?;
 
-        if !resp.status().is_success() && resp.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(anyhow!("HTTP server returned status {}", resp.status()));
-        }
+        if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
+            final_url = resp.url().to_string();
 
-        final_url = resp.url().to_string();
-
-        if cd_filename.is_none() {
-            if let Some(cd) = resp.headers().get(header::CONTENT_DISPOSITION) {
-                if let Ok(v) = cd.to_str() {
-                    cd_filename = parse_content_disposition_filename(v);
-                }
-            }
-        }
-
-        if resp.status() == StatusCode::PARTIAL_CONTENT {
-            supports_range = true;
-            if let Some(cr) = resp.headers().get(header::CONTENT_RANGE) {
-                if let Ok(v) = cr.to_str() {
-                    if let Some(total) = parse_content_range_total(v) {
-                        total_bytes = total;
+            if cd_filename.is_none() {
+                if let Some(cd) = resp.headers().get(header::CONTENT_DISPOSITION) {
+                    if let Ok(v) = cd.to_str() {
+                        cd_filename = parse_content_disposition_filename(v);
                     }
                 }
             }
-        } else if total_bytes == 0 {
-            if let Some(len) = resp.content_length() {
+
+            if resp.status() == StatusCode::PARTIAL_CONTENT {
+                supports_range = true;
+                if let Some(cr) = resp.headers().get(header::CONTENT_RANGE) {
+                    if let Ok(v) = cr.to_str() {
+                        if let Some(total) = parse_content_range_total(v) {
+                            total_bytes = total;
+                        }
+                    }
+                }
+            } else if total_bytes == 0 {
+                if let Some(len) = resp.content_length() {
+                    total_bytes = len;
+                }
+                if let Some(ar) = resp.headers().get(header::ACCEPT_RANGES) {
+                    if let Ok(v) = ar.to_str() {
+                        if v.eq_ignore_ascii_case("bytes") {
+                            supports_range = true;
+                        }
+                    }
+                }
+            }
+        } else if matches!(
+            resp.status(),
+            StatusCode::RANGE_NOT_SATISFIABLE | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
+        ) {
+            // Some strict video/file CDNs reject Range: bytes=0-0 probes; fall back to plain GET probe
+            let plain = apply_custom_headers(client.get(&final_url), custom_headers)
+                .send()
+                .await
+                .with_context(|| format!("failed to connect to {final_url}"))?;
+            if !plain.status().is_success() {
+                return Err(anyhow!("HTTP server returned status {}", plain.status()));
+            }
+            final_url = plain.url().to_string();
+            if let Some(len) = plain.content_length() {
                 total_bytes = len;
             }
-            if let Some(ar) = resp.headers().get(header::ACCEPT_RANGES) {
+            if let Some(ar) = plain.headers().get(header::ACCEPT_RANGES) {
                 if let Ok(v) = ar.to_str() {
                     if v.eq_ignore_ascii_case("bytes") {
                         supports_range = true;
                     }
                 }
             }
+            if cd_filename.is_none() {
+                if let Some(cd) = plain.headers().get(header::CONTENT_DISPOSITION) {
+                    if let Ok(v) = cd.to_str() {
+                        cd_filename = parse_content_disposition_filename(v);
+                    }
+                }
+            }
+        } else {
+            return Err(anyhow!("HTTP server returned status {}", resp.status()));
         }
     }
 
@@ -215,6 +280,7 @@ pub fn ensure_unique_file_path(dir: &Path, file_name: &str) -> PathBuf {
     dir.join(format!("{}_{}", chrono::Utc::now().timestamp_millis(), file_name))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_http_download(
     client: Client,
     url: String,
@@ -222,6 +288,7 @@ pub async fn run_http_download(
     total_bytes: u64,
     supports_range: bool,
     max_retries: u32,
+    custom_headers: HashMap<String, String>,
     progress: Arc<LiveSegmentProgress>,
     rate_limiter: Arc<RateLimiter>,
     cancel_rx: watch::Receiver<bool>,
@@ -237,7 +304,6 @@ pub async fn run_http_download(
     if supports_range && total_bytes > 0 {
         let segments_snapshot = progress.segments.lock().await.clone();
         if !segments_snapshot.is_empty() {
-            // Prepare / pre-allocate part file without truncating existing resumed bytes
             {
                 let file = OpenOptions::new()
                     .create(true)
@@ -253,6 +319,7 @@ pub async fn run_http_download(
                 }
             }
 
+            let shared_headers = Arc::new(custom_headers.clone());
             let mut handles = Vec::new();
             for (idx, seg) in segments_snapshot.into_iter().enumerate() {
                 if seg.completed || seg.current_offset() > seg.end {
@@ -261,6 +328,7 @@ pub async fn run_http_download(
                 let client = client.clone();
                 let url = url.clone();
                 let part_path = part_path.clone();
+                let headers = shared_headers.clone();
                 let progress = progress.clone();
                 let rate_limiter = rate_limiter.clone();
                 let cancel_rx = cancel_rx.clone();
@@ -274,6 +342,7 @@ pub async fn run_http_download(
                         seg,
                         total_bytes,
                         max_retries,
+                        headers,
                         progress,
                         rate_limiter,
                         cancel_rx,
@@ -309,7 +378,6 @@ pub async fn run_http_download(
                 return Err(err);
             }
 
-            // Finalize atomic rename
             tokio::fs::rename(&part_path, &target_path)
                 .await
                 .with_context(|| {
@@ -327,13 +395,13 @@ pub async fn run_http_download(
         }
     }
 
-    // Fallback: single-connection streaming download (server does not support Range or unknown size)
     download_single_stream(
         client,
         url,
         part_path,
         target_path,
         max_retries,
+        custom_headers,
         progress,
         rate_limiter,
         cancel_rx,
@@ -350,6 +418,7 @@ async fn download_segment_worker(
     mut seg: SegmentState,
     total_bytes: u64,
     max_retries: u32,
+    custom_headers: Arc<HashMap<String, String>>,
     progress: Arc<LiveSegmentProgress>,
     rate_limiter: Arc<RateLimiter>,
     mut cancel_rx: watch::Receiver<bool>,
@@ -373,7 +442,11 @@ async fn download_segment_worker(
         let range_header = format!("bytes={start_pos}-{}", seg.end);
         debug!("segment {} requesting {}", seg.id, range_header);
 
-        let send_fut = client.get(&url).header(header::RANGE, range_header).send();
+        let send_fut = apply_custom_headers(
+            client.get(&url).header(header::RANGE, range_header),
+            &custom_headers,
+        )
+        .send();
         let resp = tokio::select! {
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
@@ -389,7 +462,10 @@ async fn download_segment_worker(
             Err(e) => {
                 attempt += 1;
                 if attempt > max_retries {
-                    return Err(anyhow!("segment {} request failed after {max_retries} retries: {e}", seg.id));
+                    return Err(anyhow!(
+                        "segment {} request failed after {max_retries} retries: {e}",
+                        seg.id
+                    ));
                 }
                 warn!("segment {} retry {}/{}: {}", seg.id, attempt, max_retries, e);
                 let backoff = Duration::from_millis((500u64 * (1u64 << attempt.min(5))).min(15_000));
@@ -465,7 +541,6 @@ async fn download_segment_worker(
                     if let Some(s) = lock.get_mut(seg_idx) {
                         s.downloaded = seg.downloaded;
                     }
-                    // Reset retry counter after successful progress
                     attempt = 0;
                 }
                 Ok(None) => {
@@ -502,7 +577,6 @@ async fn download_segment_worker(
             continue;
         }
 
-        // Segment complete!
         let mut lock = progress.segments.lock().await;
         if let Some(s) = lock.get_mut(seg_idx) {
             s.downloaded = seg.total_len();
@@ -519,6 +593,7 @@ async fn download_single_stream(
     part_path: PathBuf,
     target_path: PathBuf,
     max_retries: u32,
+    custom_headers: HashMap<String, String>,
     progress: Arc<LiveSegmentProgress>,
     rate_limiter: Arc<RateLimiter>,
     mut cancel_rx: watch::Receiver<bool>,
@@ -539,7 +614,7 @@ async fn download_single_stream(
                 }
                 continue;
             }
-            r = client.get(&url).send() => r,
+            r = apply_custom_headers(client.get(&url), &custom_headers).send() => r,
         };
 
         let mut resp = match resp {
@@ -638,7 +713,6 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
 }
 
 fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
-    // Prefer RFC 5987 filename*=UTF-8''...
     for part in header_val.split(';') {
         let trimmed = part.trim();
         let lower = trimmed.to_ascii_lowercase();

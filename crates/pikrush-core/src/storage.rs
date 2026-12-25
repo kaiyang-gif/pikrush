@@ -1,6 +1,10 @@
-use crate::model::{DownloadTask, EngineSettings, SegmentState, TaskKind, TaskStatus, TorrentFileInfo};
+use crate::model::{
+    DownloadTask, EngineSettings, SegmentState, TaskKind, TaskStatus, TorrentFileInfo,
+    DEFAULT_BROWSER_USER_AGENT,
+};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -38,6 +42,8 @@ impl TaskStore {
                 segments_json TEXT NOT NULL DEFAULT '[]',
                 files_json TEXT NOT NULL DEFAULT '[]',
                 info_hash TEXT,
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                audio_url TEXT,
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 max_retries INTEGER NOT NULL DEFAULT 5,
                 error_message TEXT,
@@ -53,6 +59,13 @@ impl TaskStore {
             "#,
         )?;
 
+        // Safe schema migrations for existing v0.1-v0.3 databases
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN audio_url TEXT", []);
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -64,7 +77,11 @@ impl TaskStore {
         let mut rows = stmt.query([])?;
         if let Some(row) = rows.next()? {
             let json_str: String = row.get(0)?;
-            if let Ok(settings) = serde_json::from_str::<EngineSettings>(&json_str) {
+            if let Ok(mut settings) = serde_json::from_str::<EngineSettings>(&json_str) {
+                // Auto-migrate legacy custom PikRush UA that caused 403 on NVIDIA / Cloudflare CDNs
+                if settings.user_agent.starts_with("PikRush/") || settings.user_agent.trim().is_empty() {
+                    settings.user_agent = DEFAULT_BROWSER_USER_AGENT.to_string();
+                }
                 return Ok(settings);
             }
         }
@@ -87,6 +104,7 @@ impl TaskStore {
         let status_str = serde_json::to_string(&task.status)?;
         let segments_json = serde_json::to_string(&task.segments)?;
         let files_json = serde_json::to_string(&task.files)?;
+        let headers_json = serde_json::to_string(&task.headers)?;
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -95,14 +113,16 @@ impl TaskStore {
                 id, kind, name, source, save_dir, file_path, status,
                 total_bytes, downloaded_bytes, uploaded_bytes, threads,
                 supports_range, segments_json, files_json, info_hash,
+                headers_json, audio_url,
                 retry_count, max_retries, error_message,
                 created_at, updated_at, completed_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18,
-                ?19, ?20, ?21
+                ?16, ?17,
+                ?18, ?19, ?20,
+                ?21, ?22, ?23
             )
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
@@ -119,6 +139,8 @@ impl TaskStore {
                 segments_json = excluded.segments_json,
                 files_json = excluded.files_json,
                 info_hash = excluded.info_hash,
+                headers_json = excluded.headers_json,
+                audio_url = excluded.audio_url,
                 retry_count = excluded.retry_count,
                 max_retries = excluded.max_retries,
                 error_message = excluded.error_message,
@@ -141,6 +163,8 @@ impl TaskStore {
                 segments_json,
                 files_json,
                 task.info_hash,
+                headers_json,
+                task.audio_url,
                 task.retry_count,
                 task.max_retries,
                 task.error_message,
@@ -166,6 +190,7 @@ impl TaskStore {
                 id, kind, name, source, save_dir, file_path, status,
                 total_bytes, downloaded_bytes, uploaded_bytes, threads,
                 supports_range, segments_json, files_json, info_hash,
+                headers_json, audio_url,
                 retry_count, max_retries, error_message,
                 created_at, updated_at, completed_at
             FROM tasks
@@ -178,12 +203,11 @@ impl TaskStore {
             let status_str: String = row.get(6)?;
             let segments_json: String = row.get(12)?;
             let files_json: String = row.get(13)?;
+            let headers_json: String = row.get(15)?;
 
             let kind: TaskKind = serde_json::from_str(&kind_str).unwrap_or(TaskKind::Http);
             let mut status: TaskStatus =
                 serde_json::from_str(&status_str).unwrap_or(TaskStatus::Paused);
-            // Tasks that were actively downloading when the app exited become Paused on cold start
-            // (or can be cleanly resumed from their saved byte segments).
             if matches!(
                 status,
                 TaskStatus::Downloading | TaskStatus::FetchingMeta | TaskStatus::Seeding
@@ -195,6 +219,8 @@ impl TaskStore {
                 serde_json::from_str(&segments_json).unwrap_or_default();
             let files: Vec<TorrentFileInfo> =
                 serde_json::from_str(&files_json).unwrap_or_default();
+            let headers: HashMap<String, String> =
+                serde_json::from_str(&headers_json).unwrap_or_default();
 
             let mut task = DownloadTask {
                 id: row.get(0)?,
@@ -218,12 +244,14 @@ impl TaskStore {
                 segments,
                 files,
                 info_hash: row.get(14)?,
-                retry_count: row.get(15)?,
-                max_retries: row.get(16)?,
-                error_message: row.get(17)?,
-                created_at: row.get(18)?,
-                updated_at: row.get(19)?,
-                completed_at: row.get(20)?,
+                headers,
+                audio_url: row.get(16)?,
+                retry_count: row.get(17)?,
+                max_retries: row.get(18)?,
+                error_message: row.get(19)?,
+                created_at: row.get(20)?,
+                updated_at: row.get(21)?,
+                completed_at: row.get(22)?,
             };
             task.recompute_progress();
             Ok(task)

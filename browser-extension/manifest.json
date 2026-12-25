@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "PikRush 视频嗅探与高速下载助手",
+  "short_name": "PikRush",
+  "version": "0.4.0",
+  "description": "自动嗅探网页最高分辨率视频（MP4 / HLS / DASH / 抖音 / B站）并自动接管文件与磁力链接到 PikRush 黑金桌面客户端高速下载。",
+  "icons": {
+    "32": "icons/icon32.png",
+    "64": "icons/icon64.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "PikRush 嗅探助手",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "32": "icons/icon32.png",
+      "64": "icons/icon64.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "webRequest",
+    "downloads",
+    "cookies",
+    "storage",
+    "tabs",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["page_hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["icons/icon32.png", "icons/icon64.png"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ]
+}
