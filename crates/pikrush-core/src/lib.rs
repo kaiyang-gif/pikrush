@@ -1,0 +1,282 @@
+pub mod bt_engine;
+pub mod http_engine;
+pub mod manager;
+pub mod model;
+pub mod ratelimit;
+pub mod storage;
+
+pub use manager::{classify_source, extract_clipboard_download_links, DownloadManager};
+pub use model::{
+    AddTaskRequest, AddTorrentBytesRequest, DownloadTask, EngineSettings, EngineSnapshot,
+    GlobalStats, SegmentState, TaskKind, TaskStatus, TorrentFileInfo, TorrentPreviewRequest,
+    TorrentPreviewResponse, UpdateTorrentFilesRequest,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    async fn serve_range_file(
+        State(data): State<Arc<Vec<u8>>>,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
+        let total = data.len();
+        if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some(spec) = range_val.strip_prefix("bytes=") {
+                let mut parts = spec.split('-');
+                let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                let end: usize = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(total - 1)
+                    .min(total - 1);
+
+                let slice = data[start..=end].to_vec();
+                let mut resp_headers = HeaderMap::new();
+                resp_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                resp_headers.insert(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                );
+                resp_headers.insert(
+                    header::CONTENT_LENGTH,
+                    slice.len().to_string().parse().unwrap(),
+                );
+                resp_headers.insert(
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"test-video-4mb.bin\"".parse().unwrap(),
+                );
+                return (StatusCode::PARTIAL_CONTENT, resp_headers, Body::from(slice));
+            }
+        }
+
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        resp_headers.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+        resp_headers.insert(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"test-video-4mb.bin\"".parse().unwrap(),
+        );
+        (StatusCode::OK, resp_headers, Body::from((*data).clone()))
+    }
+
+    #[test]
+    fn test_classify_sources_and_thunder_link() {
+        let (kind, url, name) =
+            classify_source("https://example.com/files/ubuntu-24.04.iso").unwrap();
+        assert_eq!(kind, TaskKind::Http);
+        assert_eq!(url, "https://example.com/files/ubuntu-24.04.iso");
+        assert_eq!(name, "ubuntu-24.04.iso");
+
+        let (kind, _, name) = classify_source(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big+Buck+Bunny",
+        )
+        .unwrap();
+        assert_eq!(kind, TaskKind::Torrent);
+        assert_eq!(name, "Big Buck Bunny");
+
+        let (kind, mag, _) =
+            classify_source("0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert_eq!(kind, TaskKind::Torrent);
+        assert!(mag.starts_with("magnet:?xt=urn:btih:"));
+
+        // thunder:// link decoding
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode("AAhttps://cdn.example.com/movie.mkvZZ");
+        let (kind, decoded, name) = classify_source(&format!("thunder://{encoded}")).unwrap();
+        assert_eq!(kind, TaskKind::Http);
+        assert_eq!(decoded, "https://cdn.example.com/movie.mkv");
+        assert_eq!(name, "movie.mkv");
+    }
+
+    #[tokio::test]
+    async fn test_multithreaded_http_range_download_and_integrity() {
+        // Build a deterministic 4 MiB test payload
+        let payload_len = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        let state = Arc::new(payload.clone());
+
+        let app = Router::new()
+            .route("/file.bin", get(serve_range_file))
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let dl_dir = tmp.path().join("downloads");
+        let mgr = DownloadManager::new(data_dir).await.unwrap();
+
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = dl_dir.to_string_lossy().to_string();
+        settings.http_threads = 8;
+        settings.max_download_speed_bps = 0; // Unlimited
+        mgr.update_settings(settings).await.unwrap();
+
+        let created = mgr
+            .add_tasks(AddTaskRequest {
+                source: format!("http://{addr}/file.bin"),
+                save_dir: None,
+                file_name: None,
+                threads: Some(8),
+                start_immediately: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        let task_id = created[0].id.clone();
+
+        // Wait up to 15s for multi-threaded download to finish
+        let mut final_task = None;
+        for _ in 0..150 {
+            let tasks = mgr.list_tasks().await;
+            let t = tasks.into_iter().find(|t| t.id == task_id).unwrap();
+            if t.status == TaskStatus::Completed {
+                final_task = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("download failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let task = final_task.expect("download did not complete in time");
+        assert!(task.supports_range);
+        assert_eq!(task.segments.len(), 8);
+        assert_eq!(task.total_bytes, payload_len as u64);
+        assert_eq!(task.downloaded_bytes, payload_len as u64);
+        assert_eq!(task.name, "test-video-4mb.bin");
+
+        let saved_bytes = tokio::fs::read(task.file_path.unwrap()).await.unwrap();
+        assert_eq!(saved_bytes.len(), payload.len());
+        assert_eq!(saved_bytes, payload, "downloaded bytes must match byte-for-byte");
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_torrent_file_preview_selective_download_and_dynamic_update() {
+        use base64::Engine as _;
+
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("seed_src");
+        tokio::fs::create_dir_all(&src_dir).await.unwrap();
+        tokio::fs::write(src_dir.join("01_movie.mkv"), vec![b'M'; 64 * 1024])
+            .await
+            .unwrap();
+        tokio::fs::write(src_dir.join("02_subtitle.srt"), vec![b'S'; 8 * 1024])
+            .await
+            .unwrap();
+        tokio::fs::write(src_dir.join("03_bonus.txt"), vec![b'B'; 4 * 1024])
+            .await
+            .unwrap();
+
+        let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+        let created_torrent = librqbit::create_torrent(
+            &src_dir,
+            librqbit::CreateTorrentOptions {
+                name: Some("pikrush-multi-pack"),
+                ..Default::default()
+            },
+            &spawner,
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created_torrent.as_bytes().unwrap();
+        let content_base64 = base64::engine::general_purpose::STANDARD.encode(&torrent_bytes);
+
+        let data_dir = tmp.path().join("data");
+        let dl_dir = tmp.path().join("downloads");
+        let mgr = DownloadManager::new(data_dir).await.unwrap();
+
+        let snap = mgr.snapshot().await;
+        assert!(snap.stats.dht_enabled, "Mainline DHT must be enabled by default");
+
+        // 1. Preview files before adding
+        let preview = mgr
+            .preview_torrent_bytes(TorrentPreviewRequest {
+                file_name: "pikrush-multi-pack.torrent".to_string(),
+                content_base64: content_base64.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(preview.name, "pikrush-multi-pack");
+        assert_eq!(preview.files.len(), 3);
+        assert_eq!(preview.total_bytes, (64 + 8 + 4) * 1024);
+
+        // 2. Add selecting only file 0 and file 1 (skip file 2)
+        let task = mgr
+            .add_torrent_bytes(AddTorrentBytesRequest {
+                file_name: "pikrush-multi-pack.torrent".to_string(),
+                content_base64,
+                save_dir: Some(dl_dir.to_string_lossy().to_string()),
+                start_immediately: Some(false),
+                only_files: Some(vec![0, 1]),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(task.kind, TaskKind::Torrent);
+        assert_eq!(task.name, "pikrush-multi-pack");
+        assert!(task.info_hash.is_some());
+        assert_eq!(task.files.len(), 3);
+        assert!(task.files[0].included);
+        assert!(task.files[1].included);
+        assert!(!task.files[2].included);
+        assert_eq!(task.status, TaskStatus::Paused);
+
+        // 3. Dynamically toggle selection to file 0 and file 2
+        let updated = mgr
+            .update_torrent_files(&task.id, vec![0, 2])
+            .await
+            .unwrap();
+        assert!(updated.files[0].included);
+        assert!(!updated.files[1].included);
+        assert!(updated.files[2].included);
+
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn test_extract_clipboard_download_links() {
+        let sample = r#"
+            普通聊天文本，不应该触发
+            https://www.google.com/search?q=rust
+            资源磁力: magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo
+            abcdef0123456789abcdef0123456789abcdef01
+            https://example.org/releases/debian.iso.torrent
+            thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2ZpbGUubWt2Wlo=
+        "#;
+        let links = extract_clipboard_download_links(sample);
+        assert_eq!(links.len(), 4);
+        assert!(links[0].starts_with("magnet:?xt=urn:btih:0123456789"));
+        assert_eq!(
+            links[1],
+            "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"
+        );
+        assert_eq!(links[2], "https://example.org/releases/debian.iso.torrent");
+        assert!(links[3].starts_with("thunder://"));
+
+        // Plain webpage URLs should not trigger false popups
+        assert!(extract_clipboard_download_links("https://github.com/tauri-apps/tauri").is_empty());
+    }
+}

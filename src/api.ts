@@ -1,0 +1,309 @@
+import type {
+  AddTaskRequest,
+  AddTorrentBytesRequest,
+  ClipboardDetectedPayload,
+  DownloadTask,
+  EngineSettings,
+  EngineSnapshot,
+  TorrentPreviewRequest,
+  TorrentPreviewResponse,
+} from "./types";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+async function httpJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    try {
+      const parsed = JSON.parse(text);
+      throw new Error(parsed.error || text || `HTTP ${res.status}`);
+    } catch {
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  async getSnapshot(): Promise<EngineSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<EngineSnapshot>("get_snapshot");
+    }
+    return httpJson<EngineSnapshot>("/api/snapshot");
+  },
+
+  async addTasks(request: AddTaskRequest): Promise<DownloadTask[]> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DownloadTask[]>("add_tasks", { request });
+    }
+    return httpJson<DownloadTask[]>("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  },
+
+  async previewTorrentBytes(request: TorrentPreviewRequest): Promise<TorrentPreviewResponse> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<TorrentPreviewResponse>("preview_torrent_bytes", { request });
+    }
+    return httpJson<TorrentPreviewResponse>("/api/tasks/torrent/preview", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  },
+
+  async addTorrentBytes(request: AddTorrentBytesRequest): Promise<DownloadTask> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DownloadTask>("add_torrent_bytes", { request });
+    }
+    return httpJson<DownloadTask>("/api/tasks/torrent", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  },
+
+  async updateTorrentFiles(taskId: string, onlyFiles: number[]): Promise<DownloadTask> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DownloadTask>("update_torrent_files", {
+        request: { task_id: taskId, only_files: onlyFiles },
+      });
+    }
+    return httpJson<DownloadTask>(`/api/tasks/${encodeURIComponent(taskId)}/files`, {
+      method: "PUT",
+      body: JSON.stringify({ only_files: onlyFiles }),
+    });
+  },
+
+  async pauseTask(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke("pause_task", { id });
+    }
+    await httpJson(`/api/tasks/${encodeURIComponent(id)}/pause`, { method: "POST" });
+  },
+
+  async resumeTask(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke("resume_task", { id });
+    }
+    await httpJson(`/api/tasks/${encodeURIComponent(id)}/resume`, { method: "POST" });
+  },
+
+  async retryTask(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke("retry_task", { id });
+    }
+    await httpJson(`/api/tasks/${encodeURIComponent(id)}/retry`, { method: "POST" });
+  },
+
+  async deleteTask(id: string, deleteFiles: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke("delete_task", { id, deleteFiles });
+    }
+    await httpJson(
+      `/api/tasks/${encodeURIComponent(id)}?delete_files=${deleteFiles ? "true" : "false"}`,
+      { method: "DELETE" }
+    );
+  },
+
+  async pauseAll(): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke("pause_all");
+    }
+    await httpJson("/api/tasks/pause-all", { method: "POST" });
+  },
+
+  async resumeAll(): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke("resume_all");
+    }
+    await httpJson("/api/tasks/resume-all", { method: "POST" });
+  },
+
+  async clearCompleted(): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke("clear_completed");
+    }
+    await httpJson("/api/tasks/clear-completed", { method: "POST" });
+  },
+
+  async getSettings(): Promise<EngineSettings> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<EngineSettings>("get_settings");
+    }
+    return httpJson<EngineSettings>("/api/settings");
+  },
+
+  async updateSettings(settings: EngineSettings): Promise<EngineSettings> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<EngineSettings>("update_settings", { settings });
+    }
+    return httpJson<EngineSettings>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    });
+  },
+
+  async pickDirectory(defaultPath?: string): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      return null;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      defaultPath,
+      title: "选择下载保存目录",
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  async openPath(path: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("open_path", { path });
+    }
+  },
+
+  async revealInFolder(path: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("reveal_in_folder", { path });
+    }
+  },
+
+  subscribeSnapshots(onSnapshot: (snap: EngineSnapshot) => void): () => void {
+    if (isTauriRuntime()) {
+      let unlisten: (() => void) | null = null;
+      let cancelled = false;
+      import("@tauri-apps/api/event").then(({ listen }) => {
+        listen<EngineSnapshot>("download-snapshot", (event) => {
+          if (!cancelled) {
+            onSnapshot(event.payload);
+          }
+        }).then((fn) => {
+          if (cancelled) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        });
+      });
+      return () => {
+        cancelled = true;
+        if (unlisten) unlisten();
+      };
+    }
+
+    // WebSocket live stream with automatic reconnect in browser preview mode
+    let ws: WebSocket | null = null;
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
+      ws.onmessage = (ev) => {
+        try {
+          onSnapshot(JSON.parse(ev.data) as EngineSnapshot);
+        } catch {
+          // ignore malformed messages
+        }
+      };
+      ws.onclose = () => {
+        if (!closed) {
+          timer = setTimeout(connect, 1500);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      if (ws) ws.close();
+    };
+  },
+
+  subscribeClipboardDetected(
+    onDetected: (payload: ClipboardDetectedPayload) => void
+  ): () => void {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen<ClipboardDetectedPayload>("clipboard-link-detected", (event) => {
+        if (!cancelled) {
+          onDetected(event.payload);
+        }
+      }).then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  },
+};
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const val = bytes / Math.pow(1024, idx);
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+}
+
+export function formatSpeed(bps: number): string {
+  if (!bps || bps <= 0) return "0 B/s";
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return "--";
+  if (seconds < 60) return `${Math.ceil(seconds)} 秒`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  if (mins < 60) return `${mins} 分 ${secs} 秒`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs} 时 ${remMins} 分`;
+}
+
+export function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}

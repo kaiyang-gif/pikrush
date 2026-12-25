@@ -1,0 +1,321 @@
+import React, { useEffect, useState } from "react";
+import { FolderOpen, Gauge, HardDrive, Magnet, Save } from "lucide-react";
+import { api, isTauriRuntime } from "../api";
+import type { EngineSettings } from "../types";
+
+interface SettingsViewProps {
+  settings: EngineSettings | null;
+  onSaved: (next: EngineSettings) => void;
+  onError: (msg: string) => void;
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  settings,
+  onSaved,
+  onError,
+}) => {
+  const [form, setForm] = useState<EngineSettings | null>(settings);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (settings) setForm(settings);
+  }, [settings]);
+
+  if (!form) {
+    return (
+      <div className="settings-scroll">
+        <p style={{ color: "var(--text-muted)" }}>正在加载引擎配置...</p>
+      </div>
+    );
+  }
+
+  const dlLimitMb = Math.round((form.max_download_speed_bps / (1024 * 1024)) * 10) / 10;
+  const ulLimitMb = Math.round((form.max_upload_speed_bps / (1024 * 1024)) * 10) / 10;
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const updated = await api.updateSettings(form);
+      onSaved(updated);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePickDir = async () => {
+    const dir = await api.pickDirectory(form.download_dir);
+    if (dir) setForm({ ...form, download_dir: dir });
+  };
+
+  return (
+    <div className="settings-scroll">
+      <form className="settings-container" onSubmit={handleSave}>
+        <section className="settings-card">
+          <h3>
+            <HardDrive size={17} color="var(--accent)" />
+            <span>存储与队列调度</span>
+          </h3>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-download-dir">
+              <span>默认下载目录</span>
+            </label>
+            <div className="input-row">
+              <input
+                id="set-download-dir"
+                className="text-input mono"
+                value={form.download_dir}
+                onChange={(e) => setForm({ ...form, download_dir: e.target.value })}
+              />
+              {isTauriRuntime() && (
+                <button type="button" className="ghost-btn" onClick={handlePickDir}>
+                  <FolderOpen size={15} />
+                  <span>选择</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="two-col">
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-max-concurrent">
+                <span>最大同时下载任务数</span>
+                <span className="mono">{form.max_concurrent_downloads}</span>
+              </label>
+              <input
+                id="set-max-concurrent"
+                className="text-input mono"
+                type="number"
+                min={1}
+                max={32}
+                value={form.max_concurrent_downloads}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    max_concurrent_downloads: Math.max(1, Math.min(32, Number(e.target.value) || 1)),
+                  })
+                }
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-http-threads">
+                <span>默认 HTTP 分片并发线程（1 - 64）</span>
+                <span className="mono">{form.http_threads}</span>
+              </label>
+              <input
+                id="set-http-threads"
+                className="text-input mono"
+                type="number"
+                min={1}
+                max={64}
+                value={form.http_threads}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    http_threads: Math.max(1, Math.min(64, Number(e.target.value) || 16)),
+                  })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-max-retries">
+              <span>网络中断自动重试次数</span>
+              <span className="mono">{form.max_retries} 次</span>
+            </label>
+            <input
+              id="set-max-retries"
+              className="text-input mono"
+              type="number"
+              min={0}
+              max={20}
+              value={form.max_retries}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  max_retries: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
+                })
+              }
+            />
+          </div>
+        </section>
+
+        <section className="settings-card">
+          <h3>
+            <Gauge size={17} color="var(--accent)" />
+            <span>带宽与速率控制（默认不限速）</span>
+          </h3>
+
+          <div className="two-col">
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-dl-limit">
+                <span>全局下载限速 (MB/s，0 为不限速)</span>
+              </label>
+              <input
+                id="set-dl-limit"
+                className="text-input mono"
+                type="number"
+                step="0.5"
+                min={0}
+                value={dlLimitMb}
+                onChange={(e) => {
+                  const mb = Math.max(0, Number(e.target.value) || 0);
+                  setForm({
+                    ...form,
+                    max_download_speed_bps: Math.round(mb * 1024 * 1024),
+                  });
+                }}
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-ul-limit">
+                <span>全局上传限速 (MB/s，0 为不限速)</span>
+              </label>
+              <input
+                id="set-ul-limit"
+                className="text-input mono"
+                type="number"
+                step="0.5"
+                min={0}
+                value={ulLimitMb}
+                onChange={(e) => {
+                  const mb = Math.max(0, Number(e.target.value) || 0);
+                  setForm({
+                    ...form,
+                    max_upload_speed_bps: Math.round(mb * 1024 * 1024),
+                  });
+                }}
+              />
+            </div>
+          </div>
+        </section>
+
+        <section className="settings-card">
+          <h3>
+            <Magnet size={17} color="var(--success)" />
+            <span>BitTorrent 与 Mainline DHT 网络</span>
+          </h3>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>启用 Mainline DHT 自动去中心化寻源</strong>
+              <span>无需手动配置 Tracker，自动通过全球 DHT 网络发现磁力/种子节点（重启后生效）</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.enable_dht}
+                onChange={(e) => setForm({ ...form, enable_dht: e.target.checked })}
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>启用 UPnP 端口自动映射</strong>
+              <span>自动穿透路由器 NAT，提升 BT 节点连通率与拉取速度</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.enable_upnp}
+                onChange={(e) => setForm({ ...form, enable_upnp: e.target.checked })}
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>下载完成后继续做种</strong>
+              <span>关闭后任务下完即自动停止上传，节省本地上行带宽</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.seed_after_complete}
+                onChange={(e) =>
+                  setForm({ ...form, seed_after_complete: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+        </section>
+
+        <section className="settings-card">
+          <h3>
+            <FolderOpen size={17} color="var(--accent)" />
+            <span>桌面常驻与剪贴板监听</span>
+          </h3>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>自动监听剪贴板磁力链 / 种子链接</strong>
+              <span>复制 magnet:?、40 位 InfoHash、.torrent 或迅雷 thunder:// 链接时自动捕获</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.clipboard_monitor}
+                onChange={(e) =>
+                  setForm({ ...form, clipboard_monitor: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>检测到链接时自动呼出窗口并弹窗</strong>
+              <span>即使窗口隐藏在系统托盘中，复制磁力链也会自动弹出快速下载窗口</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.clipboard_auto_popup}
+                disabled={!form.clipboard_monitor}
+                onChange={(e) =>
+                  setForm({ ...form, clipboard_auto_popup: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>关闭主窗口时最小化到系统托盘常驻</strong>
+              <span>点击窗口关闭按钮不中断下载，保持后台运行；可从托盘右键菜单彻底退出</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.minimize_to_tray_on_close}
+                onChange={(e) =>
+                  setForm({ ...form, minimize_to_tray_on_close: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+        </section>
+
+        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+          <button id="btn-save-settings" type="submit" className="primary-btn" disabled={saving}>
+            <Save size={15} />
+            <span>{saving ? "保存中..." : "保存并立即应用"}</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};

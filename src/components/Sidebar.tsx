@@ -1,0 +1,196 @@
+import React from "react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Download,
+  Layers,
+  PauseCircle,
+  Plus,
+  Settings,
+  Zap,
+} from "lucide-react";
+import { formatSpeed } from "../api";
+import type { GlobalStats, NavFilter } from "../types";
+
+interface SidebarProps {
+  activeNav: NavFilter;
+  onSelectNav: (nav: NavFilter) => void;
+  onOpenNewTask: () => void;
+  stats: GlobalStats;
+  totalTasks: number;
+  speedHistory: number[];
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  activeNav,
+  onSelectNav,
+  onOpenNewTask,
+  stats,
+  totalTasks,
+  speedHistory,
+}) => {
+  const activeTotal = stats.active_count + stats.queued_count;
+
+  // Build SVG sparkline path from last 30 speed samples
+  const maxVal = Math.max(...speedHistory, 1024 * 128);
+  const w = 210;
+  const h = 34;
+  const points = speedHistory.map((v, i) => {
+    const x = (i / Math.max(speedHistory.length - 1, 1)) * w;
+    const y = h - Math.max(2, (v / maxVal) * (h - 6));
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const linePath = points.length > 1 ? `M ${points.join(" L ")}` : "";
+  const areaPath =
+    points.length > 1 ? `M 0,${h} L ${points.join(" L ")} L ${w},${h} Z` : "";
+
+  return (
+    <aside className="sidebar" aria-label="主导航">
+      <div className="brand-row">
+        <div className="brand-logo" aria-hidden="true">
+          <Zap size={20} strokeWidth={2.4} />
+        </div>
+        <div className="brand-title">
+          <span className="brand-name">PikRush</span>
+          <span className="brand-sub">Rust 多线程 · DHT 免 Tracker</span>
+        </div>
+      </div>
+
+      <button
+        id="btn-new-download"
+        className="new-task-btn"
+        onClick={onOpenNewTask}
+        title="新建下载任务 (Ctrl/Cmd + N)"
+      >
+        <Plus size={18} strokeWidth={2.5} />
+        <span>新建下载</span>
+      </button>
+
+      <nav className="nav-section">
+        <button
+          id="nav-all"
+          className={`nav-item ${activeNav === "all" ? "active" : ""}`}
+          onClick={() => onSelectNav("all")}
+        >
+          <span className="nav-item-left">
+            <Layers size={16} />
+            <span>全部任务</span>
+          </span>
+          <span className="nav-badge mono">{totalTasks}</span>
+        </button>
+
+        <button
+          id="nav-active"
+          className={`nav-item ${activeNav === "active" ? "active" : ""}`}
+          onClick={() => onSelectNav("active")}
+        >
+          <span className="nav-item-left">
+            <Download size={16} />
+            <span>正在下载</span>
+          </span>
+          <span className="nav-badge mono">{activeTotal}</span>
+        </button>
+
+        <button
+          id="nav-paused"
+          className={`nav-item ${activeNav === "paused" ? "active" : ""}`}
+          onClick={() => onSelectNav("paused")}
+        >
+          <span className="nav-item-left">
+            <PauseCircle size={16} />
+            <span>已暂停</span>
+          </span>
+          <span className="nav-badge mono">{stats.paused_count}</span>
+        </button>
+
+        <button
+          id="nav-completed"
+          className={`nav-item ${activeNav === "completed" ? "active" : ""}`}
+          onClick={() => onSelectNav("completed")}
+        >
+          <span className="nav-item-left">
+            <CheckCircle2 size={16} />
+            <span>已完成</span>
+          </span>
+          <span className="nav-badge mono">{stats.completed_count}</span>
+        </button>
+
+        <button
+          id="nav-error"
+          className={`nav-item ${activeNav === "error" ? "active" : ""}`}
+          onClick={() => onSelectNav("error")}
+        >
+          <span className="nav-item-left">
+            <AlertTriangle size={16} />
+            <span>异常重试</span>
+          </span>
+          <span className="nav-badge mono">{stats.error_count}</span>
+        </button>
+
+        <div className="nav-divider" />
+
+        <button
+          id="nav-settings"
+          className={`nav-item ${activeNav === "settings" ? "active" : ""}`}
+          onClick={() => onSelectNav("settings")}
+        >
+          <span className="nav-item-left">
+            <Settings size={16} />
+            <span>引擎设置</span>
+          </span>
+        </button>
+      </nav>
+
+      <div className="telemetry-card">
+        <div className="telemetry-speeds">
+          <div className="speed-metric">
+            <span className="speed-label">
+              <ArrowDown size={12} /> 下载
+            </span>
+            <span className="speed-val down mono">{formatSpeed(stats.download_speed)}</span>
+          </div>
+          <div className="speed-metric">
+            <span className="speed-label">
+              <ArrowUp size={12} /> 上传
+            </span>
+            <span className="speed-val up mono">{formatSpeed(stats.upload_speed)}</span>
+          </div>
+        </div>
+
+        <div className="sparkline-box" aria-hidden="true">
+          <svg viewBox={`0 0 ${w} ${h}`} width="100%" height="100%" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="speedGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.28" />
+                <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.02" />
+              </linearGradient>
+            </defs>
+            {areaPath && <path d={areaPath} fill="url(#speedGrad)" />}
+            {linePath && (
+              <path
+                d={linePath}
+                fill="none"
+                stroke="var(--accent)"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+          </svg>
+        </div>
+
+        <div className="dht-status-row">
+          <span>
+            <span className={`dht-dot ${stats.dht_enabled ? "" : "off"}`} />
+            {stats.dht_enabled ? `DHT · ${stats.dht_peers} 节点` : "DHT 已关闭"}
+          </span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+            {stats.speed_limit_bps > 0 ? `限速 ${formatSpeed(stats.speed_limit_bps)}` : "全速不限"}
+          </span>
+        </div>
+      </div>
+    </aside>
+  );
+};

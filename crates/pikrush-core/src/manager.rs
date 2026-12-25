@@ -1,0 +1,1197 @@
+use crate::bt_engine::BtEngine;
+use crate::http_engine::{
+    build_http_client, build_segments, ensure_unique_file_path, part_path_for, probe_http_target,
+    run_http_download, sanitize_filename, HttpRunOutcome, LiveSegmentProgress,
+};
+use crate::model::{
+    now_ms, AddTaskRequest, AddTorrentBytesRequest, DownloadTask, EngineSettings, EngineSnapshot,
+    GlobalStats, TaskKind, TaskStatus, TorrentPreviewRequest, TorrentPreviewResponse,
+};
+use crate::ratelimit::RateLimiter;
+use crate::storage::TaskStore;
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use reqwest::Client;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch, RwLock};
+use tracing::{error, info, warn};
+use url::Url;
+use uuid::Uuid;
+
+struct ActiveHttpRuntime {
+    cancel_tx: watch::Sender<bool>,
+    progress: Arc<LiveSegmentProgress>,
+    last_bytes: u64,
+    last_tick: Instant,
+    smoothed_speed: f64,
+}
+
+pub struct DownloadManager {
+    store: Arc<TaskStore>,
+    settings: RwLock<EngineSettings>,
+    tasks: RwLock<HashMap<String, DownloadTask>>,
+    http_runtimes: RwLock<HashMap<String, ActiveHttpRuntime>>,
+    http_client: Client,
+    rate_limiter: Arc<RateLimiter>,
+    bt_engine: Arc<BtEngine>,
+    events_tx: broadcast::Sender<EngineSnapshot>,
+    data_dir: PathBuf,
+}
+
+impl DownloadManager {
+    pub async fn new(data_dir: PathBuf) -> Result<Arc<Self>> {
+        tokio::fs::create_dir_all(&data_dir).await?;
+        let db_path = data_dir.join("pikrush.db");
+        let store = Arc::new(TaskStore::open(&db_path)?);
+        let settings = store.load_settings()?;
+        tokio::fs::create_dir_all(&settings.download_dir).await.ok();
+
+        let http_client = build_http_client(&settings.user_agent)?;
+        let rate_limiter = Arc::new(RateLimiter::new(settings.max_download_speed_bps));
+        let bt_engine = Arc::new(BtEngine::new(&data_dir, &settings).await?);
+
+        let loaded_tasks = store.load_all_tasks()?;
+        let mut task_map = HashMap::new();
+        for task in loaded_tasks {
+            if task.kind == TaskKind::Torrent {
+                if let Some(ref hash) = task.info_hash {
+                    let _ = bt_engine.try_rebind_by_info_hash(&task.id, hash).await;
+                }
+            }
+            task_map.insert(task.id.clone(), task);
+        }
+
+        let (events_tx, _) = broadcast::channel(64);
+
+        let manager = Arc::new(Self {
+            store,
+            settings: RwLock::new(settings),
+            tasks: RwLock::new(task_map),
+            http_runtimes: RwLock::new(HashMap::new()),
+            http_client,
+            rate_limiter,
+            bt_engine,
+            events_tx,
+            data_dir,
+        });
+
+        Self::spawn_ticker(manager.clone());
+        Ok(manager)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineSnapshot> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn get_settings(&self) -> EngineSettings {
+        self.settings.read().await.clone()
+    }
+
+    pub async fn update_settings(&self, mut next: EngineSettings) -> Result<EngineSettings> {
+        next.http_threads = next.http_threads.clamp(1, 64);
+        next.max_concurrent_downloads = next.max_concurrent_downloads.clamp(1, 32);
+        next.max_retries = next.max_retries.min(20);
+        if next.download_dir.trim().is_empty() {
+            next.download_dir = EngineSettings::default().download_dir;
+        }
+        tokio::fs::create_dir_all(&next.download_dir).await.ok();
+
+        self.store.save_settings(&next)?;
+        self.rate_limiter.set_limit(next.max_download_speed_bps);
+        self.bt_engine
+            .apply_limits(next.max_download_speed_bps, next.max_upload_speed_bps);
+
+        *self.settings.write().await = next.clone();
+        self.emit_snapshot().await;
+        Ok(next)
+    }
+
+    pub async fn list_tasks(&self) -> Vec<DownloadTask> {
+        let map = self.tasks.read().await;
+        let mut items: Vec<DownloadTask> = map.values().cloned().collect();
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        items
+    }
+
+    pub async fn snapshot(&self) -> EngineSnapshot {
+        let tasks = self.list_tasks().await;
+        let settings = self.settings.read().await;
+        let (dht_enabled, dht_peers) = self.bt_engine.dht_status();
+
+        let mut download_speed = 0u64;
+        let mut upload_speed = 0u64;
+        let mut active_count = 0u32;
+        let mut queued_count = 0u32;
+        let mut completed_count = 0u32;
+        let mut paused_count = 0u32;
+        let mut error_count = 0u32;
+
+        for t in &tasks {
+            match t.status {
+                TaskStatus::Downloading | TaskStatus::FetchingMeta => {
+                    active_count += 1;
+                    download_speed = download_speed.saturating_add(t.download_speed);
+                    upload_speed = upload_speed.saturating_add(t.upload_speed);
+                }
+                TaskStatus::Seeding => {
+                    completed_count += 1;
+                    upload_speed = upload_speed.saturating_add(t.upload_speed);
+                }
+                TaskStatus::Queued => queued_count += 1,
+                TaskStatus::Completed => completed_count += 1,
+                TaskStatus::Paused => paused_count += 1,
+                TaskStatus::Error => error_count += 1,
+            }
+        }
+
+        EngineSnapshot {
+            tasks,
+            stats: GlobalStats {
+                download_speed,
+                upload_speed,
+                active_count,
+                queued_count,
+                completed_count,
+                paused_count,
+                error_count,
+                dht_enabled,
+                dht_peers,
+                speed_limit_bps: settings.max_download_speed_bps,
+            },
+        }
+    }
+
+    pub async fn add_tasks(self: &Arc<Self>, req: AddTaskRequest) -> Result<Vec<DownloadTask>> {
+        let lines: Vec<String> = req
+            .source
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        if lines.is_empty() {
+            return Err(anyhow!("请输入至少一个有效的下载链接或磁力链接"));
+        }
+
+        let settings = self.settings.read().await.clone();
+        let save_dir = req
+            .save_dir
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| settings.download_dir.clone());
+        tokio::fs::create_dir_all(&save_dir).await.ok();
+
+        let threads = req
+            .threads
+            .unwrap_or(settings.http_threads)
+            .clamp(1, 64);
+        let start_immediately = req.start_immediately.unwrap_or(true);
+        let multiple = lines.len() > 1;
+
+        let mut created = Vec::new();
+        for raw_line in lines {
+            let (kind, normalized_source, initial_name) = classify_source(&raw_line)?;
+            let name = if !multiple {
+                req.file_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(sanitize_filename)
+                    .unwrap_or(initial_name)
+            } else {
+                initial_name
+            };
+
+            let ts = now_ms();
+            let task = DownloadTask {
+                id: Uuid::new_v4().to_string(),
+                kind,
+                name,
+                source: normalized_source,
+                save_dir: save_dir.clone(),
+                file_path: None,
+                status: if start_immediately {
+                    TaskStatus::Queued
+                } else {
+                    TaskStatus::Paused
+                },
+                total_bytes: 0,
+                downloaded_bytes: 0,
+                uploaded_bytes: 0,
+                download_speed: 0,
+                upload_speed: 0,
+                eta_seconds: None,
+                progress: 0.0,
+                threads,
+                peers_live: 0,
+                peers_seen: 0,
+                supports_range: false,
+                segments: Vec::new(),
+                files: Vec::new(),
+                info_hash: extract_magnet_info_hash(&raw_line),
+                retry_count: 0,
+                max_retries: settings.max_retries,
+                error_message: None,
+                created_at: ts,
+                updated_at: ts,
+                completed_at: None,
+            };
+
+            self.store.upsert_task(&task)?;
+            self.tasks.write().await.insert(task.id.clone(), task.clone());
+            created.push(task);
+        }
+
+        self.schedule_queued_tasks().await;
+        self.emit_snapshot().await;
+        Ok(created)
+    }
+
+    pub async fn preview_torrent_bytes(
+        &self,
+        req: TorrentPreviewRequest,
+    ) -> Result<TorrentPreviewResponse> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(req.content_base64.trim())
+            .context("invalid base64 torrent payload")?;
+        self.bt_engine
+            .preview_torrent_bytes(bytes, &req.file_name)
+            .await
+    }
+
+    pub async fn add_torrent_bytes(
+        self: &Arc<Self>,
+        req: AddTorrentBytesRequest,
+    ) -> Result<DownloadTask> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(req.content_base64.trim())
+            .context("invalid base64 torrent payload")?;
+
+        let settings = self.settings.read().await.clone();
+        let save_dir = req
+            .save_dir
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| settings.download_dir.clone());
+        tokio::fs::create_dir_all(&save_dir).await.ok();
+
+        let start_immediately = req.start_immediately.unwrap_or(true);
+        let task_id = Uuid::new_v4().to_string();
+
+        // Save a copy of the .torrent file inside data_dir/torrents for clean retries
+        let torrents_dir = self.data_dir.join("torrents");
+        tokio::fs::create_dir_all(&torrents_dir).await.ok();
+        let stored_torrent = torrents_dir.join(format!("{task_id}.torrent"));
+        tokio::fs::write(&stored_torrent, &bytes).await?;
+
+        let snap = self
+            .bt_engine
+            .add_torrent_bytes(
+                &task_id,
+                bytes,
+                &save_dir,
+                !start_immediately,
+                req.only_files,
+            )
+            .await?;
+
+        let ts = now_ms();
+        let mut task = DownloadTask {
+            id: task_id,
+            kind: TaskKind::Torrent,
+            name: snap.name.unwrap_or_else(|| {
+                req.file_name
+                    .trim_end_matches(".torrent")
+                    .to_string()
+            }),
+            source: stored_torrent.to_string_lossy().to_string(),
+            save_dir: save_dir.clone(),
+            file_path: Some(save_dir.clone()),
+            status: if start_immediately {
+                if snap.finished {
+                    TaskStatus::Completed
+                } else {
+                    TaskStatus::Downloading
+                }
+            } else {
+                TaskStatus::Paused
+            },
+            total_bytes: snap.total_bytes,
+            downloaded_bytes: snap.downloaded_bytes,
+            uploaded_bytes: snap.uploaded_bytes,
+            download_speed: snap.download_speed,
+            upload_speed: snap.upload_speed,
+            eta_seconds: None,
+            progress: 0.0,
+            threads: snap.peers_live,
+            peers_live: snap.peers_live,
+            peers_seen: snap.peers_seen,
+            supports_range: true,
+            segments: Vec::new(),
+            files: snap.files,
+            info_hash: Some(snap.info_hash),
+            retry_count: 0,
+            max_retries: settings.max_retries,
+            error_message: snap.error,
+            created_at: ts,
+            updated_at: ts,
+            completed_at: if snap.finished { Some(ts) } else { None },
+        };
+        task.recompute_progress();
+
+        self.store.upsert_task(&task)?;
+        self.tasks.write().await.insert(task.id.clone(), task.clone());
+        self.emit_snapshot().await;
+        Ok(task)
+    }
+
+    pub async fn update_torrent_files(
+        self: &Arc<Self>,
+        task_id: &str,
+        only_files: Vec<usize>,
+    ) -> Result<DownloadTask> {
+        let snap = self.bt_engine.update_only_files(task_id, &only_files).await?;
+        let updated = {
+            let mut map = self.tasks.write().await;
+            let Some(t) = map.get_mut(task_id) else {
+                return Err(anyhow!("task not found: {task_id}"));
+            };
+            t.total_bytes = snap.total_bytes;
+            t.downloaded_bytes = snap.downloaded_bytes;
+            t.files = snap.files;
+            t.updated_at = now_ms();
+            if snap.finished && t.status != TaskStatus::Paused {
+                t.status = TaskStatus::Completed;
+                if t.completed_at.is_none() {
+                    t.completed_at = Some(t.updated_at);
+                }
+            } else if !snap.finished && t.status == TaskStatus::Completed {
+                t.status = TaskStatus::Paused;
+                t.completed_at = None;
+            }
+            t.recompute_progress();
+            t.clone()
+        };
+
+        self.store.upsert_task(&updated)?;
+        self.emit_snapshot().await;
+        Ok(updated)
+    }
+
+    pub async fn pause_task(self: &Arc<Self>, id: &str) -> Result<()> {
+        let kind = {
+            let map = self.tasks.read().await;
+            let Some(task) = map.get(id) else {
+                return Err(anyhow!("task not found: {id}"));
+            };
+            task.kind
+        };
+
+        match kind {
+            TaskKind::Http => {
+                if let Some(rt) = self.http_runtimes.read().await.get(id) {
+                    let _ = rt.cancel_tx.send(true);
+                }
+            }
+            TaskKind::Torrent => {
+                let _ = self.bt_engine.pause(id).await;
+            }
+        }
+
+        let updated = {
+            let mut map = self.tasks.write().await;
+            if let Some(task) = map.get_mut(id) {
+                if task.status != TaskStatus::Completed {
+                    task.status = TaskStatus::Paused;
+                    task.download_speed = 0;
+                    task.upload_speed = 0;
+                    task.eta_seconds = None;
+                    task.updated_at = now_ms();
+                }
+                Some(task.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(t) = updated {
+            let _ = self.store.upsert_task(&t);
+        }
+
+        self.schedule_queued_tasks().await;
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn resume_task(self: &Arc<Self>, id: &str) -> Result<()> {
+        let updated = {
+            let mut map = self.tasks.write().await;
+            let Some(task) = map.get_mut(id) else {
+                return Err(anyhow!("task not found: {id}"));
+            };
+            if task.status == TaskStatus::Completed {
+                return Ok(());
+            }
+            task.status = TaskStatus::Queued;
+            task.error_message = None;
+            task.updated_at = now_ms();
+            task.clone()
+        };
+
+        let _ = self.store.upsert_task(&updated);
+        self.schedule_queued_tasks().await;
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn retry_task(self: &Arc<Self>, id: &str) -> Result<()> {
+        let updated = {
+            let mut map = self.tasks.write().await;
+            let Some(task) = map.get_mut(id) else {
+                return Err(anyhow!("task not found: {id}"));
+            };
+            task.status = TaskStatus::Queued;
+            task.retry_count = 0;
+            task.error_message = None;
+            task.updated_at = now_ms();
+            task.clone()
+        };
+        let _ = self.store.upsert_task(&updated);
+        self.schedule_queued_tasks().await;
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn delete_task(self: &Arc<Self>, id: &str, delete_files: bool) -> Result<()> {
+        let removed = self.tasks.write().await.remove(id);
+        if let Some(rt) = self.http_runtimes.write().await.remove(id) {
+            let _ = rt.cancel_tx.send(true);
+        }
+
+        if let Some(task) = removed {
+            match task.kind {
+                TaskKind::Torrent => {
+                    let _ = self.bt_engine.delete(id, delete_files).await;
+                    // Remove stored .torrent copy if it was inside data_dir/torrents
+                    if task.source.ends_with(".torrent") && Path::new(&task.source).starts_with(&self.data_dir) {
+                        let _ = tokio::fs::remove_file(&task.source).await;
+                    }
+                }
+                TaskKind::Http => {
+                    if let Some(ref fp) = task.file_path {
+                        let path = PathBuf::from(fp);
+                        let part = part_path_for(&path);
+                        let _ = tokio::fs::remove_file(&part).await;
+                        if delete_files {
+                            let _ = tokio::fs::remove_file(&path).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = self.store.delete_task(id);
+        self.schedule_queued_tasks().await;
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn pause_all(self: &Arc<Self>) -> Result<()> {
+        let ids: Vec<String> = {
+            let map = self.tasks.read().await;
+            map.values()
+                .filter(|t| matches!(t.status, TaskStatus::Downloading | TaskStatus::FetchingMeta | TaskStatus::Queued))
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        for id in ids {
+            let _ = self.pause_task(&id).await;
+        }
+        Ok(())
+    }
+
+    pub async fn resume_all(self: &Arc<Self>) -> Result<()> {
+        let ids: Vec<String> = {
+            let map = self.tasks.read().await;
+            map.values()
+                .filter(|t| matches!(t.status, TaskStatus::Paused | TaskStatus::Error))
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        for id in ids {
+            let _ = self.resume_task(&id).await;
+        }
+        Ok(())
+    }
+
+    pub async fn clear_completed(self: &Arc<Self>) -> Result<()> {
+        let ids: Vec<String> = {
+            let map = self.tasks.read().await;
+            map.values()
+                .filter(|t| t.status == TaskStatus::Completed)
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        for id in ids {
+            let _ = self.delete_task(&id, false).await;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        for (_, rt) in self.http_runtimes.read().await.iter() {
+            let _ = rt.cancel_tx.send(true);
+        }
+        self.bt_engine.stop().await;
+    }
+
+    async fn schedule_queued_tasks(self: &Arc<Self>) {
+        let max_concurrent = self.settings.read().await.max_concurrent_downloads as usize;
+
+        let to_start: Vec<DownloadTask> = {
+            let mut map = self.tasks.write().await;
+            let active_count = map
+                .values()
+                .filter(|t| t.status.is_active())
+                .count();
+
+            if active_count >= max_concurrent {
+                return;
+            }
+
+            let slots = max_concurrent - active_count;
+            let mut queued: Vec<(i64, String)> = map
+                .values()
+                .filter(|t| t.status == TaskStatus::Queued)
+                .map(|t| (t.created_at, t.id.clone()))
+                .collect();
+            queued.sort_by_key(|(ts, _)| *ts);
+
+            let mut started = Vec::new();
+            for (_, id) in queued.into_iter().take(slots) {
+                if let Some(task) = map.get_mut(&id) {
+                    task.status = TaskStatus::FetchingMeta;
+                    task.error_message = None;
+                    task.updated_at = now_ms();
+                    started.push(task.clone());
+                }
+            }
+            started
+        };
+
+        for task in to_start {
+            let _ = self.store.upsert_task(&task);
+            match task.kind {
+                TaskKind::Http => self.spawn_http_task(task),
+                TaskKind::Torrent => self.spawn_torrent_task(task),
+            }
+        }
+    }
+
+    fn spawn_http_task(self: &Arc<Self>, task: DownloadTask) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let task_id = task.id.clone();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+
+            // Probe if we don't yet have target file / segments
+            let (final_url, target_path, total_bytes, supports_range, segments) =
+                if let Some(ref existing_fp) = task.file_path {
+                    let fp = PathBuf::from(existing_fp);
+                    if !task.segments.is_empty() && task.total_bytes > 0 && part_path_for(&fp).exists() {
+                        (
+                            task.source.clone(),
+                            fp,
+                            task.total_bytes,
+                            task.supports_range,
+                            task.segments.clone(),
+                        )
+                    } else {
+                        match probe_http_target(&mgr.http_client, &task.source, Some(&task.name)).await {
+                            Ok(info) => {
+                                let segs = build_segments(info.total_bytes, task.threads, info.supports_range);
+                                (info.final_url, fp, info.total_bytes, info.supports_range, segs)
+                            }
+                            Err(e) => {
+                                mgr.handle_task_error(&task_id, format!("连接目标失败: {e}")).await;
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    let auto_name = classify_source(&task.source).ok().map(|(_, _, n)| n);
+                    let custom_name = if auto_name.as_deref() == Some(task.name.as_str()) {
+                        None
+                    } else {
+                        Some(task.name.as_str())
+                    };
+                    match probe_http_target(&mgr.http_client, &task.source, custom_name).await {
+                        Ok(info) => {
+                            let fp = ensure_unique_file_path(Path::new(&task.save_dir), &info.file_name);
+                            let segs = build_segments(info.total_bytes, task.threads, info.supports_range);
+                            (info.final_url, fp, info.total_bytes, info.supports_range, segs)
+                        }
+                        Err(e) => {
+                            mgr.handle_task_error(&task_id, format!("解析 HTTP 资源失败: {e}")).await;
+                            return;
+                        }
+                    }
+                };
+
+            let final_name = target_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| task.name.clone());
+
+            let progress = Arc::new(LiveSegmentProgress::new(segments.clone(), total_bytes));
+            let initial_downloaded = progress.downloaded_bytes.load(Ordering::Relaxed);
+
+            // Register live runtime
+            {
+                let mut rts = mgr.http_runtimes.write().await;
+                rts.insert(
+                    task_id.clone(),
+                    ActiveHttpRuntime {
+                        cancel_tx,
+                        progress: progress.clone(),
+                        last_bytes: initial_downloaded,
+                        last_tick: Instant::now(),
+                        smoothed_speed: 0.0,
+                    },
+                );
+            }
+
+            // Update task metadata to Downloading
+            {
+                let mut map = mgr.tasks.write().await;
+                if let Some(t) = map.get_mut(&task_id) {
+                    if t.status == TaskStatus::Paused {
+                        // User paused while probing
+                        drop(map);
+                        mgr.http_runtimes.write().await.remove(&task_id);
+                        return;
+                    }
+                    t.name = final_name;
+                    t.source = final_url.clone();
+                    t.file_path = Some(target_path.to_string_lossy().to_string());
+                    t.total_bytes = total_bytes;
+                    t.supports_range = supports_range;
+                    t.segments = segments;
+                    t.status = TaskStatus::Downloading;
+                    t.updated_at = now_ms();
+                    t.recompute_progress();
+                    let _ = mgr.store.upsert_task(t);
+                } else {
+                    mgr.http_runtimes.write().await.remove(&task_id);
+                    return;
+                }
+            }
+            mgr.emit_snapshot().await;
+
+            let result = run_http_download(
+                mgr.http_client.clone(),
+                final_url,
+                target_path,
+                total_bytes,
+                supports_range,
+                task.max_retries,
+                progress.clone(),
+                mgr.rate_limiter.clone(),
+                cancel_rx,
+            )
+            .await;
+
+            // Sync final segment checkpoint before removing runtime
+            let final_segments = progress.segments.lock().await.clone();
+            let final_downloaded = progress.downloaded_bytes.load(Ordering::Relaxed);
+            let final_total = progress.total_bytes.load(Ordering::Relaxed);
+            mgr.http_runtimes.write().await.remove(&task_id);
+
+            match result {
+                Ok(HttpRunOutcome::Completed { file_path, total_bytes }) => {
+                    info!(task_id = %task_id, file = %file_path.display(), "HTTP download completed");
+                    let ts = now_ms();
+                    let updated = {
+                        let mut map = mgr.tasks.write().await;
+                        if let Some(t) = map.get_mut(&task_id) {
+                            t.file_path = Some(file_path.to_string_lossy().to_string());
+                            t.total_bytes = total_bytes;
+                            t.downloaded_bytes = total_bytes;
+                            t.download_speed = 0;
+                            t.eta_seconds = None;
+                            t.segments = final_segments;
+                            t.status = TaskStatus::Completed;
+                            t.progress = 100.0;
+                            t.completed_at = Some(ts);
+                            t.updated_at = ts;
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = updated {
+                        let _ = mgr.store.upsert_task(&t);
+                    }
+                    mgr.schedule_queued_tasks().await;
+                    mgr.emit_snapshot().await;
+                }
+                Ok(HttpRunOutcome::Paused) => {
+                    let updated = {
+                        let mut map = mgr.tasks.write().await;
+                        if let Some(t) = map.get_mut(&task_id) {
+                            t.downloaded_bytes = final_downloaded;
+                            if final_total > 0 {
+                                t.total_bytes = final_total;
+                            }
+                            t.segments = final_segments;
+                            t.download_speed = 0;
+                            t.eta_seconds = None;
+                            t.status = TaskStatus::Paused;
+                            t.updated_at = now_ms();
+                            t.recompute_progress();
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = updated {
+                        let _ = mgr.store.upsert_task(&t);
+                    }
+                    mgr.emit_snapshot().await;
+                }
+                Err(e) => {
+                    {
+                        let mut map = mgr.tasks.write().await;
+                        if let Some(t) = map.get_mut(&task_id) {
+                            t.downloaded_bytes = final_downloaded;
+                            t.segments = final_segments;
+                        }
+                    }
+                    mgr.handle_task_error(&task_id, e.to_string()).await;
+                }
+            }
+        });
+    }
+
+    fn spawn_torrent_task(self: &Arc<Self>, task: DownloadTask) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let task_id = task.id.clone();
+
+            // First try resuming if already managed in librqbit session
+            let resumed = mgr.bt_engine.resume(&task_id).await.unwrap_or(false);
+            let snap_res = if resumed {
+                match mgr.bt_engine.get_snapshot(&task_id).await {
+                    Some(s) => Ok(s),
+                    None => Err(anyhow!("torrent handle vanished after resume")),
+                }
+            } else if Path::new(&task.source).exists() && task.source.ends_with(".torrent") {
+                match tokio::fs::read(&task.source).await {
+                    Ok(bytes) => {
+                        let only_files = if task.files.iter().any(|f| !f.included) {
+                            let selected: Vec<usize> = task
+                                .files
+                                .iter()
+                                .filter(|f| f.included)
+                                .map(|f| f.index)
+                                .collect();
+                            if selected.is_empty() { None } else { Some(selected) }
+                        } else {
+                            None
+                        };
+                        mgr.bt_engine
+                            .add_torrent_bytes(&task_id, bytes, &task.save_dir, false, only_files)
+                            .await
+                    }
+                    Err(e) => Err(anyhow!("无法读取种子文件: {e}")),
+                }
+            } else {
+                mgr.bt_engine
+                    .add_magnet_or_url(&task_id, &task.source, &task.save_dir, false)
+                    .await
+            };
+
+            match snap_res {
+                Ok(snap) => {
+                    let ts = now_ms();
+                    let updated = {
+                        let mut map = mgr.tasks.write().await;
+                        if let Some(t) = map.get_mut(&task_id) {
+                            if let Some(name) = snap.name {
+                                t.name = name;
+                            }
+                            t.info_hash = Some(snap.info_hash);
+                            if t.file_path.is_none() {
+                                t.file_path = Some(t.save_dir.clone());
+                            }
+                            t.total_bytes = snap.total_bytes;
+                            t.downloaded_bytes = snap.downloaded_bytes;
+                            t.uploaded_bytes = snap.uploaded_bytes;
+                            t.files = snap.files;
+                            t.status = if snap.finished {
+                                t.completed_at = Some(ts);
+                                TaskStatus::Completed
+                            } else {
+                                TaskStatus::Downloading
+                            };
+                            t.updated_at = ts;
+                            t.recompute_progress();
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = updated {
+                        let _ = mgr.store.upsert_task(&t);
+                    }
+                    mgr.emit_snapshot().await;
+                }
+                Err(e) => {
+                    mgr.handle_task_error(&task_id, format!("BT/磁力解析失败: {e}"))
+                        .await;
+                }
+            }
+        });
+    }
+
+    async fn handle_task_error(self: &Arc<Self>, task_id: &str, err_msg: String) {
+        error!(task_id = %task_id, error = %err_msg, "download task failed");
+        let should_auto_retry = {
+            let mut map = self.tasks.write().await;
+            if let Some(t) = map.get_mut(task_id) {
+                t.download_speed = 0;
+                t.upload_speed = 0;
+                t.eta_seconds = None;
+                t.error_message = Some(err_msg);
+                t.updated_at = now_ms();
+                if t.retry_count < t.max_retries {
+                    t.retry_count += 1;
+                    t.status = TaskStatus::Queued;
+                    let _ = self.store.upsert_task(t);
+                    true
+                } else {
+                    t.status = TaskStatus::Error;
+                    let _ = self.store.upsert_task(t);
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        self.emit_snapshot().await;
+
+        if should_auto_retry {
+            let mgr = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                mgr.schedule_queued_tasks().await;
+            });
+        } else {
+            self.schedule_queued_tasks().await;
+        }
+    }
+
+    fn spawn_ticker(mgr: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            let mut tick_count = 0u64;
+
+            loop {
+                interval.tick().await;
+                tick_count += 1;
+
+                let mut any_changed = false;
+                let seed_after_complete = mgr.settings.read().await.seed_after_complete;
+
+                // 1. Update active HTTP tasks
+                let http_ids: Vec<String> = mgr.http_runtimes.read().await.keys().cloned().collect();
+                for id in http_ids {
+                    let (downloaded, total, speed, segs) = {
+                        let mut rts = mgr.http_runtimes.write().await;
+                        if let Some(rt) = rts.get_mut(&id) {
+                            let now = Instant::now();
+                            let dt = now.duration_since(rt.last_tick).as_secs_f64().max(0.05);
+                            let curr = rt.progress.downloaded_bytes.load(Ordering::Relaxed);
+                            let total = rt.progress.total_bytes.load(Ordering::Relaxed);
+                            let delta = curr.saturating_sub(rt.last_bytes);
+                            let inst_speed = delta as f64 / dt;
+                            rt.smoothed_speed = if rt.smoothed_speed == 0.0 {
+                                inst_speed
+                            } else {
+                                rt.smoothed_speed * 0.65 + inst_speed * 0.35
+                            };
+                            rt.last_bytes = curr;
+                            rt.last_tick = now;
+                            let segs = rt.progress.segments.lock().await.clone();
+                            (curr, total, rt.smoothed_speed as u64, segs)
+                        } else {
+                            continue;
+                        }
+                    };
+
+                    let mut map = mgr.tasks.write().await;
+                    if let Some(t) = map.get_mut(&id) {
+                        t.downloaded_bytes = downloaded;
+                        if total > 0 {
+                            t.total_bytes = total;
+                        }
+                        t.download_speed = speed;
+                        t.segments = segs;
+                        t.updated_at = now_ms();
+                        t.recompute_progress();
+                        any_changed = true;
+                        if tick_count % 4 == 0 {
+                            let _ = mgr.store.upsert_task(t);
+                        }
+                    }
+                }
+
+                // 2. Update active/seeding BitTorrent tasks
+                let bt_ids: Vec<String> = {
+                    let map = mgr.tasks.read().await;
+                    map.values()
+                        .filter(|t| {
+                            t.kind == TaskKind::Torrent
+                                && matches!(
+                                    t.status,
+                                    TaskStatus::Downloading
+                                        | TaskStatus::FetchingMeta
+                                        | TaskStatus::Seeding
+                                )
+                        })
+                        .map(|t| t.id.clone())
+                        .collect()
+                };
+
+                let mut completed_bt_ids = Vec::new();
+                for id in bt_ids {
+                    if let Some(snap) = mgr.bt_engine.get_snapshot(&id).await {
+                        let mut map = mgr.tasks.write().await;
+                        if let Some(t) = map.get_mut(&id) {
+                            if let Some(name) = snap.name {
+                                t.name = name;
+                            }
+                            t.info_hash = Some(snap.info_hash);
+                            t.total_bytes = snap.total_bytes;
+                            t.downloaded_bytes = snap.downloaded_bytes;
+                            t.uploaded_bytes = snap.uploaded_bytes;
+                            t.download_speed = snap.download_speed;
+                            t.upload_speed = snap.upload_speed;
+                            t.peers_live = snap.peers_live;
+                            t.peers_seen = snap.peers_seen;
+                            t.threads = snap.peers_live;
+                            if !snap.files.is_empty() {
+                                t.files = snap.files;
+                            }
+                            if let Some(err) = snap.error {
+                                t.error_message = Some(err);
+                                t.status = TaskStatus::Error;
+                                t.download_speed = 0;
+                                t.upload_speed = 0;
+                            } else if snap.finished {
+                                if t.completed_at.is_none() {
+                                    t.completed_at = Some(now_ms());
+                                }
+                                if seed_after_complete {
+                                    t.status = TaskStatus::Seeding;
+                                } else {
+                                    t.status = TaskStatus::Completed;
+                                    t.download_speed = 0;
+                                    t.upload_speed = 0;
+                                    completed_bt_ids.push(id.clone());
+                                }
+                                t.progress = 100.0;
+                            } else if snap.initializing {
+                                t.status = TaskStatus::FetchingMeta;
+                            } else if snap.paused {
+                                t.status = TaskStatus::Paused;
+                            } else {
+                                t.status = TaskStatus::Downloading;
+                            }
+                            t.updated_at = now_ms();
+                            t.recompute_progress();
+                            any_changed = true;
+                            if tick_count % 4 == 0 || snap.finished {
+                                let _ = mgr.store.upsert_task(t);
+                            }
+                        }
+                    }
+                }
+
+                for id in completed_bt_ids {
+                    if let Err(e) = mgr.bt_engine.pause(&id).await {
+                        warn!(task_id = %id, "failed to auto-pause completed torrent: {e}");
+                    }
+                    mgr.schedule_queued_tasks().await;
+                }
+
+                // Always emit periodically (every 2s even when idle so DHT peer count updates live!)
+                if any_changed || tick_count % 4 == 0 {
+                    mgr.emit_snapshot().await;
+                }
+            }
+        });
+    }
+
+    async fn emit_snapshot(&self) {
+        if self.events_tx.receiver_count() > 0 {
+            let snap = self.snapshot().await;
+            let _ = self.events_tx.send(snap);
+        }
+    }
+}
+
+pub fn classify_source(raw: &str) -> Result<(TaskKind, String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("链接不能为空"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+
+    if lower.starts_with("magnet:?") {
+        let name = extract_magnet_display_name(trimmed)
+            .unwrap_or_else(|| {
+                let hash = extract_magnet_info_hash(trimmed).unwrap_or_else(|| "magnet".into());
+                format!("磁力任务 {}", &hash[..hash.len().min(12)])
+            });
+        return Ok((TaskKind::Torrent, trimmed.to_string(), name));
+    }
+
+    // Support bare 40-char SHA1 info-hash (e.g. copied from BT sites)
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let magnet = format!("magnet:?xt=urn:btih:{trimmed}");
+        return Ok((
+            TaskKind::Torrent,
+            magnet,
+            format!("磁力任务 {}", &trimmed[..12]),
+        ));
+    }
+
+    if lower.starts_with("thunder://") {
+        let decoded = decode_thunder_url(trimmed)?;
+        return classify_source(&decoded);
+    }
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = Url::parse(trimmed).with_context(|| format!("无效的 URL: {trimmed}"))?;
+        let path_lower = parsed.path().to_ascii_lowercase();
+        let file_name = parsed
+            .path_segments()
+            .and_then(|s| s.last())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| percent_encoding::percent_decode_str(s).decode_utf8().ok())
+            .map(|s| sanitize_filename(&s))
+            .unwrap_or_else(|| "download".to_string());
+
+        if path_lower.ends_with(".torrent") {
+            return Ok((TaskKind::Torrent, trimmed.to_string(), file_name));
+        }
+        return Ok((TaskKind::Http, trimmed.to_string(), file_name));
+    }
+
+    Err(anyhow!(
+        "不支持的链接格式，目前支持 HTTP/HTTPS 直链、Magnet 磁力链接、40 位 InfoHash、迅雷 thunder:// 链接以及 .torrent 种子文件"
+    ))
+}
+
+fn decode_thunder_url(url: &str) -> Result<String> {
+    let encoded = &url["thunder://".len()..];
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .context("无法解析 thunder:// 链接")?;
+    let text = String::from_utf8(bytes).context("thunder:// 链接编码无效")?;
+    let stripped = text
+        .strip_prefix("AA")
+        .and_then(|s| s.strip_suffix("ZZ"))
+        .unwrap_or(&text);
+    Ok(stripped.to_string())
+}
+
+fn extract_magnet_display_name(magnet: &str) -> Option<String> {
+    let parsed = Url::parse(magnet).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "dn" && !v.trim().is_empty() {
+            return Some(sanitize_filename(&v));
+        }
+    }
+    None
+}
+
+fn extract_magnet_info_hash(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(pos) = lower.find("urn:btih:") {
+        let rest = &raw[pos + 9..];
+        let hash: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !hash.is_empty() {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    if raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(raw.to_ascii_lowercase());
+    }
+    None
+}
+
+/// Extract high-confidence downloadable links (Magnet, 40-char InfoHash, .torrent URL, thunder://)
+/// from arbitrary clipboard text while ignoring regular web page URLs and plain prose.
+pub fn extract_clipboard_download_links(text: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim().trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+
+        // Direct line match
+        let candidate: Option<String> = if lower.starts_with("magnet:?xt=urn:") {
+            Some(trimmed.to_string())
+        } else if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(format!("magnet:?xt=urn:btih:{}", trimmed.to_ascii_lowercase()))
+        } else if lower.starts_with("thunder://") && trimmed.len() > 16 {
+            Some(trimmed.to_string())
+        } else if (lower.starts_with("http://") || lower.starts_with("https://"))
+            && Url::parse(trimmed)
+                .map(|u| u.path().to_ascii_lowercase().ends_with(".torrent"))
+                .unwrap_or(false)
+        {
+            Some(trimmed.to_string())
+        } else {
+            // Also scan inline magnet:? or thunder:// embedded inside a copied snippet
+            if let Some(pos) = lower.find("magnet:?xt=urn:") {
+                let token: String = trimmed[pos..]
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != '>')
+                    .collect();
+                if token.len() > 24 {
+                    Some(token)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(link) = candidate {
+            if seen.insert(link.clone()) {
+                results.push(link);
+            }
+        }
+    }
+
+    results
+}
+

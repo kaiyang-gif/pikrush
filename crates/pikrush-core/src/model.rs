@@ -1,0 +1,239 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Http,
+    Torrent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    FetchingMeta,
+    Downloading,
+    Paused,
+    Seeding,
+    Completed,
+    Error,
+}
+
+impl TaskStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, TaskStatus::FetchingMeta | TaskStatus::Downloading)
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, TaskStatus::Completed)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentState {
+    pub id: u32,
+    pub start: u64,
+    pub end: u64,
+    pub downloaded: u64,
+    pub completed: bool,
+}
+
+impl SegmentState {
+    pub fn total_len(&self) -> u64 {
+        if self.end >= self.start {
+            self.end - self.start + 1
+        } else {
+            0
+        }
+    }
+
+    pub fn current_offset(&self) -> u64 {
+        self.start.saturating_add(self.downloaded)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentFileInfo {
+    pub index: usize,
+    pub name: String,
+    pub length: u64,
+    pub downloaded: u64,
+    pub included: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadTask {
+    pub id: String,
+    pub kind: TaskKind,
+    pub name: String,
+    pub source: String,
+    pub save_dir: String,
+    pub file_path: Option<String>,
+    pub status: TaskStatus,
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub download_speed: u64,
+    pub upload_speed: u64,
+    pub eta_seconds: Option<u64>,
+    pub progress: f64,
+    pub threads: u32,
+    pub peers_live: u32,
+    pub peers_seen: u32,
+    pub supports_range: bool,
+    pub segments: Vec<SegmentState>,
+    pub files: Vec<TorrentFileInfo>,
+    pub info_hash: Option<String>,
+    pub retry_count: u32,
+    pub max_retries: u32,
+    pub error_message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+impl DownloadTask {
+    pub fn recompute_progress(&mut self) {
+        if self.total_bytes > 0 {
+            let pct = (self.downloaded_bytes as f64 / self.total_bytes as f64) * 100.0;
+            self.progress = pct.clamp(0.0, 100.0);
+        } else if self.status == TaskStatus::Completed {
+            self.progress = 100.0;
+        } else {
+            self.progress = 0.0;
+        }
+
+        if self.status == TaskStatus::Downloading
+            && self.download_speed > 0
+            && self.total_bytes > self.downloaded_bytes
+        {
+            self.eta_seconds = Some((self.total_bytes - self.downloaded_bytes) / self.download_speed);
+        } else {
+            self.eta_seconds = None;
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSettings {
+    pub download_dir: String,
+    pub max_concurrent_downloads: u32,
+    pub http_threads: u32,
+    /// 0 means unlimited bandwidth (default).
+    pub max_download_speed_bps: u64,
+    /// 0 means unlimited upload bandwidth.
+    pub max_upload_speed_bps: u64,
+    pub max_retries: u32,
+    /// Mainline DHT enabled by default for trackerless BitTorrent & Magnet peer discovery.
+    pub enable_dht: bool,
+    pub enable_upnp: bool,
+    pub seed_after_complete: bool,
+    pub user_agent: String,
+    /// Monitor system clipboard for magnet / torrent / thunder links.
+    #[serde(default = "default_true")]
+    pub clipboard_monitor: bool,
+    /// Bring window to front and open quick-add popup when clipboard link is detected.
+    #[serde(default = "default_true")]
+    pub clipboard_auto_popup: bool,
+    /// Hide to system tray instead of exiting when clicking the window close button.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        let download_dir = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(|| PathBuf::from("./downloads"))
+            .join("PikRush")
+            .to_string_lossy()
+            .to_string();
+
+        Self {
+            download_dir,
+            max_concurrent_downloads: 5,
+            http_threads: 16,
+            max_download_speed_bps: 0, // Unlimited by default
+            max_upload_speed_bps: 0,
+            max_retries: 5,
+            enable_dht: true,
+            enable_upnp: true,
+            seed_after_complete: false,
+            user_agent: "PikRush/0.1.0 (Rust High-Speed Downloader)".to_string(),
+            clipboard_monitor: true,
+            clipboard_auto_popup: true,
+            minimize_to_tray_on_close: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddTaskRequest {
+    /// One or more URLs / Magnet links separated by newlines.
+    pub source: String,
+    pub save_dir: Option<String>,
+    pub file_name: Option<String>,
+    pub threads: Option<u32>,
+    pub start_immediately: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddTorrentBytesRequest {
+    pub file_name: String,
+    /// Base64-encoded `.torrent` file bytes.
+    pub content_base64: String,
+    pub save_dir: Option<String>,
+    pub start_immediately: Option<bool>,
+    /// Optional explicit file indices to download; None downloads all files.
+    #[serde(default)]
+    pub only_files: Option<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentPreviewRequest {
+    pub file_name: String,
+    pub content_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentPreviewResponse {
+    pub name: String,
+    pub info_hash: String,
+    pub total_bytes: u64,
+    pub files: Vec<TorrentFileInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateTorrentFilesRequest {
+    pub task_id: String,
+    pub only_files: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalStats {
+    pub download_speed: u64,
+    pub upload_speed: u64,
+    pub active_count: u32,
+    pub queued_count: u32,
+    pub completed_count: u32,
+    pub paused_count: u32,
+    pub error_count: u32,
+    pub dht_enabled: bool,
+    pub dht_peers: u32,
+    pub speed_limit_bps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub tasks: Vec<DownloadTask>,
+    pub stats: GlobalStats,
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
