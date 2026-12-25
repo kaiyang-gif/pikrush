@@ -209,6 +209,34 @@ impl BtEngine {
         })
     }
 
+    /// Lightweight offline-only librqbit Session (zero listening ports, zero DHT, zero persistence)
+    /// used purely for instant `.torrent` metadata parsing when aria2c is the active BT backend.
+    pub async fn new_preview_only(data_dir: &Path, settings: &EngineSettings) -> Result<Self> {
+        let default_output = PathBuf::from(&settings.download_dir);
+        tokio::fs::create_dir_all(&default_output).await.ok();
+        let _ = data_dir;
+
+        let opts = SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            fastresume: false,
+            persistence: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            ..Default::default()
+        };
+
+        let session = Session::new_with_opts(default_output, opts)
+            .await
+            .context("failed to start preview-only librqbit parser")?;
+
+        Ok(Self {
+            session,
+            handles: RwLock::new(HashMap::new()),
+            auto_trackers: Arc::new(RwLock::new(Vec::new())),
+        })
+    }
+
     pub fn apply_limits(&self, download_bps: u64, upload_bps: u64) {
         self.session
             .ratelimits
@@ -469,7 +497,7 @@ impl BtEngine {
     }
 }
 
-async fn load_initial_trackers(cache_file: &Path) -> Vec<String> {
+pub async fn load_initial_trackers(cache_file: &Path) -> Vec<String> {
     let mut set = HashSet::new();
     let mut out = Vec::new();
 
@@ -491,14 +519,12 @@ async fn load_initial_trackers(cache_file: &Path) -> Vec<String> {
     out
 }
 
-async fn refresh_public_trackers_bg(store: Arc<RwLock<Vec<String>>>, cache_file: PathBuf) {
-    let Ok(client) = reqwest::Client::builder()
+pub async fn refresh_public_trackers_to_cache(cache_file: &Path) -> Option<Vec<String>> {
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
-        .user_agent("PikRush/0.2.0")
+        .user_agent(crate::model::DEFAULT_BROWSER_USER_AGENT)
         .build()
-    else {
-        return;
-    };
+        .ok()?;
 
     let mut fetched = Vec::new();
     let mut seen = HashSet::new();
@@ -523,7 +549,7 @@ async fn refresh_public_trackers_bg(store: Arc<RwLock<Vec<String>>>, cache_file:
     }
 
     if fetched.is_empty() {
-        return;
+        return None;
     }
 
     // Merge with curated built-ins and cap at 60 best trackers
@@ -535,9 +561,15 @@ async fn refresh_public_trackers_bg(store: Arc<RwLock<Vec<String>>>, cache_file:
     fetched.truncate(60);
 
     let payload = fetched.join("\n");
-    let _ = tokio::fs::write(&cache_file, payload).await;
+    let _ = tokio::fs::write(cache_file, payload).await;
     info!(count = fetched.len(), "auto-synced public BT trackers in background");
-    *store.write().await = fetched;
+    Some(fetched)
+}
+
+async fn refresh_public_trackers_bg(store: Arc<RwLock<Vec<String>>>, cache_file: PathBuf) {
+    if let Some(fetched) = refresh_public_trackers_to_cache(&cache_file).await {
+        *store.write().await = fetched;
+    }
 }
 
 fn is_valid_tracker_url(s: &str) -> bool {

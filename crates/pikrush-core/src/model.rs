@@ -130,6 +130,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_cf_mode() -> String {
+    "domains".to_string()
+}
+
+fn default_cf_domains() -> String {
+    "github.com, raw.githubusercontent.com, objects.githubusercontent.com, release-assets.githubusercontent.com, codeload.github.com, huggingface.co, download.nvidia.com, us.download.nvidia.com, archive.org, sourceforge.net".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     pub download_dir: String,
@@ -157,9 +165,27 @@ pub struct EngineSettings {
     /// Automatically merge built-in and auto-updated high-availability public trackers in background (zero manual config).
     #[serde(default = "default_true")]
     pub auto_sync_trackers: bool,
-    /// Optional SOCKS5 proxy for BitTorrent peer/tracker traffic, e.g. socks5://127.0.0.1:7890
+    /// Optional SOCKS5/HTTP proxy for BitTorrent peer/tracker traffic, e.g. socks5://127.0.0.1:7890
     #[serde(default)]
     pub bt_proxy_url: String,
+    /// Prefer embedded aria2c BitTorrent engine with forced RC4 encryption and dual-stack DHT.
+    #[serde(default = "default_true")]
+    pub use_aria2_bt: bool,
+    /// Force BitTorrent protocol encryption (MSE/PE) to bypass ISP DPI throttling.
+    #[serde(default = "default_true")]
+    pub bt_force_encryption: bool,
+    /// Optional Cloudflare Worker base URL for free overseas HTTP direct-link acceleration.
+    #[serde(default)]
+    pub cf_worker_url: String,
+    /// Optional secret token matching AUTH_TOKEN in the user's Cloudflare Worker.
+    #[serde(default)]
+    pub cf_worker_token: String,
+    /// "off" | "domains" | "all"
+    #[serde(default = "default_cf_mode")]
+    pub cf_worker_mode: String,
+    /// Comma-separated hostnames accelerated via Cloudflare Worker when mode == "domains".
+    #[serde(default = "default_cf_domains")]
+    pub cf_worker_domains: String,
 }
 
 impl Default for EngineSettings {
@@ -187,6 +213,12 @@ impl Default for EngineSettings {
             minimize_to_tray_on_close: true,
             auto_sync_trackers: true,
             bt_proxy_url: String::new(),
+            use_aria2_bt: true,
+            bt_force_encryption: true,
+            cf_worker_url: String::new(),
+            cf_worker_token: String::new(),
+            cf_worker_mode: default_cf_mode(),
+            cf_worker_domains: default_cf_domains(),
         }
     }
 }
@@ -251,6 +283,12 @@ pub struct GlobalStats {
     pub dht_enabled: bool,
     pub dht_peers: u32,
     pub speed_limit_bps: u64,
+    /// Active BitTorrent engine label ("aria2" or "librqbit")
+    #[serde(default)]
+    pub bt_engine_name: String,
+    /// Whether Cloudflare Worker direct-link acceleration is configured and active
+    #[serde(default)]
+    pub cf_worker_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

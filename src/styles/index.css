@@ -1156,6 +1156,11 @@ body,
   background: var(--bg-surface-subtle);
 }
 
+.text-input option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
 .input-row {
   display: flex;
   gap: 8px;

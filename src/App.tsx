@@ -28,6 +28,8 @@ const EMPTY_STATS: GlobalStats = {
   dht_enabled: true,
   dht_peers: 0,
   speed_limit_bps: 0,
+  bt_engine_name: "aria2",
+  cf_worker_active: false,
 };
 
 export const App: React.FC = () => {

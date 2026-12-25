@@ -1,8 +1,9 @@
-use crate::bt_engine::BtEngine;
+use crate::aria2_engine::BtBackend;
 use crate::hls_engine::{run_hls_download, try_ffmpeg_merge_av};
 use crate::http_engine::{
     build_http_client, build_segments, ensure_unique_file_path, part_path_for, probe_http_target,
-    run_http_download, sanitize_filename, HttpRunOutcome, LiveSegmentProgress,
+    resolve_accelerated_url, run_http_download, sanitize_filename, HttpRunOutcome,
+    LiveSegmentProgress,
 };
 use crate::model::{
     now_ms, AddTaskRequest, AddTorrentBytesRequest, DownloadTask, EngineSettings, EngineSnapshot,
@@ -38,13 +39,20 @@ pub struct DownloadManager {
     http_runtimes: RwLock<HashMap<String, ActiveHttpRuntime>>,
     http_client: Client,
     rate_limiter: Arc<RateLimiter>,
-    bt_engine: Arc<BtEngine>,
+    bt_engine: Arc<BtBackend>,
     events_tx: broadcast::Sender<EngineSnapshot>,
     data_dir: PathBuf,
 }
 
 impl DownloadManager {
     pub async fn new(data_dir: PathBuf) -> Result<Arc<Self>> {
+        Self::new_with_aria2_hint(data_dir, None).await
+    }
+
+    pub async fn new_with_aria2_hint(
+        data_dir: PathBuf,
+        bundled_aria2_hint: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         tokio::fs::create_dir_all(&data_dir).await?;
         let db_path = data_dir.join("pikrush.db");
         let store = Arc::new(TaskStore::open(&db_path)?);
@@ -53,7 +61,9 @@ impl DownloadManager {
 
         let http_client = build_http_client(&settings.user_agent)?;
         let rate_limiter = Arc::new(RateLimiter::new(settings.max_download_speed_bps));
-        let bt_engine = Arc::new(BtEngine::new(&data_dir, &settings).await?);
+        let bt_engine = Arc::new(
+            BtBackend::new(&data_dir, &settings, bundled_aria2_hint.as_deref()).await?,
+        );
 
         let loaded_tasks = store.load_all_tasks()?;
         let mut task_map = HashMap::new();
@@ -103,12 +113,18 @@ impl DownloadManager {
         if next.download_dir.trim().is_empty() {
             next.download_dir = EngineSettings::default().download_dir;
         }
+        next.cf_worker_url = next.cf_worker_url.trim().trim_end_matches('/').to_string();
+        next.cf_worker_token = next.cf_worker_token.trim().to_string();
+        if !matches!(next.cf_worker_mode.as_str(), "off" | "domains" | "all") {
+            next.cf_worker_mode = "domains".to_string();
+        }
         tokio::fs::create_dir_all(&next.download_dir).await.ok();
 
         self.store.save_settings(&next)?;
         self.rate_limiter.set_limit(next.max_download_speed_bps);
         self.bt_engine
-            .apply_limits(next.max_download_speed_bps, next.max_upload_speed_bps);
+            .apply_limits(next.max_download_speed_bps, next.max_upload_speed_bps)
+            .await;
 
         *self.settings.write().await = next.clone();
         self.emit_snapshot().await;
@@ -126,6 +142,9 @@ impl DownloadManager {
         let tasks = self.list_tasks().await;
         let settings = self.settings.read().await;
         let (dht_enabled, dht_peers) = self.bt_engine.dht_status();
+        let bt_engine_name = self.bt_engine.engine_name().to_string();
+        let cf_worker_active = !settings.cf_worker_url.trim().is_empty()
+            && settings.cf_worker_mode != "off";
 
         let mut download_speed = 0u64;
         let mut upload_speed = 0u64;
@@ -166,6 +185,8 @@ impl DownloadManager {
                 dht_enabled,
                 dht_peers,
                 speed_limit_bps: settings.max_download_speed_bps,
+                bt_engine_name,
+                cf_worker_active,
             },
         }
     }
@@ -640,6 +661,7 @@ impl DownloadManager {
             }
             mgr.emit_snapshot().await;
 
+            let settings_snap = mgr.settings.read().await.clone();
             let result = run_hls_download(
                 mgr.http_client.clone(),
                 task.source.clone(),
@@ -648,6 +670,7 @@ impl DownloadManager {
                 task.threads,
                 task.max_retries,
                 task.headers.clone(),
+                settings_snap,
                 progress.clone(),
                 mgr.rate_limiter.clone(),
                 cancel_rx,
@@ -717,7 +740,13 @@ impl DownloadManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             let task_id = task.id.clone();
-            let custom_headers = task.headers.clone();
+            let settings_snap = mgr.settings.read().await.clone();
+            let mut custom_headers = task.headers.clone();
+            let (effective_source, accelerated) =
+                resolve_accelerated_url(&task.source, &mut custom_headers, &settings_snap);
+            if accelerated {
+                info!(task_id = %task_id, origin = %task.source, "Accelerating HTTP download via Cloudflare Worker");
+            }
             let audio_url = task.audio_url.clone();
             let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -727,7 +756,7 @@ impl DownloadManager {
                     let fp = PathBuf::from(existing_fp);
                     if !task.segments.is_empty() && task.total_bytes > 0 && part_path_for(&fp).exists() {
                         (
-                            task.source.clone(),
+                            effective_source.clone(),
                             fp,
                             task.total_bytes,
                             task.supports_range,
@@ -736,7 +765,7 @@ impl DownloadManager {
                     } else {
                         match probe_http_target(
                             &mgr.http_client,
-                            &task.source,
+                            &effective_source,
                             Some(&task.name),
                             &custom_headers,
                         )
@@ -761,7 +790,7 @@ impl DownloadManager {
                     };
                     match probe_http_target(
                         &mgr.http_client,
-                        &task.source,
+                        &effective_source,
                         custom_name,
                         &custom_headers,
                     )
@@ -812,7 +841,10 @@ impl DownloadManager {
                         return;
                     }
                     t.name = final_name;
-                    t.source = final_url.clone();
+                    // Preserve original source URL when accelerated via Cloudflare Worker so UI & resume stay clean
+                    if !accelerated {
+                        t.source = final_url.clone();
+                    }
                     t.file_path = Some(target_path.to_string_lossy().to_string());
                     t.total_bytes = total_bytes;
                     t.supports_range = supports_range;
@@ -857,11 +889,14 @@ impl DownloadManager {
                             ".pikrush_audio_{}.m4a",
                             uuid::Uuid::new_v4().simple()
                         ));
+                        let mut a_headers = task.headers.clone();
+                        let (eff_a_url, _) =
+                            resolve_accelerated_url(a_url, &mut a_headers, &settings_snap);
                         if let Ok(a_probe) = probe_http_target(
                             &mgr.http_client,
-                            a_url,
+                            &eff_a_url,
                             Some("audio.m4a"),
-                            &custom_headers,
+                            &a_headers,
                         )
                         .await
                         {
@@ -875,7 +910,7 @@ impl DownloadManager {
                                     a_probe.total_bytes,
                                     a_probe.supports_range,
                                     task.max_retries,
-                                    custom_headers.clone(),
+                                    a_headers,
                                     a_prog,
                                     mgr.rate_limiter.clone(),
                                     cancel_rx,

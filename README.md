@@ -1,37 +1,36 @@
-# PikRush — Rust 全能本地高速下载器
+# PikRush v0.5.0 — 黑金全能高速下载器
 
-基于 **Rust + Tokio + librqbit + Tauri 2 + React** 构建的跨平台桌面下载客户端，融合类 PikPak / Motrix 的清爽交互体验与原生高性能多线程内核。
+基于 **Rust + Tokio + 内置 aria2 加密内核 + Tauri 2 + React** 构建的跨平台黑金桌面下载客户端，融合多线程直链、Cloudflare 免费海外加速、强力加密 BT/磁力下载与免开发者模式浏览器视频嗅探。
 
 ## 核心特性
 
-- **HTTP / HTTPS 多线程分片引擎**
-  - 自动探测服务端 `Accept-Ranges` 与 `Content-Disposition` 真实文件名
-  - 支持 1–64 线程并发分片写入同一目标文件，默认 **不限带宽（0 限速）**
-  - 分片级断点续传：进度持久化到 SQLite，暂停或重启软件后从精确字节偏移续传
-  - 断网/异常指数退避自动重试，不支持 Range 的直链自动平滑降级为单流下载
-- **纯 Rust BitTorrent / 磁力引擎（免手动加 Tracker）**
-  - 内置完整 **Mainline DHT**（去中心化节点发现）+ **PEX** + **LSD** + **TCP/uTP 双栈监听** + **UPnP 端口自动映射**
-  - 直接粘贴 `magnet:?xt=...`、40 位 InfoHash、`.torrent` 链接，或拖入本地 `.torrent` 文件即可自动寻源拉取
-  - **种子内按需勾选部分文件**：导入 `.torrent` 时实时预览全部文件（支持「全选 / 仅选视频 / 反选」），也可在任务详情栏中对已有 BT/磁力任务动态增减下载文件
-  - 支持实时查看活跃/累计节点数、上传下载速率、种子内文件列表与进度
-- **桌面原生体验（剪贴板监听 & 系统托盘常驻）**
-  - **剪贴板自动监听弹窗**：后台自动捕获复制的 `magnet:?`、40 位 InfoHash、`.torrent` 链接和迅雷 `thunder://` 链接（忽略普通网页链接防打扰），自动呼出窗口并一键开下
-  - **系统托盘常驻**：点击关闭按钮默认最小化到托盘继续下载，托盘悬停显示实时下载速率，右键支持显示/隐藏窗口、全部开始/暂停与安全退出
-- **链接兼容与批量管理**
-  - 支持多行批量粘贴添加，支持自动解码迅雷 `thunder://` 链接
-  - 任务队列并发调度、全局/单任务暂停继续、随时切换限速档位、深浅色主题切换
-
-> **客观说明**：PikRush 是纯本地开源下载器，无带宽上限且免手动配置 Tracker；只要公网 DHT / BT 网络存在活跃节点或 HTTP 源站可达即可满速下载。对于全网 0 做种的“死种”，由于不存在商业私有云缓存集群，纯本地客户端无法凭空还原数据。
+- **内置 aria2 强力加密 BT / 磁力内核（Motrix 同款）**
+  - 默认启用 **BT 协议强制加密**（`--bt-force-encryption=true --bt-min-crypto-level=arc4`），绕开运营商对明文 BitTorrent 的限速与掐断
+  - IPv4 + IPv6 双栈 **Mainline DHT** + **PEX** + **LPD** + 后台自动同步云端高可用公共 Tracker（免手动维护）
+  - **种子内按需勾选部分文件**：导入 `.torrent` 时实时预览文件列表，支持下载中动态勾选/取消
+  - 若目标环境未检测到 `aria2c`，自动无缝回退至纯 Rust `librqbit` DHT 内核
+- **Cloudflare 免费海外直链加速 + 16 线程 HTTP 分片引擎**
+  - 自带零服务器成本的 [cloudflare-worker/worker.js](cloudflare-worker/worker.js)，支持全流式 Range 206 透传与 `AUTH_TOKEN` 防盗刷
+  - 在「引擎设置」填入 Worker 地址后，GitHub / HuggingFace / NVIDIA 等海外链接自动走 Cloudflare + 16 线程并发拉满宽带
+  - 内置 Chrome 134 浏览器指纹防 403，支持分片级断点续传（SQLite 持久化）与 HLS `.m3u8` / DASH 音画自动最高画质合并
+- **免开发者模式浏览器嗅探（油猴/脚本猫脚本 + Edge/Chrome 扩展）**
+  - [userscript/pikrush-helper.user.js](userscript/pikrush-helper.user.js)：配合官方商店版「篡改猴 Tampermonkey / 脚本猫 ScriptCat」，**无需开启浏览器开发者模式**即可在抖音/B站/网页视频上悬浮黑金下载条并接管磁力与文件链接
+  - [browser-extension/](browser-extension/)：完整 Manifest V3 扩展包（可免费提交至 Microsoft Edge Add-ons 商店免开发者模式使用）
+- **黑金桌面原生体验**
+  - 无边框黑金 UI + 自定义黑金图标、系统托盘常驻、剪贴板自动捕获 `magnet:?` / 40 位 InfoHash / `.torrent` / `thunder://` 弹窗
 
 ## 项目结构
 
 ```text
 pikrush/
 ├── crates/
-│   ├── pikrush-core/      # 纯 Rust 下载核心（HTTP 分片引擎、librqbit DHT BT 引擎、SQLite 持久化、队列调度）
-│   └── pikrush-server/    # 可选的本地 HTTP + WebSocket 预览/守护进程模式
-├── src-tauri/             # Tauri 2 原生桌面端封装（IPC 命令、实时事件流、原生文件夹选择器）
-└── src/                   # React + TypeScript 桌面界面（同时兼容 Tauri 原生 IPC 与浏览器预览）
+│   ├── pikrush-core/      # Rust 核心引擎（HTTP 多线程、CF Worker 加速、aria2 加密侧车、librqbit、HLS）
+│   └── pikrush-server/    # 可选本地 Web 守护进程模式
+├── src-tauri/             # Tauri 2 原生桌面封装（系统托盘、剪贴板监听、127.0.0.1:16889 桥接服务）
+├── src/                   # React + TypeScript 黑金桌面界面
+├── cloudflare-worker/     # 免费 Cloudflare Worker 海外直链加速节点
+├── userscript/            # 免开发者模式油猴/脚本猫黑金嗅探脚本
+└── browser-extension/     # Manifest V3 Chrome/Edge 嗅探扩展
 ```
 
 ## 快速运行与安装

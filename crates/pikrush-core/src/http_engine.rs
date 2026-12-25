@@ -1,10 +1,11 @@
-use crate::model::SegmentState;
+use crate::model::{EngineSettings, SegmentState};
 use crate::ratelimit::RateLimiter;
 use anyhow::{anyhow, Context, Result};
 use percent_encoding::percent_decode_str;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{header, Client, RequestBuilder, StatusCode};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -85,6 +86,92 @@ pub fn apply_custom_headers(
         }
     }
     req
+}
+
+fn is_local_or_private_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+            }
+            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+        };
+    }
+    false
+}
+
+/// Transparently route matching overseas HTTP/HTTPS URLs through the user's free Cloudflare Worker.
+/// Returns `(effective_request_url, was_accelerated)`.
+pub fn resolve_accelerated_url(
+    original_url: &str,
+    headers: &mut HashMap<String, String>,
+    settings: &EngineSettings,
+) -> (String, bool) {
+    let worker_raw = settings.cf_worker_url.trim().trim_end_matches('/');
+    if worker_raw.is_empty() || settings.cf_worker_mode == "off" {
+        return (original_url.to_string(), false);
+    }
+
+    let Ok(mut worker_url) = Url::parse(worker_raw) else {
+        return (original_url.to_string(), false);
+    };
+    if !matches!(worker_url.scheme(), "http" | "https") {
+        return (original_url.to_string(), false);
+    }
+
+    let Ok(target_url) = Url::parse(original_url) else {
+        return (original_url.to_string(), false);
+    };
+    if !matches!(target_url.scheme(), "http" | "https") {
+        return (original_url.to_string(), false);
+    }
+
+    let Some(target_host) = target_url.host_str().map(|s| s.to_ascii_lowercase()) else {
+        return (original_url.to_string(), false);
+    };
+
+    // Never double-wrap requests already pointed at the worker host+port
+    if worker_url
+        .host_str()
+        .map(|wh| wh.eq_ignore_ascii_case(&target_host))
+        .unwrap_or(false)
+        && worker_url.port_or_known_default() == target_url.port_or_known_default()
+    {
+        return (original_url.to_string(), false);
+    }
+
+    let matched = match settings.cf_worker_mode.as_str() {
+        "all" => !is_local_or_private_host(&target_host),
+        "domains" => {
+            let allow_explicit_local = settings
+                .cf_worker_domains
+                .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                .map(|s| s.trim().trim_start_matches("*.").to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .any(|rule| target_host == rule || target_host.ends_with(&format!(".{rule}")));
+            allow_explicit_local
+        }
+        _ => false,
+    };
+
+    if !matched {
+        return (original_url.to_string(), false);
+    }
+
+    worker_url.query_pairs_mut().append_pair("url", original_url);
+    let token = settings.cf_worker_token.trim();
+    if !token.is_empty() {
+        headers.insert("X-PikRush-Token".to_string(), token.to_string());
+    }
+
+    (worker_url.to_string(), true)
 }
 
 pub async fn probe_http_target(
@@ -744,13 +831,32 @@ fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
 
 fn filename_from_url(url_str: &str) -> Option<String> {
     let parsed = Url::parse(url_str).ok()?;
-    let seg = parsed.path_segments()?.next_back()?;
-    let decoded = percent_decode_str(seg).decode_utf8().ok()?.trim().to_string();
-    if decoded.is_empty() || decoded == "/" {
-        None
-    } else {
-        Some(decoded)
+    let seg = parsed.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
+    let decoded = percent_decode_str(seg)
+        .decode_utf8()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if !decoded.is_empty() && decoded != "/" {
+        return Some(decoded);
     }
+    // If proxied through a Cloudflare Worker (`https://worker.dev/?url=https%3A%2F%2F...`),
+    // extract filename from the inner original URL.
+    for (k, v) in parsed.query_pairs() {
+        if k == "url" && !v.trim().is_empty() {
+            if let Ok(inner) = Url::parse(v.trim()) {
+                if let Some(inner_seg) = inner.path_segments().and_then(|mut s| s.next_back()) {
+                    if let Ok(inner_dec) = percent_decode_str(inner_seg).decode_utf8() {
+                        let clean = inner_dec.trim().to_string();
+                        if !clean.is_empty() && clean != "/" {
+                            return Some(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn sanitize_filename(name: &str) -> String {

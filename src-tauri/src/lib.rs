@@ -268,6 +268,8 @@ async fn bridge_ping(AxumState(state): AxumState<BridgeState>) -> impl IntoRespo
         "active_count": snap.stats.active_count,
         "download_speed": snap.stats.download_speed,
         "dht_peers": snap.stats.dht_peers,
+        "bt_engine": snap.stats.bt_engine_name,
+        "cf_worker_active": snap.stats.cf_worker_active,
     }))
 }
 
@@ -443,8 +445,11 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("./pikrush-data"));
 
-            let manager = tauri::async_runtime::block_on(DownloadManager::new(data_dir))
-                .expect("failed to initialize PikRush DownloadManager");
+            let bundled_aria2 = app.path().resource_dir().ok();
+            let manager = tauri::async_runtime::block_on(
+                DownloadManager::new_with_aria2_hint(data_dir, bundled_aria2),
+            )
+            .expect("failed to initialize PikRush DownloadManager");
 
             if let Err(e) = setup_system_tray(app, manager.clone()) {
                 warn!("failed to initialize system tray: {e}");
@@ -467,8 +472,13 @@ pub fn run() {
                                 snapshot.stats.active_count
                             )
                         } else {
+                            let eng = if snapshot.stats.bt_engine_name == "aria2" {
+                                "aria2 加密引擎"
+                            } else {
+                                "DHT"
+                            };
                             format!(
-                                "PikRush · 待命中 (DHT {} 节点)",
+                                "PikRush · 待命中 ({eng} · {} 节点)",
                                 snapshot.stats.dht_peers
                             )
                         };
@@ -493,9 +503,12 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
+                    api.prevent_close();
                     let mgr = state.manager.clone();
+                    let app_handle = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         mgr.shutdown().await;
+                        app_handle.exit(0);
                     });
                 }
             }

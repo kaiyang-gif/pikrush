@@ -184,12 +184,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         <div className="dht-status-row">
-          <span>
+          <span title={stats.bt_engine_name === "aria2" ? "内置 aria2 强制加密 BT 内核 + 自动 Tracker" : "内置 Rust librqbit DHT 内核"}>
             <span className={`dht-dot ${stats.dht_enabled ? "" : "off"}`} />
-            {stats.dht_enabled ? `DHT · ${stats.dht_peers} 节点` : "DHT 已关闭"}
+            {stats.bt_engine_name === "aria2"
+              ? `aria2 加密 · ${stats.dht_peers}`
+              : stats.dht_enabled
+              ? `DHT · ${stats.dht_peers} 节点`
+              : "DHT 已关闭"}
           </span>
-          <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-            {stats.speed_limit_bps > 0 ? `限速 ${formatSpeed(stats.speed_limit_bps)}` : "全速不限"}
+          <span
+            className="mono"
+            style={{
+              fontSize: 11,
+              color: stats.cf_worker_active ? "var(--accent-bright)" : "var(--text-muted)",
+              fontWeight: stats.cf_worker_active ? 600 : 400,
+            }}
+          >
+            {stats.cf_worker_active
+              ? "CF 加速中"
+              : stats.speed_limit_bps > 0
+              ? `限速 ${formatSpeed(stats.speed_limit_bps)}`
+              : "全速不限"}
           </span>
         </div>
       </div>

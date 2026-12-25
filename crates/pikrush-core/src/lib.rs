@@ -1,3 +1,4 @@
+pub mod aria2_engine;
 pub mod bt_engine;
 pub mod hls_engine;
 pub mod http_engine;
@@ -372,6 +373,227 @@ mod tests {
         assert_eq!(saved.len(), 8192);
         assert_eq!(&saved[..4096], &[0x47u8; 4096]);
         assert_eq!(&saved[4096..], &[0x48u8; 4096]);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_aria2_encrypted_sidecar_is_active_when_installed() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let snap = mgr.snapshot().await;
+        if crate::aria2_engine::find_aria2c_binary(None).is_some() {
+            assert_eq!(
+                snap.stats.bt_engine_name, "aria2",
+                "aria2c should be selected automatically when binary is present"
+            );
+            assert!(snap.stats.dht_enabled);
+            assert!(snap.stats.dht_peers > 0, "auto-synced trackers should be loaded");
+        }
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_cf_worker_url_rewrite_and_end_to_end_accelerated_download() {
+        use crate::http_engine::resolve_accelerated_url;
+        use axum::extract::Query;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Rule & security unit checks
+        let mut s = EngineSettings::default();
+        s.cf_worker_url = "https://pikrush-boost.example.workers.dev/".to_string();
+        s.cf_worker_token = "tok123".to_string();
+        s.cf_worker_mode = "domains".to_string();
+
+        let mut h = HashMap::new();
+        let (eff, accel) = resolve_accelerated_url(
+            "https://objects.githubusercontent.com/org/repo/app.exe",
+            &mut h,
+            &s,
+        );
+        assert!(accel);
+        assert!(eff.starts_with("https://pikrush-boost.example.workers.dev/?url="));
+        assert_eq!(h.get("X-PikRush-Token").map(String::as_str), Some("tok123"));
+
+        let mut h2 = HashMap::new();
+        let (eff2, accel2) =
+            resolve_accelerated_url("https://dl.domestic.cn/file.zip", &mut h2, &s);
+        assert!(!accel2);
+        assert_eq!(eff2, "https://dl.domestic.cn/file.zip");
+        assert!(!h2.contains_key("X-PikRush-Token"));
+
+        // Mode "all" accelerates public hosts but skips localhost/private IPs
+        s.cf_worker_mode = "all".to_string();
+        let mut h3 = HashMap::new();
+        let (_, accel_local) =
+            resolve_accelerated_url("http://127.0.0.1:8080/local.bin", &mut h3, &s);
+        assert!(!accel_local);
+        let (_, accel_pub) =
+            resolve_accelerated_url("https://cdn.overseas.io/model.gguf", &mut h3, &s);
+        assert!(accel_pub);
+
+        // 2. End-to-end 4-thread Range 206 download through a mock Cloudflare Worker
+        let payload_len = 1024 * 1024;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| ((i * 19 + 7) & 0xFF) as u8)
+            .collect();
+
+        // Origin server (no Content-Disposition, so filename must be unwrapped from ?url=)
+        let origin_data = Arc::new(payload.clone());
+        let origin_app = Router::new()
+            .route(
+                "/downloads/release-v0.5.0.bin",
+                get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
+                    let total = data.len();
+                    if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(spec) = rv.strip_prefix("bytes=") {
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let end: usize = parts
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            let slice = data[start..=end].to_vec();
+                            let mut rh = HeaderMap::new();
+                            rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                            rh.insert(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                            );
+                            rh.insert(
+                                header::CONTENT_LENGTH,
+                                slice.len().to_string().parse().unwrap(),
+                            );
+                            return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
+                        }
+                    }
+                    let mut rh = HeaderMap::new();
+                    rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                    rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                    (StatusCode::OK, rh, Body::from((*data).clone()))
+                }),
+            )
+            .with_state(origin_data);
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(origin_listener, origin_app).await.unwrap();
+        });
+
+        // Mock Cloudflare Worker enforcing X-PikRush-Token and streaming upstream Range responses
+        let worker_hits = Arc::new(AtomicUsize::new(0));
+        let worker_hits_state = worker_hits.clone();
+        let worker_client = reqwest::Client::new();
+        let worker_app = Router::new().route(
+            "/",
+            get(
+                move |Query(q): Query<HashMap<String, String>>, headers: HeaderMap| {
+                    let hits = worker_hits_state.clone();
+                    let client = worker_client.clone();
+                    async move {
+                        let tok = headers
+                            .get("x-pikrush-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if tok != "supersecret" {
+                            return (StatusCode::FORBIDDEN, HeaderMap::new(), Body::from("bad token"));
+                        }
+                        let Some(target) = q.get("url") else {
+                            return (StatusCode::BAD_REQUEST, HeaderMap::new(), Body::from("no url"));
+                        };
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let mut req = client.get(target);
+                        if let Some(rng) = headers.get(header::RANGE) {
+                            req = req.header(header::RANGE, rng.clone());
+                        }
+                        let upstream = req.send().await.unwrap();
+                        let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap();
+                        let mut rh = HeaderMap::new();
+                        for name in [
+                            header::CONTENT_LENGTH,
+                            header::CONTENT_RANGE,
+                            header::ACCEPT_RANGES,
+                        ] {
+                            if let Some(val) = upstream.headers().get(&name) {
+                                rh.insert(name, val.clone());
+                            }
+                        }
+                        let bytes = upstream.bytes().await.unwrap();
+                        (status, rh, Body::from(bytes))
+                    }
+                },
+            ),
+        );
+
+        let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_addr = worker_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(worker_listener, worker_app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = tmp.path().join("dl").to_string_lossy().to_string();
+        settings.cf_worker_url = format!("http://{worker_addr}");
+        settings.cf_worker_token = "supersecret".to_string();
+        settings.cf_worker_mode = "domains".to_string();
+        settings.cf_worker_domains = "127.0.0.1".to_string();
+        settings.http_threads = 4;
+        mgr.update_settings(settings).await.unwrap();
+
+        let snap = mgr.snapshot().await;
+        assert!(snap.stats.cf_worker_active);
+
+        let origin_url = format!("http://{origin_addr}/downloads/release-v0.5.0.bin");
+        let created = mgr
+            .add_tasks(AddTaskRequest {
+                source: origin_url.clone(),
+                save_dir: None,
+                file_name: None,
+                threads: Some(4),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+            })
+            .await
+            .unwrap();
+        let task_id = created[0].id.clone();
+
+        let mut completed = None;
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == task_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                completed = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("CF accelerated task failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let done = completed.expect("CF accelerated download did not finish");
+        assert!(
+            worker_hits.load(Ordering::SeqCst) >= 4,
+            "expected >= 4 worker hits across 4 threads"
+        );
+        assert_eq!(done.name, "release-v0.5.0.bin");
+        assert_eq!(
+            done.source, origin_url,
+            "original source URL must be preserved cleanly in UI/DB"
+        );
+        let saved = tokio::fs::read(done.file_path.unwrap()).await.unwrap();
+        assert_eq!(saved, payload);
 
         mgr.shutdown().await;
     }

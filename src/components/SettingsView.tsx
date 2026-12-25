@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { FolderOpen, Gauge, HardDrive, Magnet, Save } from "lucide-react";
+import { FolderOpen, Gauge, Globe, HardDrive, Magnet, Save } from "lucide-react";
 import { api, isTauriRuntime } from "../api";
 import type { EngineSettings } from "../types";
 
@@ -199,8 +199,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <section className="settings-card">
           <h3>
             <Magnet size={17} color="var(--accent)" />
-            <span>BitTorrent 与 Mainline DHT 网络</span>
+            <span>BitTorrent 加密内核与 Mainline DHT 网络</span>
           </h3>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>启用内置 aria2 强力 BT 引擎（Motrix 同款，推荐）</strong>
+              <span>采用独立 aria2c 引擎处理磁力与种子，支持双栈 DHT、PEX、LPD 与协议加密（重启生效）</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.use_aria2_bt}
+                onChange={(e) => setForm({ ...form, use_aria2_bt: e.target.checked })}
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>强制开启 BT 协议加密（RC4 混淆防限速）</strong>
+              <span>强制加密 BT 握手与流量，有效绕开国内运营商对明文 BitTorrent 的限速与掐断（重启生效）</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.bt_force_encryption}
+                disabled={!form.use_aria2_bt}
+                onChange={(e) => setForm({ ...form, bt_force_encryption: e.target.checked })}
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
 
           <div className="setting-row">
             <div className="setting-desc">
@@ -235,7 +266,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="setting-row">
             <div className="setting-desc">
               <strong>后台自动同步公共加速节点（免手动维护）</strong>
-              <span>启动时自动合并内置与云端实时高可用公共 Tracker，配合 IPv6 + DHT 双栈寻源（重启生效）</span>
+              <span>启动时自动合并内置与云端实时高可用公共 Tracker，配合 IPv6 + DHT 双栈寻源</span>
             </div>
             <label className="switch">
               <input
@@ -251,16 +282,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="field-group">
             <label className="field-label" htmlFor="set-bt-proxy">
-              <span>BT SOCKS5 代理（可选，重启生效）</span>
+              <span>BT 代理地址（可选，重启生效）</span>
               <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                留空直连；如遇运营商阻断 BT 可填本机代理
+                留空直连；如遇运营商阻断 BT 可填本机 HTTP/SOCKS5 代理
               </span>
             </label>
             <input
               id="set-bt-proxy"
               className="text-input mono"
               type="text"
-              placeholder="例如: socks5://127.0.0.1:7890"
+              placeholder="例如: http://127.0.0.1:7890"
               value={form.bt_proxy_url || ""}
               onChange={(e) => setForm({ ...form, bt_proxy_url: e.target.value })}
             />
@@ -281,6 +312,82 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
               <span className="switch-slider" />
             </label>
+          </div>
+        </section>
+
+        <section className="settings-card">
+          <h3>
+            <Globe size={17} color="var(--accent)" />
+            <span>Cloudflare 免费海外直链加速（16 线程中转）</span>
+          </h3>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-cf-url">
+              <span>Cloudflare Worker 加速地址</span>
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                部署 cloudflare-worker/worker.js 后粘贴到此，留空不启用
+              </span>
+            </label>
+            <input
+              id="set-cf-url"
+              className="text-input mono"
+              type="url"
+              placeholder="例如: https://pikrush-boost.your-subdomain.workers.dev"
+              value={form.cf_worker_url || ""}
+              onChange={(e) => setForm({ ...form, cf_worker_url: e.target.value })}
+            />
+          </div>
+
+          <div className="two-col">
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-cf-mode">
+                <span>直链加速范围</span>
+              </label>
+              <select
+                id="set-cf-mode"
+                className="text-input"
+                value={form.cf_worker_mode || "domains"}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    cf_worker_mode: e.target.value as "off" | "domains" | "all",
+                  })
+                }
+              >
+                <option value="domains">仅加速指定海外域名（推荐）</option>
+                <option value="all">加速所有外部 HTTP/HTTPS 直链</option>
+                <option value="off">暂时关闭加速</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-cf-token">
+                <span>私密访问口令 AUTH_TOKEN（可选）</span>
+              </label>
+              <input
+                id="set-cf-token"
+                className="text-input mono"
+                type="password"
+                placeholder="与 Worker 环境变量 AUTH_TOKEN 一致"
+                value={form.cf_worker_token || ""}
+                onChange={(e) => setForm({ ...form, cf_worker_token: e.target.value })}
+              />
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-cf-domains">
+              <span>海外加速域名列表（逗号分隔，自动匹配子域名）</span>
+            </label>
+            <textarea
+              id="set-cf-domains"
+              className="text-input mono"
+              rows={3}
+              style={{ resize: "vertical", minHeight: 68, paddingTop: 8, paddingBottom: 8 }}
+              disabled={form.cf_worker_mode !== "domains"}
+              value={form.cf_worker_domains || ""}
+              onChange={(e) => setForm({ ...form, cf_worker_domains: e.target.value })}
+            />
           </div>
         </section>
 

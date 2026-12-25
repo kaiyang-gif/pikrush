@@ -1,4 +1,8 @@
-use crate::http_engine::{apply_custom_headers, ensure_unique_file_path, HttpRunOutcome, LiveSegmentProgress};
+use crate::http_engine::{
+    apply_custom_headers, ensure_unique_file_path, resolve_accelerated_url, HttpRunOutcome,
+    LiveSegmentProgress,
+};
+use crate::model::EngineSettings;
 use crate::ratelimit::RateLimiter;
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
@@ -25,8 +29,12 @@ pub async fn resolve_highest_quality_hls(
     client: &Client,
     playlist_url: &str,
     headers: &HashMap<String, String>,
+    settings: &EngineSettings,
 ) -> Result<HlsPlaylist> {
-    let resp = apply_custom_headers(client.get(playlist_url), headers)
+    let mut req_headers = headers.clone();
+    let (eff_url, accelerated) = resolve_accelerated_url(playlist_url, &mut req_headers, settings);
+
+    let resp = apply_custom_headers(client.get(&eff_url), &req_headers)
         .send()
         .await
         .with_context(|| format!("获取 m3u8 列表失败: {playlist_url}"))?;
@@ -35,7 +43,12 @@ pub async fn resolve_highest_quality_hls(
         return Err(anyhow!("m3u8 返回异常状态码 {}", resp.status()));
     }
 
-    let final_url = resp.url().clone();
+    // Keep original URL as base when proxied via Cloudflare Worker so relative URIs resolve properly
+    let final_url = if accelerated {
+        Url::parse(playlist_url).unwrap_or_else(|_| resp.url().clone())
+    } else {
+        resp.url().clone()
+    };
     let body = resp.text().await.context("读取 m3u8 内容失败")?;
 
     // Check if this is a Master Playlist containing multiple `#EXT-X-STREAM-INF` variants
@@ -84,7 +97,8 @@ pub async fn resolve_highest_quality_hls(
                 .join(&uri)
                 .with_context(|| format!("解析清晰度子流地址失败: {uri}"))?;
             info!(variant = %variant_url, quality = ?best_label, "Selected highest-resolution HLS variant");
-            let mut media = fetch_media_playlist(client, variant_url.as_str(), headers).await?;
+            let mut media =
+                fetch_media_playlist(client, variant_url.as_str(), headers, settings).await?;
             media.resolution_label = best_label;
             return Ok(media);
         }
@@ -97,15 +111,23 @@ async fn fetch_media_playlist(
     client: &Client,
     url: &str,
     headers: &HashMap<String, String>,
+    settings: &EngineSettings,
 ) -> Result<HlsPlaylist> {
-    let resp = apply_custom_headers(client.get(url), headers)
+    let mut req_headers = headers.clone();
+    let (eff_url, accelerated) = resolve_accelerated_url(url, &mut req_headers, settings);
+
+    let resp = apply_custom_headers(client.get(&eff_url), &req_headers)
         .send()
         .await
         .with_context(|| format!("获取 HLS 分片列表失败: {url}"))?;
     if !resp.status().is_success() {
         return Err(anyhow!("HLS 子流返回状态码 {}", resp.status()));
     }
-    let base = resp.url().clone();
+    let base = if accelerated {
+        Url::parse(url).unwrap_or_else(|_| resp.url().clone())
+    } else {
+        resp.url().clone()
+    };
     let body = resp.text().await?;
     parse_media_playlist(&base, &body)
 }
@@ -163,12 +185,13 @@ pub async fn run_hls_download(
     threads: u32,
     max_retries: u32,
     headers: HashMap<String, String>,
+    settings: EngineSettings,
     progress: Arc<LiveSegmentProgress>,
     rate_limiter: Arc<RateLimiter>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<HttpRunOutcome> {
     tokio::fs::create_dir_all(&save_dir).await?;
-    let playlist = resolve_highest_quality_hls(&client, &playlist_url, &headers).await?;
+    let playlist = resolve_highest_quality_hls(&client, &playlist_url, &headers, &settings).await?;
 
     let mut all_urls = Vec::with_capacity(playlist.segment_urls.len() + 1);
     if let Some(init_u) = playlist.init_segment_url {
@@ -185,6 +208,7 @@ pub async fn run_hls_download(
 
     let sem = Arc::new(Semaphore::new(threads.clamp(1, 24) as usize));
     let shared_headers = Arc::new(headers);
+    let shared_settings = Arc::new(settings);
     let mut handles = Vec::with_capacity(total_segs);
 
     // Estimate total bytes dynamically as segments complete so UI progress bar moves smoothly
@@ -193,6 +217,7 @@ pub async fn run_hls_download(
     for (idx, seg_url) in all_urls.into_iter().enumerate() {
         let client = client.clone();
         let headers = shared_headers.clone();
+        let settings = shared_settings.clone();
         let sem = sem.clone();
         let seg_path = temp_dir.join(format!("{idx:06}.seg"));
         let progress = progress.clone();
@@ -203,13 +228,15 @@ pub async fn run_hls_download(
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.map_err(|e| anyhow!("{e}"))?;
             let mut attempt = 0u32;
+            let mut seg_headers = (*headers).clone();
+            let (eff_seg_url, _) = resolve_accelerated_url(&seg_url, &mut seg_headers, &settings);
 
             loop {
                 if *cancel_rx.borrow() {
                     return Ok(false);
                 }
 
-                let send_fut = apply_custom_headers(client.get(&seg_url), &headers).send();
+                let send_fut = apply_custom_headers(client.get(&eff_seg_url), &seg_headers).send();
                 let resp = tokio::select! {
                     _ = cancel_rx.changed() => if *cancel_rx.borrow() { return Ok(false); } else { continue; },
                     r = send_fut => r,

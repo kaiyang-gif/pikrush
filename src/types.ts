@@ -71,6 +71,12 @@ export interface EngineSettings {
   minimize_to_tray_on_close: boolean;
   auto_sync_trackers: boolean;
   bt_proxy_url: string;
+  use_aria2_bt: boolean;
+  bt_force_encryption: boolean;
+  cf_worker_url: string;
+  cf_worker_token: string;
+  cf_worker_mode: "off" | "domains" | "all";
+  cf_worker_domains: string;
 }
 
 export interface GlobalStats {
@@ -84,6 +90,8 @@ export interface GlobalStats {
   dht_enabled: boolean;
   dht_peers: number;
   speed_limit_bps: number;
+  bt_engine_name: string;
+  cf_worker_active: boolean;
 }
 
 export interface EngineSnapshot {

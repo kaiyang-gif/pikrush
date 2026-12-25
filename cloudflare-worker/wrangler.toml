@@ -1,0 +1,7 @@
+name = "pikrush-boost"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# 可选：取消下面注释并修改为你的专属口令，防止他人盗用你的免费额度
+# [vars]
+# AUTH_TOKEN = "your-secret-token"
