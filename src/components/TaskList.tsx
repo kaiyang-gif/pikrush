@@ -136,7 +136,9 @@ export const TaskList: React.FC<TaskListProps> = ({
                     </span>
                     <span className="kind-tag">
                       {task.kind === "torrent"
-                        ? `BT/DHT · ${task.peers_live} 节点`
+                        ? task.peers_seen > 0
+                          ? `BT/DHT · ${task.peers_live}/${task.peers_seen} 节点`
+                          : `BT/DHT · ${task.peers_live} 节点`
                         : task.supports_range && task.segments.length > 1
                         ? `HTTP · ${task.segments.length} 线程分片`
                         : "HTTP 直链"}

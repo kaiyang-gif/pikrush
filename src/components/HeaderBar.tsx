@@ -1,13 +1,18 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
+  Copy,
   Gauge,
+  Minus,
   Moon,
   Pause,
   Play,
   Search,
+  Square,
   Sun,
   Trash2,
+  X,
 } from "lucide-react";
+import { api, isTauriRuntime } from "../api";
 import type { NavFilter } from "../types";
 
 interface HeaderBarProps {
@@ -55,13 +60,45 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   visibleCount,
 }) => {
   const isSettings = activeNav === "settings";
+  const inTauri = isTauriRuntime();
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    api.windowIsMaximized().then(setMaximized).catch(() => {});
+  }, [inTauri]);
+
+  const handleToggleMaximize = async () => {
+    try {
+      const next = await api.windowToggleMaximize();
+      setMaximized(next);
+    } catch {
+      // ignore
+    }
+  };
 
   return (
-    <header className="header-bar">
-      <div className="header-left">
-        <h1 className="header-title">{TITLES[activeNav]}</h1>
-        {!isSettings && <span className="header-subtitle mono">{visibleCount} 项</span>}
+    <header
+      className="header-bar"
+      data-tauri-drag-region
+      onDoubleClick={(e) => {
+        if (inTauri && (e.target as HTMLElement).hasAttribute("data-tauri-drag-region")) {
+          void handleToggleMaximize();
+        }
+      }}
+    >
+      <div className="header-left" data-tauri-drag-region>
+        <h1 className="header-title" data-tauri-drag-region>
+          {TITLES[activeNav]}
+        </h1>
+        {!isSettings && (
+          <span className="header-subtitle mono" data-tauri-drag-region>
+            {visibleCount} 项
+          </span>
+        )}
       </div>
+
+      <div className="header-drag-spacer" data-tauri-drag-region />
 
       <div className="header-actions">
         {!isSettings && (
@@ -113,7 +150,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         )}
 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <Gauge size={15} style={{ color: "var(--text-muted)" }} />
+          <Gauge size={15} style={{ color: "var(--accent)" }} />
           <select
             id="select-speed-limit"
             className="speed-select"
@@ -141,10 +178,39 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           id="btn-toggle-theme"
           className="icon-btn"
           onClick={onToggleTheme}
-          title={theme === "light" ? "切换深色模式" : "切换浅色模式"}
+          title={theme === "dark" ? "切换浅金主题" : "切换黑金主题"}
         >
-          {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
+          {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
         </button>
+
+        {inTauri && (
+          <div className="win-controls" aria-label="窗口控制">
+            <button
+              type="button"
+              className="win-btn"
+              title="最小化"
+              onClick={() => void api.windowMinimize()}
+            >
+              <Minus size={14} />
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              title={maximized ? "还原" : "最大化"}
+              onClick={() => void handleToggleMaximize()}
+            >
+              {maximized ? <Copy size={12} /> : <Square size={12} />}
+            </button>
+            <button
+              type="button"
+              className="win-btn win-close"
+              title="关闭"
+              onClick={() => void api.windowClose()}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

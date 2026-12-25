@@ -69,6 +69,8 @@ export interface EngineSettings {
   clipboard_monitor: boolean;
   clipboard_auto_popup: boolean;
   minimize_to_tray_on_close: boolean;
+  auto_sync_trackers: boolean;
+  bt_proxy_url: string;
 }
 
 export interface GlobalStats {

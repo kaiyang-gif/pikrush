@@ -9,9 +9,9 @@ import {
   PauseCircle,
   Plus,
   Settings,
-  Zap,
 } from "lucide-react";
 import { formatSpeed } from "../api";
+import logoImg from "../assets/logo.png";
 import type { GlobalStats, NavFilter } from "../types";
 
 interface SidebarProps {
@@ -33,7 +33,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const activeTotal = stats.active_count + stats.queued_count;
 
-  // Build SVG sparkline path from last 30 speed samples
   const maxVal = Math.max(...speedHistory, 1024 * 128);
   const w = 210;
   const h = 34;
@@ -48,14 +47,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <aside className="sidebar" aria-label="主导航">
-      <div className="brand-row">
-        <div className="brand-logo" aria-hidden="true">
-          <Zap size={20} strokeWidth={2.4} />
-        </div>
-        <div className="brand-title">
-          <span className="brand-name">PikRush</span>
-          <span className="brand-sub">Rust 多线程 · DHT 免 Tracker</span>
-        </div>
+      <div className="brand-row" data-tauri-drag-region>
+        <img
+          src={logoImg}
+          alt="PikRush"
+          className="brand-logo-img"
+          draggable={false}
+          data-tauri-drag-region
+        />
+        <span className="brand-name" data-tauri-drag-region>
+          PikRush
+        </span>
       </div>
 
       <button
@@ -64,7 +66,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onClick={onOpenNewTask}
         title="新建下载任务 (Ctrl/Cmd + N)"
       >
-        <Plus size={18} strokeWidth={2.5} />
+        <Plus size={18} strokeWidth={2.6} />
         <span>新建下载</span>
       </button>
 
@@ -163,7 +165,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <svg viewBox={`0 0 ${w} ${h}`} width="100%" height="100%" preserveAspectRatio="none">
             <defs>
               <linearGradient id="speedGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.28" />
+                <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.34" />
                 <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.02" />
               </linearGradient>
             </defs>
@@ -172,7 +174,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <path
                 d={linePath}
                 fill="none"
-                stroke="var(--accent)"
+                stroke="var(--accent-bright)"
                 strokeWidth="1.8"
                 strokeLinecap="round"
                 strokeLinejoin="round"

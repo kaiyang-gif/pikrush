@@ -198,7 +198,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <section className="settings-card">
           <h3>
-            <Magnet size={17} color="var(--success)" />
+            <Magnet size={17} color="var(--accent)" />
             <span>BitTorrent 与 Mainline DHT 网络</span>
           </h3>
 
@@ -230,6 +230,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
               <span className="switch-slider" />
             </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>后台自动同步公共加速节点（免手动维护）</strong>
+              <span>启动时自动合并内置与云端实时高可用公共 Tracker，配合 IPv6 + DHT 双栈寻源（重启生效）</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.auto_sync_trackers}
+                onChange={(e) =>
+                  setForm({ ...form, auto_sync_trackers: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-bt-proxy">
+              <span>BT SOCKS5 代理（可选，重启生效）</span>
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                留空直连；如遇运营商阻断 BT 可填本机代理
+              </span>
+            </label>
+            <input
+              id="set-bt-proxy"
+              className="text-input mono"
+              type="text"
+              placeholder="例如: socks5://127.0.0.1:7890"
+              value={form.bt_proxy_url || ""}
+              onChange={(e) => setForm({ ...form, bt_proxy_url: e.target.value })}
+            />
           </div>
 
           <div className="setting-row">

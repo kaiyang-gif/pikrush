@@ -46,7 +46,7 @@ export const App: React.FC = () => {
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(28).fill(0));
   const [theme, setTheme] = useState<"light" | "dark">(() => {
-    return (localStorage.getItem("pikrush-theme") as "light" | "dark") || "light";
+    return (localStorage.getItem("pikrush-theme-v3") as "light" | "dark") || "dark";
   });
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const [deleteDialogTask, setDeleteDialogTask] = useState<DownloadTask | null>(null);
@@ -64,7 +64,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("pikrush-theme", theme);
+    localStorage.setItem("pikrush-theme-v3", theme);
   }, [theme]);
 
   // Initial load + live subscription + clipboard link watcher
@@ -372,7 +372,7 @@ export const App: React.FC = () => {
               </button>
               <button
                 className="primary-btn"
-                style={{ background: "var(--danger)" }}
+                style={{ background: "var(--danger)", color: "#ffffff", borderColor: "transparent", boxShadow: "none" }}
                 onClick={handleConfirmDelete}
               >
                 确认删除

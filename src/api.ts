@@ -269,6 +269,38 @@ export const api = {
       if (unlisten) unlisten();
     };
   },
+
+  async windowMinimize(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().minimize();
+  },
+
+  async windowToggleMaximize(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const win = getCurrentWindow();
+    await win.toggleMaximize();
+    return win.isMaximized();
+  },
+
+  async windowIsMaximized(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    return getCurrentWindow().isMaximized();
+  },
+
+  async windowClose(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().close();
+  },
+
+  async windowStartDragging(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().startDragging();
+  },
 };
 
 export function formatBytes(bytes: number): string {

@@ -220,7 +220,7 @@ fn setup_system_tray(app: &tauri::App, manager: Arc<DownloadManager>) -> tauri::
     let mut builder = TrayIconBuilder::with_id("pikrush-tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("PikRush — Rust 高速全能下载器");
+        .tooltip("PikRush");
 
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());

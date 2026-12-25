@@ -4,17 +4,66 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
+    ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStatsState,
 };
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+use url::Url;
+
+/// Multi-region Mainline DHT bootstrap routers for fast cold-start routing table discovery.
+const DHT_BOOTSTRAP_NODES: &[&str] = &[
+    "router.bittorrent.com:6881",
+    "router.utorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+    "dht.aelitis.com:6881",
+    "router.silotis.us:6881",
+    "dht.anacrolix.link:42069",
+];
+
+/// Curated built-in fallback public trackers merged automatically in the background
+/// so users NEVER have to manually hunt for or paste tracker lists.
+const BUILTIN_PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "udp://tracker1.bt.moack.co.kr:80/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://opentracker.io:6969/announce",
+    "udp://tracker.theoks.net:6969/announce",
+    "udp://p4p.arenabg.com:1337/announce",
+    "udp://tracker.tryhackx.org:6969/announce",
+    "udp://retracker01-msk-virt.corbina.net:80/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "https://tracker.loligirl.cn:443/announce",
+    "http://tracker.bt4g.com:2095/announce",
+    "http://tracker.dler.org:6969/announce",
+    "http://tracker.files.fm:6969/announce",
+    "http://tracker.mywaifu.best:6969/announce",
+];
+
+/// Mirrors of public live-checked tracker lists fetched silently in the background.
+const AUTO_TRACKER_LIST_URLS: &[&str] = &[
+    "https://cf.trackerslist.com/best.txt",
+    "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
+    "https://fastly.jsdelivr.net/gh/XIU2/TrackersListCollection@master/best.txt",
+];
 
 #[derive(Debug, Clone)]
 pub struct BtTaskSnapshot {
@@ -39,6 +88,8 @@ pub struct BtEngine {
     session: Arc<Session>,
     /// Maps PikRush task_id -> librqbit TorrentId
     handles: RwLock<HashMap<String, usize>>,
+    /// Latest auto-synced public tracker URLs merged invisibly into newly added tasks
+    auto_trackers: Arc<RwLock<Vec<String>>>,
 }
 
 impl BtEngine {
@@ -51,7 +102,12 @@ impl BtEngine {
 
         let dht = if settings.enable_dht {
             Some(DhtSessionConfig {
-                bootstrap_addrs: None, // Uses built-in Mainline DHT bootstrap routers automatically
+                bootstrap_addrs: Some(
+                    DHT_BOOTSTRAP_NODES
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                ),
                 port: None,
                 persistence: Some(DhtPersistenceConfig {
                     dump_interval: None,
@@ -67,6 +123,35 @@ impl BtEngine {
             upload_bps: bps_to_nonzero_u32(settings.max_upload_speed_bps),
         };
 
+        let cache_file = data_dir.join("auto_trackers.txt");
+        let initial_trackers_vec = if settings.auto_sync_trackers {
+            load_initial_trackers(&cache_file).await
+        } else {
+            Vec::new()
+        };
+        let initial_trackers_set: HashSet<Url> = initial_trackers_vec
+            .iter()
+            .filter_map(|s| Url::parse(s).ok())
+            .collect();
+
+        let proxy_url = settings.bt_proxy_url.trim();
+        let connect_opts = ConnectionOptions {
+            enable_tcp: true,
+            proxy_url: if proxy_url.is_empty() {
+                None
+            } else {
+                Some(proxy_url.to_string())
+            },
+            peer_opts: Some(PeerConnectionOptions {
+                connect_timeout: Some(Duration::from_secs(5)),
+                read_write_timeout: Some(Duration::from_secs(15)),
+                keep_alive_interval: Some(Duration::from_secs(60)),
+                max_request_window: Some(256),
+            }),
+        };
+
+        // Use dual-stack IPv6 unspecified `[::]:0` so both IPv4 AND public IPv6 peers
+        // (crucial behind CGNAT in China) can connect cleanly on Windows/macOS/Linux.
         let opts = SessionOptions {
             dht,
             disable_trackers: false,
@@ -76,14 +161,18 @@ impl BtEngine {
             }),
             listen: Some(ListenerOptions {
                 mode: ListenerMode::TcpAndUtp,
-                listen_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                listen_addr: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
                 enable_upnp_port_forwarding: settings.enable_upnp,
+                ipv4_only: false,
                 ..Default::default()
             }),
+            connect: Some(connect_opts),
             ratelimits: limits,
-            peer_limit: Some(128),
+            trackers: initial_trackers_set,
+            peer_limit: Some(256),
             disable_local_service_discovery: false,
-            client_name_and_version: Some("PikRush 0.1.0".to_string()),
+            ipv4_only: false,
+            client_name_and_version: Some("PikRush 0.2.0".to_string()),
             ..Default::default()
         };
 
@@ -91,15 +180,27 @@ impl BtEngine {
             .await
             .context("failed to start librqbit BitTorrent session")?;
 
+        let auto_trackers = Arc::new(RwLock::new(initial_trackers_vec));
+
+        if settings.auto_sync_trackers {
+            let trackers_store = auto_trackers.clone();
+            let cache_path = cache_file.clone();
+            tokio::spawn(async move {
+                refresh_public_trackers_bg(trackers_store, cache_path).await;
+            });
+        }
+
         info!(
             dht_enabled = settings.enable_dht,
             upnp = settings.enable_upnp,
-            "BitTorrent DHT engine initialized"
+            auto_trackers = settings.auto_sync_trackers,
+            "BitTorrent dual-stack IPv6+DHT engine initialized"
         );
 
         Ok(Self {
             session,
             handles: RwLock::new(HashMap::new()),
+            auto_trackers,
         })
     }
 
@@ -185,10 +286,13 @@ impl BtEngine {
         paused: bool,
     ) -> Result<BtTaskSnapshot> {
         tokio::fs::create_dir_all(save_dir).await.ok();
+        let extra_trackers = self.current_extra_trackers().await;
         let opts = AddTorrentOptions {
             paused,
             overwrite: true,
             output_folder: Some(save_dir.to_string()),
+            trackers: extra_trackers,
+            peer_limit: Some(256),
             ..Default::default()
         };
 
@@ -211,11 +315,14 @@ impl BtEngine {
     ) -> Result<BtTaskSnapshot> {
         tokio::fs::create_dir_all(save_dir).await.ok();
         let normalized_only_files = only_files.filter(|v| !v.is_empty());
+        let extra_trackers = self.current_extra_trackers().await;
         let opts = AddTorrentOptions {
             paused,
             overwrite: true,
             output_folder: Some(save_dir.to_string()),
             only_files: normalized_only_files,
+            trackers: extra_trackers,
+            peer_limit: Some(256),
             ..Default::default()
         };
 
@@ -226,6 +333,15 @@ impl BtEngine {
             .context("failed to add .torrent bytes")?;
 
         self.register_response(task_id, response).await
+    }
+
+    async fn current_extra_trackers(&self) -> Option<Vec<String>> {
+        let list = self.auto_trackers.read().await;
+        if list.is_empty() {
+            None
+        } else {
+            Some(list.clone())
+        }
     }
 
     /// Dynamically update which files are selected for download on a managed torrent.
@@ -346,6 +462,87 @@ impl BtEngine {
     pub async fn stop(&self) {
         self.session.stop().await;
     }
+}
+
+async fn load_initial_trackers(cache_file: &Path) -> Vec<String> {
+    let mut set = HashSet::new();
+    let mut out = Vec::new();
+
+    for &t in BUILTIN_PUBLIC_TRACKERS {
+        if set.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+
+    if let Ok(content) = tokio::fs::read_to_string(cache_file).await {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if is_valid_tracker_url(trimmed) && set.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+
+    out
+}
+
+async fn refresh_public_trackers_bg(store: Arc<RwLock<Vec<String>>>, cache_file: PathBuf) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .user_agent("PikRush/0.2.0")
+        .build()
+    else {
+        return;
+    };
+
+    let mut fetched = Vec::new();
+    let mut seen = HashSet::new();
+
+    for &url in AUTO_TRACKER_LIST_URLS {
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(text) = resp.text().await {
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if is_valid_tracker_url(trimmed) && seen.insert(trimmed.to_string()) {
+                            fetched.push(trimmed.to_string());
+                        }
+                    }
+                    if fetched.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+            _ => continue,
+        }
+    }
+
+    if fetched.is_empty() {
+        return;
+    }
+
+    // Merge with curated built-ins and cap at 60 best trackers
+    for &t in BUILTIN_PUBLIC_TRACKERS {
+        if seen.insert(t.to_string()) {
+            fetched.push(t.to_string());
+        }
+    }
+    fetched.truncate(60);
+
+    let payload = fetched.join("\n");
+    let _ = tokio::fs::write(&cache_file, payload).await;
+    info!(count = fetched.len(), "auto-synced public BT trackers in background");
+    *store.write().await = fetched;
+}
+
+fn is_valid_tracker_url(s: &str) -> bool {
+    if s.is_empty() || s.starts_with('#') {
+        return false;
+    }
+    let Ok(u) = Url::parse(s) else {
+        return false;
+    };
+    matches!(u.scheme(), "udp" | "http" | "https")
 }
 
 fn snapshot_from_handle(handle: &Arc<ManagedTorrent>) -> BtTaskSnapshot {

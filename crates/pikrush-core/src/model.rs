@@ -143,6 +143,12 @@ pub struct EngineSettings {
     /// Hide to system tray instead of exiting when clicking the window close button.
     #[serde(default = "default_true")]
     pub minimize_to_tray_on_close: bool,
+    /// Automatically merge built-in and auto-updated high-availability public trackers in background (zero manual config).
+    #[serde(default = "default_true")]
+    pub auto_sync_trackers: bool,
+    /// Optional SOCKS5 proxy for BitTorrent peer/tracker traffic, e.g. socks5://127.0.0.1:7890
+    #[serde(default)]
+    pub bt_proxy_url: String,
 }
 
 impl Default for EngineSettings {
@@ -168,6 +174,8 @@ impl Default for EngineSettings {
             clipboard_monitor: true,
             clipboard_auto_popup: true,
             minimize_to_tray_on_close: true,
+            auto_sync_trackers: true,
+            bt_proxy_url: String::new(),
         }
     }
 }
