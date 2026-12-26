@@ -673,6 +673,57 @@ pub async fn probe_http_target(
     }
 }
 
+fn is_html_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| {
+            let low = ct.to_ascii_lowercase();
+            low.starts_with("text/html") || low.starts_with("application/xhtml")
+        })
+        .unwrap_or(false)
+}
+
+fn is_attachment_disposition(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("attachment"))
+        .unwrap_or(false)
+}
+
+fn expects_binary_download(url: &str, preferred_name: Option<&str>) -> bool {
+    const BINARY_EXTS: &[&str] = &[
+        ".exe", ".msi", ".msix", ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz",
+        ".bz2", ".zst", ".iso", ".img", ".dmg", ".pkg", ".deb", ".rpm", ".appimage",
+        ".apk", ".xapk", ".ipa", ".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".webm",
+        ".m4v", ".mp3", ".flac", ".wav", ".aac", ".m4a", ".pdf", ".epub", ".bin", ".cab",
+        ".whl", ".jar", ".vsix", ".crx", ".xpi", ".nupkg", ".torrent",
+    ];
+    if let Some(name) = preferred_name {
+        let low = name.trim().to_ascii_lowercase();
+        if BINARY_EXTS.iter().any(|ext| low.ends_with(ext)) {
+            return true;
+        }
+    }
+    if let Ok(parsed) = Url::parse(url) {
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let path = parsed.path().to_ascii_lowercase();
+        if BINARY_EXTS.iter().any(|ext| path.ends_with(ext)) {
+            return true;
+        }
+        if (host.ends_with(".lanrar.com")
+            || host == "lanrar.com"
+            || host.contains("lanzou")
+            || host.ends_with(".woozooo.com"))
+            && path.starts_with("/file/")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn probe_http_once(
     client: &Client,
     url: &str,
@@ -683,6 +734,8 @@ async fn probe_http_once(
     let mut total_bytes = 0u64;
     let mut supports_range = false;
     let mut cd_filename: Option<String> = None;
+    let got_html;
+    let has_attachment_cd;
 
     // IDM/MDM Single-RTT Probe:
     // Go directly to `GET Range: bytes=0-0` instead of `HEAD` + `GET`:
@@ -700,6 +753,8 @@ async fn probe_http_once(
 
     if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
         final_url = resp.url().to_string();
+        got_html = is_html_content_type(resp.headers());
+        has_attachment_cd = is_attachment_disposition(resp.headers());
 
         if let Some(cd) = resp.headers().get(header::CONTENT_DISPOSITION) {
             if let Ok(v) = cd.to_str() {
@@ -750,6 +805,8 @@ async fn probe_http_once(
             return Err(anyhow!("HTTP server returned status {}", plain.status()));
         }
         final_url = plain.url().to_string();
+        got_html = is_html_content_type(plain.headers());
+        has_attachment_cd = is_attachment_disposition(plain.headers());
         if let Some(len) = header_content_length(plain.headers())
             .or_else(|| plain.content_length().filter(|&n| n > 0))
         {
@@ -771,6 +828,15 @@ async fn probe_http_once(
         }
     } else {
         return Err(anyhow!("HTTP server returned status {}", resp.status()));
+    }
+
+    // Refuse to silently save a small HTML redirect / WAF interstitial page (e.g. Lanzou's 2.65 KB
+    // developer4.lanrar.com/file/?... page) as a corrupt `.exe` / `.zip` file!
+    if got_html && !has_attachment_cd && expects_binary_download(&final_url, preferred_name) {
+        return Err(anyhow!(
+            "服务器返回的是网页跳转页（text/html，{} 字节），而非真实文件直链（常见于蓝奏云/网盘中转页）。请使用 PikRush 独立浏览器扩展（同 IDM/MDM 机制，等浏览器跳转完成后自动接管真实大文件直链），或在浏览器下载记录中复制真实直链",
+            total_bytes
+        ));
     }
 
     let raw_name = preferred_name

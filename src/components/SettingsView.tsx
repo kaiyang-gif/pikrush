@@ -78,6 +78,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (dir) setForm({ ...form, cache_dir: dir });
   };
 
+  const handlePickCookieFile = async () => {
+    const file = await api.pickCookieFile("选择 YouTube cookies.txt 文件");
+    if (file) setForm({ ...form, youtube_cookies_path: file });
+  };
+
   return (
     <div className="settings-scroll">
       <form className="settings-container" onSubmit={handleSave}>
@@ -539,8 +544,81 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <section className="settings-card">
           <h3>
+            <Globe size={17} color="var(--accent)" />
+            <span>YouTube 高清解析与登录态（解决代理节点人机验证）</span>
+          </h3>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-yt-cookies">
+              <span>YouTube cookies.txt 路径（可选）</span>
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                使用 PikRush 独立扩展或脚本猫时会自动同步完整登录态；若仍遇代理节点人机验证，可导入浏览器导出的 cookies.txt
+              </span>
+            </label>
+            <div className="input-row">
+              <input
+                id="set-yt-cookies"
+                className="text-input mono"
+                type="text"
+                placeholder="留空自动解析（如遇代理节点风控，点右侧选择 cookies.txt）"
+                value={form.youtube_cookies_path || ""}
+                onChange={(e) =>
+                  setForm({ ...form, youtube_cookies_path: e.target.value })
+                }
+              />
+              {isTauriRuntime() && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={handlePickCookieFile}
+                >
+                  <FolderOpen size={15} />
+                  <span>选择文件</span>
+                </button>
+              )}
+              {form.youtube_cookies_path && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => setForm({ ...form, youtube_cookies_path: "" })}
+                >
+                  <span>清除</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-yt-browser">
+              <span>浏览器登录态自动回退</span>
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                当代理节点被 YouTube 拦截时尝试读取指定浏览器 Cookie（Windows 下推荐 Firefox 或直接导入 cookies.txt）
+              </span>
+            </label>
+            <select
+              id="set-yt-browser"
+              className="text-input"
+              value={form.youtube_cookies_browser || "auto"}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  youtube_cookies_browser: e.target.value as EngineSettings["youtube_cookies_browser"],
+                })
+              }
+            >
+              <option value="auto">自动（智能切换免验证线路 + 检测 Firefox）</option>
+              <option value="none">不自动读取浏览器</option>
+              <option value="firefox">Firefox</option>
+              <option value="edge">Microsoft Edge</option>
+              <option value="chrome">Google Chrome</option>
+            </select>
+          </div>
+        </section>
+
+        <section className="settings-card">
+          <h3>
             <Sparkles size={17} color="var(--accent)" />
-            <span>在线热更新与版本管理（当前 v0.6.3）</span>
+            <span>在线热更新与版本管理（当前 v0.6.5）</span>
           </h3>
 
           <div className="setting-row">

@@ -218,6 +218,16 @@ pub struct EngineSettings {
     /// GitHub repo in "owner/repo" format for 1-click online updates.
     #[serde(default = "default_update_repo")]
     pub update_repo: String,
+    /// Optional Netscape `cookies.txt` file path for YouTube authenticated downloads (bypasses VPN IP bot-gate).
+    #[serde(default)]
+    pub youtube_cookies_path: String,
+    /// Browser cookie auto-import policy for YouTube: "auto" | "none" | "firefox" | "edge" | "chrome".
+    #[serde(default = "default_youtube_cookies_browser")]
+    pub youtube_cookies_browser: String,
+}
+
+fn default_youtube_cookies_browser() -> String {
+    "auto".to_string()
 }
 
 impl Default for EngineSettings {
@@ -255,6 +265,8 @@ impl Default for EngineSettings {
             cf_worker_domains: default_cf_domains(),
             auto_check_updates: true,
             update_repo: default_update_repo(),
+            youtube_cookies_path: String::new(),
+            youtube_cookies_browser: default_youtube_cookies_browser(),
         }
     }
 }

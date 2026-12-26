@@ -1510,7 +1510,7 @@ exit 0
         let mut hdrs = HashMap::new();
         hdrs.insert(
             "Cookie".to_string(),
-            "SID=mock_sid_value; SAPISID=mock_sapi_value".to_string(),
+            "__Secure-1PSID=mock_1psid_value; HSID=mock_hsid; SSID=mock_ssid; SAPISID=mock_sapi_value".to_string(),
         );
 
         let created = mgr
@@ -1708,11 +1708,18 @@ exit 0
             Some("微软常用运行库合集 2026.11.10.exe")
         );
 
-        // 2. Lanzou redirect URL detected in clipboard watcher
-        let links = extract_clipboard_download_links("https://developer4.lanrar.com/file/?AGZSE123456");
-        assert_eq!(links, vec!["https://developer4.lanrar.com/file/?AGZSE123456"]);
+        // 2. Clipboard matcher ignores HTML redirect gateway (developer4.lanrar.com/file/?...)
+        //    and DOES detect the real binary CDN URL (exe2.webgetstore.com/...exe?fn=...)!
+        assert!(
+            extract_clipboard_download_links("https://developer4.lanrar.com/file/?AGZSE123456")
+                .is_empty(),
+            "Lanzou HTML redirect gateway must NOT be treated as a direct binary download"
+        );
+        let links = extract_clipboard_download_links(lanzou_cdn);
+        assert_eq!(links, vec![lanzou_cdn]);
 
         // 3. Single-RTT HTTP probe: MUST issue ZERO HEAD requests and complete in exactly 1 GET Range=0-0!
+        //    AND /fake-jump must be REJECTED when server returns 2.65 KB text/html for an .exe file!
         let head_hits = Arc::new(AtomicUsize::new(0));
         let get_hits = Arc::new(AtomicUsize::new(0));
         let payload = Arc::new(vec![0x5Au8; 64 * 1024]);
@@ -1720,52 +1727,62 @@ exit 0
         let hh = head_hits.clone();
         let gh = get_hits.clone();
         let data = payload.clone();
-        let app = Router::new().route(
-            "/runtime.exe",
-            head(move || {
-                let hh = hh.clone();
-                async move {
-                    hh.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::METHOD_NOT_ALLOWED
-                }
-            })
-            .get(move |headers: HeaderMap| {
-                let gh = gh.clone();
-                let data = data.clone();
-                async move {
-                    gh.fetch_add(1, Ordering::SeqCst);
-                    let total = data.len();
-                    if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-                        if let Some(spec) = rv.strip_prefix("bytes=") {
-                            let mut parts = spec.split('-');
-                            let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
-                            let end: usize = parts
-                                .next()
-                                .filter(|s| !s.is_empty())
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(total - 1)
-                                .min(total - 1);
-                            let slice = data[start..=end].to_vec();
-                            let mut rh = HeaderMap::new();
-                            rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-                            rh.insert(
-                                header::CONTENT_RANGE,
-                                format!("bytes {start}-{end}/{total}").parse().unwrap(),
-                            );
-                            rh.insert(
-                                header::CONTENT_LENGTH,
-                                slice.len().to_string().parse().unwrap(),
-                            );
-                            return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
-                        }
+        let app = Router::new()
+            .route(
+                "/runtime.exe",
+                head(move || {
+                    let hh = hh.clone();
+                    async move {
+                        hh.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::METHOD_NOT_ALLOWED
                     }
+                })
+                .get(move |headers: HeaderMap| {
+                    let gh = gh.clone();
+                    let data = data.clone();
+                    async move {
+                        gh.fetch_add(1, Ordering::SeqCst);
+                        let total = data.len();
+                        if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                            if let Some(spec) = rv.strip_prefix("bytes=") {
+                                let mut parts = spec.split('-');
+                                let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                                let end: usize = parts
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(total - 1)
+                                    .min(total - 1);
+                                let slice = data[start..=end].to_vec();
+                                let mut rh = HeaderMap::new();
+                                rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                                rh.insert(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                                );
+                                rh.insert(
+                                    header::CONTENT_LENGTH,
+                                    slice.len().to_string().parse().unwrap(),
+                                );
+                                return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
+                            }
+                        }
+                        let mut rh = HeaderMap::new();
+                        rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                        rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                        (StatusCode::OK, rh, Body::from((*data).clone()))
+                    }
+                }),
+            )
+            .route(
+                "/file/",
+                get(|| async {
                     let mut rh = HeaderMap::new();
-                    rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-                    rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
-                    (StatusCode::OK, rh, Body::from((*data).clone()))
-                }
-            }),
-        );
+                    rh.insert(header::CONTENT_TYPE, "text/html; charset=utf-8".parse().unwrap());
+                    let html = "<html><body>acw js jump</body></html>".repeat(70);
+                    (StatusCode::OK, rh, Body::from(html))
+                }),
+            );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1773,7 +1790,7 @@ exit 0
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = build_parallel_download_client("PikRush-Test/0.6.3", None).unwrap();
+        let client = build_parallel_download_client("PikRush-Test/0.6.5", None).unwrap();
         let url = format!(
             "http://{addr}/runtime.exe?fn=%E5%BE%AE%E8%BD%AF%E5%B8%B8%E7%94%A8%E8%BF%90%E8%A1%8C%E5%BA%93.exe"
         );
@@ -1786,5 +1803,153 @@ exit 0
         assert_eq!(probe.total_bytes, 64 * 1024);
         assert!(probe.supports_range);
         assert_eq!(probe.file_name, "微软常用运行库.exe");
+
+        // 4. HTML-instead-of-binary guard: MUST reject text/html jump page when expecting .exe!
+        let html_jump_url = format!("http://{addr}/file/?AGZSE123");
+        let html_err = probe_http_target(
+            &client,
+            &html_jump_url,
+            Some("微软常用运行库合集 2026.11.10.exe"),
+            &HashMap::new(),
+        )
+        .await
+        .expect_err("probe must refuse to save a text/html jump page as .exe");
+        assert!(
+            html_err.to_string().contains("非真实文件直链"),
+            "unexpected html guard error: {html_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ytdlp_cookie_hygiene_gbk_lossy_and_bot_gate_recovery() {
+        use crate::http_engine::LiveSegmentProgress;
+        use crate::ytdlp_engine::{
+            friendly_ytdlp_error, has_complete_youtube_auth_cookies, run_ytdlp_download,
+            YtDlpRunOutcome,
+        };
+        use std::collections::HashMap;
+        use tokio::sync::watch;
+
+        // 1. Cookie hygiene: reject partial non-HttpOnly document.cookie, accept full HttpOnly cookies
+        assert!(
+            !has_complete_youtube_auth_cookies("SAPISID=abc; SID=def; PREF=tz=Asia.Shanghai"),
+            "partial Tampermonkey document.cookie must NOT be treated as complete YouTube auth"
+        );
+        assert!(has_complete_youtube_auth_cookies(
+            "SAPISID=abc; __Secure-1PSID=xyz; HSID=111"
+        ));
+        assert!(has_complete_youtube_auth_cookies("HSID=111; SSID=222"));
+
+        // 2. Friendly error handles curly apostrophe U+2019 and "No title found in player responses"
+        let msg = friendly_ytdlp_error(
+            &[
+                "WARNING: [youtube] No title found in player responses; falling back to title from initial data.".into(),
+                "ERROR: [youtube] EzkGu3vecdk: Sign in to confirm you\u{2019}re not a bot.".into(),
+            ],
+            Some(1),
+        );
+        assert!(msg.contains("人机验证"), "unexpected error message: {msg}");
+
+        // 3. End-to-end mock yt-dlp:
+        //    - Asserts partial Tampermonkey cookies are NEVER passed via --cookies
+        //    - Attempt 1 emits raw GBK invalid-UTF-8 bytes (0xa1 0xaf for ’) on stderr and fails with code 1
+        //    - Verifies lossy reader survives non-UTF-8 bytes AND auto-recovers on Stage 2 (android_vr/tv_simply/ios)!
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin_dir = data_dir.join("bin");
+        let save_dir = tmp.path().join("dl");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let mock_ytdlp = bin_dir.join("yt-dlp");
+        let mock_deno = bin_dir.join("deno");
+        let mock_ffmpeg = bin_dir.join("ffmpeg");
+        std::fs::write(&mock_deno, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&mock_ffmpeg, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let script = r#"#!/usr/bin/env python3
+import os, sys
+
+args = sys.argv[1:]
+# Must NEVER receive --cookies from partial non-HttpOnly document.cookie
+if "--cookies" in args:
+    sys.stderr.write("ERROR: poisoned partial cookies were passed!\n")
+    sys.exit(99)
+
+# Must force UTF-8 env
+assert os.environ.get("PYTHONUTF8") == "1", "PYTHONUTF8 must be 1"
+
+has_fallback_clients = any("player_client=android_vr" in a for a in args)
+if not has_fallback_clients:
+    # Simulate Chinese Windows GBK invalid UTF-8 bytes (0xa1 0xaf for curly apostrophe ’)
+    sys.stderr.buffer.write(
+        b"WARNING: [youtube] No title found in player responses; falling back to title from initial data.\n"
+        b"ERROR: [youtube] EzkGu3vecdk: Sign in to confirm you\xa1\xafre not a bot.\n"
+    )
+    sys.stderr.buffer.flush()
+    sys.exit(1)
+
+# Stage 2 succeeds and writes a real Chinese-named output file!
+home_dir = "."
+for i, a in enumerate(args):
+    if a == "-P" and i + 1 < len(args) and args[i + 1].startswith("home:"):
+        home_dir = args[i + 1][len("home:"):]
+
+out_file = os.path.join(home_dir, "MiniMax H3 测试视频 [EzkGu3vecdk].mp4")
+with open(out_file, "wb") as f:
+    f.write(b"FAKE_MP4_DATA_OK" * 1024)
+
+print("PIKRUSH_PROG|16384|16384|16384|1048576|0", flush=True)
+print(f"PIKRUSH_FINAL|{out_file}", flush=True)
+"#;
+        std::fs::write(&mock_ytdlp, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&mock_ytdlp, &mock_deno, &mock_ffmpeg] {
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        }
+
+        let mut partial_headers = HashMap::new();
+        partial_headers.insert(
+            "Cookie".to_string(),
+            "SAPISID=partial_js_only; SID=partial_js_only".to_string(),
+        );
+        let mut settings = EngineSettings::default();
+        settings.download_dir = save_dir.to_string_lossy().to_string();
+        settings.youtube_cookies_browser = "none".to_string();
+
+        let progress = Arc::new(LiveSegmentProgress::new(Vec::new(), 0));
+        let (_tx, rx) = watch::channel(false);
+        let outcome = run_ytdlp_download(
+            reqwest::Client::new(),
+            "https://www.youtube.com/watch?v=EzkGu3vecdk".to_string(),
+            save_dir.clone(),
+            "MiniMax H3 测试视频.mp4".to_string(),
+            Some("best".to_string()),
+            partial_headers,
+            settings,
+            data_dir,
+            None,
+            progress,
+            rx,
+            |_| {},
+        )
+        .await
+        .expect("Stage 2 automatic bot-gate recovery should succeed after GBK stderr");
+
+        match outcome {
+            YtDlpRunOutcome::Completed {
+                file_path,
+                total_bytes,
+            } => {
+                assert!(file_path.exists());
+                assert_eq!(total_bytes, 16 * 1024);
+            }
+            YtDlpRunOutcome::Paused => panic!("expected Completed, got Paused"),
+        }
     }
 }

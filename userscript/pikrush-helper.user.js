@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PikRush 黑金视频嗅探与高速下载助手（免开发者模式）
 // @namespace    https://github.com/kaiyang-gif/pikrush
-// @version      0.6.3
-// @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A、抖音无水印、B站 4K、HLS、MP4）；全面支持蓝奏云/网盘/软件站自动弹窗接管 + 网页黑金下载悬浮窗。
+// @version      0.6.5
+// @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A 抗风控解析、抖音无水印、B站 4K、HLS、MP4）；精准接管真实文件直链与磁力链接（绝不误抓网盘 HTML 跳转页）。
 // @author       PikRush
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/kaiyang-gif/pikrush/main/userscript/pikrush-helper.user.js
@@ -11,6 +11,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_cookie
 // @grant        unsafeWindow
 // @connect      127.0.0.1
 // @connect      localhost
@@ -35,12 +36,11 @@
   const BRIDGE_BASE = "http://127.0.0.1:16889";
   const FILE_EXT_RE =
     /\.(exe|msi|zip|rar|7z|tar|gz|xz|bz2|zst|iso|img|dmg|pkg|deb|rpm|appimage|apk|mp4|mkv|mov|avi|flv|webm|mp3|flac|wav|m4a|pdf|torrent)(\?|$|#)/i;
+  // ONLY true direct binary/CDN URLs — NEVER HTML/JS redirect gateways like lanrar.com/file/ or lanzou*/file/!
   const CLOUD_DIRECT_DOWNLOAD_RE =
-    /(?:^https?:\/\/[^/]*(?:\.lanrar\.com\/file\/|lanzou[a-z0-9]*\.com\/file\/|\.woozooo\.com\/file\/|\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php|\.123pan\.(?:com|cn)\/.*download))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
+    /(?:^https?:\/\/[^/]*(?:\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
   const CLOUD_DOWNLOAD_HOST_RE =
     /(?:^|\.)(?:lanzou[a-z0-9]*\.com|lanrar\.com|woozooo\.com|lanzn\.com|123pan\.(?:com|cn)|ctfile\.com|feijix\.com)$/i;
-  const DOWNLOAD_BTN_TEXT_RE =
-    /^(?:极速下载|普通下载|备用下载|高速下载|立即下载|直接下载|本地下载|电信下载|联通下载|移动下载|电信线路|联通线路|移动线路|点击下载|免费下载|下载文件|原速下载|电信高速|联通高速|移动高速|Direct\s*Download|Download\s*Now)$/i;
   const GENERIC_BTN_LABEL_RE =
     /^(?:极速下载|普通下载|备用下载|高速下载|立即下载|直接下载|本地下载|电信下载|联通下载|移动下载|点击下载|免费下载|下载|download|click here)$/i;
 
@@ -234,6 +234,53 @@
     return CLOUD_DIRECT_DOWNLOAD_RE.test(String(url || ""));
   }
 
+  function readFullYouTubeCookieHeader() {
+    return new Promise((resolve) => {
+      if (typeof GM_cookie === "undefined" || typeof GM_cookie.list !== "function") {
+        resolve("");
+        return;
+      }
+      let settled = false;
+      const done = (cookies) => {
+        if (settled) return;
+        settled = true;
+        if (!Array.isArray(cookies) || cookies.length === 0) {
+          resolve("");
+          return;
+        }
+        const pairs = [];
+        const seen = new Set();
+        for (const c of cookies) {
+          if (!c || !c.name || !c.value || seen.has(c.name)) continue;
+          seen.add(c.name);
+          pairs.push(`${c.name}=${c.value}`);
+        }
+        resolve(pairs.join("; "));
+      };
+      const timer = setTimeout(() => done([]), 1200);
+      try {
+        const ret = GM_cookie.list({ url: "https://www.youtube.com/" }, (cookies, err) => {
+          clearTimeout(timer);
+          done(err ? [] : cookies);
+        });
+        if (ret && typeof ret.then === "function") {
+          ret
+            .then((cookies) => {
+              clearTimeout(timer);
+              done(cookies);
+            })
+            .catch(() => {
+              clearTimeout(timer);
+              done([]);
+            });
+        }
+      } catch {
+        clearTimeout(timer);
+        done([]);
+      }
+    });
+  }
+
   async function sendToPikRush({
     url,
     audioUrl,
@@ -247,14 +294,20 @@
     promptConfirm = false,
   }) {
     const cleanUrl = normalizeSpecialUrl(url);
+    const isYoutubeUrl = /(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/i.test(cleanUrl);
     const headers = {
       "User-Agent": navigator.userAgent,
     };
 
     // Only attach Referer / Origin / Cookie for video streams or same-site links;
     // never leak page cookies/Origin onto third-party CDNs like NVIDIA Akamai!
-    // For Lanzou / cloud redirect download URLs, attach Referer only (no cross-origin Cookie/Origin).
-    if (isMediaStream) {
+    // Crucial for YouTube: NEVER pass incomplete document.cookie (missing HttpOnly HSID/SSID/__Secure-1PSID),
+    // which poisons YouTube's InnerTube API! Only pass full HttpOnly cookies via GM_cookie (ScriptCat / TM Beta).
+    if (isYoutubeUrl) {
+      headers.Referer = referer || location.href;
+      const fullYtCookies = await readFullYouTubeCookieHeader();
+      if (fullYtCookies) headers.Cookie = fullYtCookies;
+    } else if (isMediaStream) {
       headers.Referer = referer || location.href;
       headers.Origin = origin || location.origin;
       if (document.cookie) headers.Cookie = document.cookie;
@@ -1585,15 +1638,25 @@
     }
     if (!/^https?:\/\//i.test(href)) return empty;
 
+    // Never hijack HTML/JS redirect gateways (e.g. Lanzou developer4.lanrar.com/file/?...) in userscript;
+    // those require browser JS execution + 302 redirect (captured automatically by the PikRush standalone browser extension!).
+    if (
+      /^https?:\/\/[^/]*(?:\.lanrar\.com\/file\/|lanzou[a-z0-9]*\.com\/file\/|\.woozooo\.com\/file\/)/i.test(
+        href
+      )
+    ) {
+      return empty;
+    }
+
     if (CLOUD_DIRECT_DOWNLOAD_RE.test(href)) {
-      const isLanzou = /lanrar\.com|lanzou[a-z0-9]*\.com|woozooo\.com|webgetstore\.com/i.test(href);
+      const isWebGet = /webgetstore\.com/i.test(href);
       const isNvidia = /nvidia\.(?:cn|com)/i.test(href);
       const isGithub = /github\.com\/.*\/releases\/download\/|objects\.githubusercontent\.com/i.test(href);
       return {
         matched: true,
-        kind: isLanzou ? "蓝奏云高速直链" : isNvidia ? "NVIDIA 驱动" : isGithub ? "GitHub 直链" : "网盘高速直链",
+        kind: isWebGet ? "蓝奏云真实直链" : isNvidia ? "NVIDIA 驱动" : isGithub ? "GitHub 直链" : "高速直链",
         isMagnet: false,
-        priority: isLanzou ? 100 : isNvidia ? 98 : 95,
+        priority: isWebGet ? 100 : isNvidia ? 98 : 95,
         capsuleEligible: true,
       };
     }
@@ -1610,22 +1673,6 @@
         priority: 82,
         capsuleEligible: CAPSULE_ELIGIBLE_EXT_RE.test(href),
       };
-    }
-
-    const onCloudHost =
-      CLOUD_DOWNLOAD_HOST_RE.test(location.hostname) || /^\/fn\b/i.test(location.pathname);
-    if (onCloudHost) {
-      const btnText = (anchorEl?.textContent || "").replace(/\s+/g, " ").trim();
-      const isNavNoise = /(?:login|register|vip|pay|help|about|account|mydisk|share|report)/i.test(href);
-      if (!isNavNoise && (DOWNLOAD_BTN_TEXT_RE.test(btnText) || /\/file\/\?/i.test(href))) {
-        return {
-          matched: true,
-          kind: "蓝奏云高速直链",
-          isMagnet: false,
-          priority: 99,
-          capsuleEligible: true,
-        };
-      }
     }
 
     return empty;
@@ -2077,7 +2124,7 @@
       bridgeOnline = Boolean(ping.ok);
       if (ping.ok) {
         const eng = ping.data?.bt_engine === "aria2" ? "aria2 加密引擎" : "DHT 引擎";
-        showToast(`✓ PikRush v${ping.data?.version || "0.6.3"} 已连接（${eng}）`);
+        showToast(`✓ PikRush v${ping.data?.version || "0.6.5"} 已连接（${eng}）`);
       } else {
         showToast("未连接到 PikRush 桌面端，请确认客户端正在运行", true);
       }

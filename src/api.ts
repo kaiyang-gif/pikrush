@@ -191,6 +191,20 @@ export const api = {
     return typeof selected === "string" ? selected : null;
   },
 
+  async pickCookieFile(title = "选择 YouTube cookies.txt 文件"): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      return null;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title,
+      filters: [{ name: "Netscape Cookies", extensions: ["txt"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
   async openPath(path: string): Promise<void> {
     if (isTauriRuntime()) {
       await tauriInvoke("open_path", { path });

@@ -1,8 +1,8 @@
-// PikRush Content Script v0.6.3 (ISOLATED world)
+// PikRush Content Script v0.6.5 (ISOLATED world)
 // - 100% Trusted Types CSP compliant (ZERO innerHTML!) so YouTube never blocks the Black-Gold floating capsule
 // - Native YouTube 4K/2K/1080P/720P/M4A player support with instant SPA navigation tracking
 // - Precisely locks onto the ACTIVE / CLICKED / PLAYING <video> on multi-video feeds (Douyin, Bilibili, etc.)
-// - Cross-frame Lanzou Cloud / cloud-drive / GitHub / magnet file capture + bottom-right Black-Gold file download capsule
+// - IDM/MDM-aligned file capsule: routes HTML redirect gateways through browser so onDeterminingFilename catches real CDN URLs!
 
 (function () {
   if (window.__PIKRUSH_CONTENT_READY__) return;
@@ -21,7 +21,7 @@
   const CAPSULE_ELIGIBLE_EXT_RE =
     /\.(exe|msi|zip|rar|7z|tar|gz|xz|bz2|zst|iso|img|dmg|pkg|deb|rpm|appimage|apk|torrent)(\?|$|#)/i;
   const CLOUD_DIRECT_DOWNLOAD_RE =
-    /(?:^https?:\/\/[^/]*(?:\.lanrar\.com\/file\/|lanzou[a-z0-9]*\.com\/file\/|\.woozooo\.com\/file\/|\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php|\.123pan\.(?:com|cn)\/.*download))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
+    /(?:^https?:\/\/[^/]*(?:\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
   const CLOUD_DOWNLOAD_HOST_RE =
     /(?:^|\.)(?:lanzou[a-z0-9]*\.com|lanrar\.com|woozooo\.com|lanzn\.com|123pan\.(?:com|cn)|ctfile\.com|feijix\.com)$/i;
   const DOWNLOAD_BTN_TEXT_RE =
@@ -703,35 +703,77 @@
   }
 
   function classifyFileLink(href, anchorEl) {
-    const empty = { matched: false, kind: "", isMagnet: false, priority: 0, capsuleEligible: false };
+    const empty = {
+      matched: false,
+      kind: "",
+      isMagnet: false,
+      isRedirectGateway: false,
+      priority: 0,
+      capsuleEligible: false,
+    };
     if (!href) return empty;
     const low = href.toLowerCase();
     if (low.startsWith("javascript:") || low.startsWith("#") || low.startsWith("mailto:")) {
       return empty;
     }
     if (low.startsWith("magnet:?")) {
-      return { matched: true, kind: "Magnet 磁力", isMagnet: true, priority: 90, capsuleEligible: true };
+      return {
+        matched: true,
+        kind: "Magnet 磁力",
+        isMagnet: true,
+        isRedirectGateway: false,
+        priority: 90,
+        capsuleEligible: true,
+      };
     }
     if (low.startsWith("thunder://")) {
-      return { matched: true, kind: "迅雷链接", isMagnet: true, priority: 86, capsuleEligible: true };
+      return {
+        matched: true,
+        kind: "迅雷链接",
+        isMagnet: true,
+        isRedirectGateway: false,
+        priority: 86,
+        capsuleEligible: true,
+      };
     }
     if (!/^https?:\/\//i.test(href)) return empty;
 
+    // Lanzou / cloud HTML-JS jump gateways: MUST be opened by browser first so browser resolves
+    // the 2.65 KB JS jump -> 302 real CDN URL, then background.js onDeterminingFilename intercepts it!
+    if (/^https?:\/\/[^/]*(?:\.lanrar\.com\/file\/|lanzou[a-z0-9]*\.com\/file\/|\.woozooo\.com\/file\/)/i.test(href)) {
+      return {
+        matched: true,
+        kind: "蓝奏云高速直链",
+        isMagnet: false,
+        isRedirectGateway: true,
+        priority: 100,
+        capsuleEligible: true,
+      };
+    }
+
     if (CLOUD_DIRECT_DOWNLOAD_RE.test(href)) {
-      const isLanzou = /lanrar\.com|lanzou[a-z0-9]*\.com|woozooo\.com|webgetstore\.com/i.test(href);
+      const isWebGet = /webgetstore\.com/i.test(href);
       const isNvidia = /nvidia\.(?:cn|com)/i.test(href);
       const isGithub = /github\.com\/.*\/releases\/download\/|objects\.githubusercontent\.com/i.test(href);
       return {
         matched: true,
-        kind: isLanzou ? "蓝奏云高速直链" : isNvidia ? "NVIDIA 驱动" : isGithub ? "GitHub 直链" : "网盘高速直链",
+        kind: isWebGet ? "蓝奏云真实直链" : isNvidia ? "NVIDIA 驱动" : isGithub ? "GitHub 直链" : "高速直链",
         isMagnet: false,
-        priority: isLanzou ? 100 : isNvidia ? 98 : 95,
+        isRedirectGateway: false,
+        priority: isWebGet ? 100 : isNvidia ? 98 : 95,
         capsuleEligible: true,
       };
     }
 
     if (anchorEl?.hasAttribute?.("download")) {
-      return { matched: true, kind: "文件直链", isMagnet: false, priority: 92, capsuleEligible: true };
+      return {
+        matched: true,
+        kind: "文件直链",
+        isMagnet: false,
+        isRedirectGateway: false,
+        priority: 92,
+        capsuleEligible: true,
+      };
     }
 
     if (FILE_EXT_RE.test(href)) {
@@ -739,6 +781,7 @@
         matched: true,
         kind: "文件直链",
         isMagnet: false,
+        isRedirectGateway: false,
         priority: 82,
         capsuleEligible: CAPSULE_ELIGIBLE_EXT_RE.test(href),
       };
@@ -754,6 +797,7 @@
           matched: true,
           kind: "蓝奏云高速直链",
           isMagnet: false,
+          isRedirectGateway: true,
           priority: 99,
           capsuleEligible: true,
         };
@@ -789,6 +833,7 @@
         label,
         kind: info.kind,
         isMagnet: info.isMagnet,
+        isRedirectGateway: Boolean(info.isRedirectGateway),
         priority: info.priority + (/极速|高速|电信|联通/.test(rawBtnText) ? 2 : 0),
         referer: location.href,
       });
@@ -1166,6 +1211,19 @@
 
   function triggerFileDownload(item, labelEl) {
     const oldText = labelEl ? labelEl.textContent : "";
+
+    // For HTML/JS redirect gateways (e.g. Lanzou developer4.lanrar.com/file/?...), let the browser
+    // execute the jump page -> 302 redirect; background.js onDeterminingFilename immediately intercepts
+    // the REAL final binary CDN URL (e.g. exe2.webgetstore.com/...exe?fn=..., 45.4 MB)!
+    if (item.isRedirectGateway) {
+      if (labelEl) labelEl.textContent = "解析真实直链中...";
+      window.open(item.url, "_blank", "noopener,noreferrer");
+      setTimeout(() => {
+        if (labelEl) labelEl.textContent = oldText || "PikRush 接管下载";
+      }, 2200);
+      return;
+    }
+
     if (labelEl) labelEl.textContent = "唤起 PikRush...";
 
     chrome.runtime.sendMessage(
@@ -1341,7 +1399,12 @@
 
     const best = sortedFileLinks[0];
     const label = fileShadow.getElementById("pk-file-label");
-    if (label && !label.textContent.includes("✓") && !label.textContent.includes("唤起")) {
+    if (
+      label &&
+      !label.textContent.includes("✓") &&
+      !label.textContent.includes("唤起") &&
+      !label.textContent.includes("解析")
+    ) {
       const shortName = (best.fileName || best.label || "").slice(0, 22);
       label.textContent = shortName ? `PikRush 下载 · ${shortName}` : "PikRush 接管下载";
     }
@@ -1418,29 +1481,28 @@
       if (!href) return;
 
       const info = classifyFileLink(href, anchor);
-      // Intercept magnets and Lanzou/cloud-drive redirect clicks immediately without opening a blank tab;
-      // regular direct downloads are also guaranteed by background.js onDeterminingFilename!
-      if (!info.matched || (!info.isMagnet && info.priority < 95)) return;
+      // ONLY hijack magnet:? / thunder:// on click!
+      // NEVER hijack http(s) clicks here — let Chrome/Edge execute any JS/WAF jump & 302 redirect first
+      // (e.g. Lanzou developer4.lanrar.com/file/?... -> exe2.webgetstore.com/...exe?fn=..., 45.4 MB),
+      // then background.js chrome.downloads.onDeterminingFilename intercepts the REAL binary download!
+      if (!info.matched || !info.isMagnet) return;
 
       e.preventDefault();
       e.stopPropagation();
 
-      const guessed = guessFileNameForLink(href, anchor);
       chrome.runtime.sendMessage(
         {
           type: "SEND_TO_PIKRUSH",
           url: href,
-          fileName: guessed || undefined,
           referer: location.href,
           origin: location.origin,
           isMediaStream: false,
           focusWindow: true,
-          promptConfirm: !info.isMagnet,
+          promptConfirm: false,
         },
         (resp) => {
           if (!resp?.ok) {
-            if (!info.isMagnet) window.open(href, "_blank");
-            else location.href = href;
+            location.href = href;
           }
         }
       );

@@ -84,6 +84,8 @@ export interface EngineSettings {
   cf_worker_domains: string;
   auto_check_updates: boolean;
   update_repo: string;
+  youtube_cookies_path: string;
+  youtube_cookies_browser: "auto" | "none" | "firefox" | "edge" | "chrome";
 }
 
 export type DuplicatePolicy = "overwrite" | "skip" | "rename" | "resume_existing";
@@ -183,6 +185,7 @@ export interface ClipboardDetectedPayload {
   links: string[];
   raw: string;
   file_name?: string;
+  file_size?: number;
   headers?: Record<string, string>;
   source_label?: string;
 }

@@ -687,25 +687,41 @@ fn build_video_height_args(max_height: Option<u32>, has_ffmpeg: bool) -> Vec<Str
     }
 }
 
-fn write_youtube_cookies_if_auth(
-    headers: &HashMap<String, String>,
-    temp_dir: &Path,
-) -> Option<PathBuf> {
-    let cookie_str = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-        .map(|(_, v)| v.as_str())?;
+/// Returns true ONLY when the Cookie header contains genuine `HttpOnly` YouTube auth cookies
+/// (supplied by the browser extension's `chrome.cookies.getAll` or ScriptCat/TM-Beta `GM_cookie`).
+///
+/// Crucial: `document.cookie` from standard Tampermonkey contains non-HttpOnly `SID=`/`SAPISID=`
+/// WITHOUT `HSID`/`SSID`/`__Secure-1PSID`/`LOGIN_INFO`. Feeding that half-baked cookie jar to
+/// `yt-dlp` poisons YouTube's InnerTube API and triggers immediate `No title found in player responses`
+/// + `Sign in to confirm you're not a bot`!
+pub fn has_complete_youtube_auth_cookies(cookie_str: &str) -> bool {
+    let mut has_1psid = false;
+    let mut has_3psid = false;
+    let mut has_login_info = false;
+    let mut has_hsid = false;
+    let mut has_ssid = false;
 
-    let has_auth = cookie_str.contains("SID=")
-        || cookie_str.contains("SAPISID=")
-        || cookie_str.contains("__Secure-1PSID=")
-        || cookie_str.contains("LOGIN_INFO=");
-    if !has_auth {
-        return None;
+    for part in cookie_str.split(';') {
+        let Some((name, val)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if val.trim().is_empty() {
+            continue;
+        }
+        match name.trim() {
+            "__Secure-1PSID" => has_1psid = true,
+            "__Secure-3PSID" => has_3psid = true,
+            "LOGIN_INFO" => has_login_info = true,
+            "HSID" => has_hsid = true,
+            "SSID" => has_ssid = true,
+            _ => {}
+        }
     }
 
-    let _ = std::fs::create_dir_all(temp_dir);
-    let cookie_path = temp_dir.join(format!("yt_cookies_{}.txt", uuid::Uuid::new_v4().simple()));
+    has_1psid || has_3psid || has_login_info || (has_hsid && has_ssid)
+}
+
+fn format_netscape_youtube_cookies(cookie_str: &str) -> String {
     let mut content = String::from("# Netscape HTTP Cookie File\n");
     let expiry = chrono::Utc::now().timestamp() + 86400 * 30;
 
@@ -727,17 +743,95 @@ fn write_youtube_cookies_if_auth(
             ));
         }
     }
+    content
+}
 
-    if std::fs::write(&cookie_path, content).is_ok() {
-        Some(cookie_path)
-    } else {
-        None
+/// Resolves a verified full-auth YouTube `cookies.txt` file, preferring:
+/// 1. Live complete HttpOnly cookies from extension / ScriptCat `GM_cookie` (also persisted for future paste links)
+/// 2. User-configured `settings.youtube_cookies_path`
+/// 3. Previously synced `<data_dir>/youtube_cookies.txt`
+///
+/// Returns `(Option<PathBuf>, Option<TempFileGuard>)`. Never returns a broken partial `document.cookie` file!
+fn resolve_youtube_cookies_file(
+    headers: &HashMap<String, String>,
+    settings: &EngineSettings,
+    data_dir: &Path,
+    temp_dir: &Path,
+) -> (Option<PathBuf>, Option<TempFileGuard>) {
+    if let Some(cookie_str) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.as_str())
+    {
+        if has_complete_youtube_auth_cookies(cookie_str) {
+            let content = format_netscape_youtube_cookies(cookie_str);
+            // Persist live full cookies so manually pasted YouTube URLs also work effortlessly
+            let persisted = data_dir.join("youtube_cookies.txt");
+            let _ = std::fs::create_dir_all(data_dir);
+            let _ = std::fs::write(&persisted, &content);
+
+            let _ = std::fs::create_dir_all(temp_dir);
+            let cookie_path =
+                temp_dir.join(format!("yt_cookies_{}.txt", uuid::Uuid::new_v4().simple()));
+            if std::fs::write(&cookie_path, &content).is_ok() {
+                return (Some(cookie_path.clone()), Some(TempFileGuard(Some(cookie_path))));
+            }
+            if persisted.is_file() {
+                return (Some(persisted), None);
+            }
+        }
     }
+
+    let custom_path = settings.youtube_cookies_path.trim();
+    if !custom_path.is_empty() {
+        let p = PathBuf::from(custom_path);
+        if p.is_file() && std::fs::metadata(&p).map(|m| m.len() > 20).unwrap_or(false) {
+            return (Some(p), None);
+        }
+    }
+
+    let synced = data_dir.join("youtube_cookies.txt");
+    if synced.is_file() && std::fs::metadata(&synced).map(|m| m.len() > 20).unwrap_or(false) {
+        return (Some(synced), None);
+    }
+
+    (None, None)
+}
+
+fn has_firefox_profile() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let profiles = PathBuf::from(appdata).join("Mozilla").join("Firefox").join("Profiles");
+            if profiles.is_dir() {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            if home.join(".mozilla").join("firefox").is_dir()
+                || home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Firefox")
+                    .join("Profiles")
+                    .is_dir()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_opt_u64(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("na") || trimmed.eq_ignore_ascii_case("none") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("na")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
         return None;
     }
     trimmed
@@ -774,12 +868,33 @@ fn build_output_template(preferred_name: &str) -> String {
     }
 }
 
-fn friendly_ytdlp_error(stderr_lines: &[String], code: Option<i32>) -> String {
-    let joined = stderr_lines.join("\n");
-    let low = joined.to_ascii_lowercase();
+fn normalize_error_text(lines: &[String]) -> String {
+    lines
+        .join("\n")
+        .replace(['\u{2018}', '\u{2019}', '\u{2032}'], "'")
+        .to_ascii_lowercase()
+}
 
-    if low.contains("sign in to confirm") || low.contains("not a bot") {
-        return "YouTube 触发了人机验证：建议使用 PikRush 独立浏览器插件（自动带登录态）触发下载，或切换代理节点后重试".to_string();
+fn is_bot_gate_stderr(stderr_lines: &[String]) -> bool {
+    let low = normalize_error_text(stderr_lines);
+    low.contains("sign in to confirm")
+        || low.contains("not a bot")
+        || low.contains("no title found in player responses")
+        || low.contains("login_required")
+}
+
+fn is_recoverable_format_stderr(stderr_lines: &[String]) -> bool {
+    let low = normalize_error_text(stderr_lines);
+    low.contains("requested format is not available")
+        || low.contains("only images are available")
+        || low.contains("sabr")
+}
+
+pub fn friendly_ytdlp_error(stderr_lines: &[String], code: Option<i32>) -> String {
+    let low = normalize_error_text(stderr_lines);
+
+    if is_bot_gate_stderr(stderr_lines) {
+        return "YouTube 检测到当前代理节点 IP 触发了人机验证（Sign in to confirm you're not a bot）。解决方案（任选其一）：① 装 PikRush 独立扩展或脚本猫（自动携带完整登录 Cookie）；② 在「引擎设置」导入 YouTube cookies.txt；③ 在代理软件切换干净节点后点重试".to_string();
     }
     if low.contains("private video") {
         return "该 YouTube 视频为私享视频，无法直接下载".to_string();
@@ -815,6 +930,268 @@ fn friendly_ytdlp_error(stderr_lines: &[String], code: Option<i32>) -> String {
             .map(|l| format!(": {}", l.trim()))
             .unwrap_or_default()
     )
+}
+
+/// Reads a single `\n`-delimited line as raw bytes and decodes via `from_utf8_lossy`.
+/// Never fails with `InvalidData` on Windows CP936/GBK characters (like Chinese paths or curly apostrophes `’`)!
+async fn read_lossy_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
+enum YtDlpAttemptOutcome {
+    Completed { final_path: Option<PathBuf> },
+    Paused,
+    Failed { code: Option<i32>, stderr_lines: Vec<String> },
+}
+
+#[derive(Debug, Clone)]
+struct YtDlpStrategy {
+    cookies_file: Option<PathBuf>,
+    cookies_from_browser: Option<String>,
+    player_clients: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_ytdlp_attempt<F>(
+    toolchain: &YtDlpToolchain,
+    canonical_url: &str,
+    save_dir: &Path,
+    output_tmpl: &str,
+    quality: Option<&str>,
+    settings: &EngineSettings,
+    ytdlp_cache_dir: &Path,
+    strategy: &YtDlpStrategy,
+    progress: &Arc<LiveSegmentProgress>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_status: &F,
+) -> Result<YtDlpAttemptOutcome>
+where
+    F: Fn(&str) + Send + Sync + 'static,
+{
+    let cache_dir = settings.cache_dir.trim();
+    let mut args: Vec<String> = vec![
+        "--encoding".into(),
+        "utf-8".into(),
+        "--progress".into(),
+        "--newline".into(),
+        "--no-playlist".into(),
+        "--continue".into(),
+        "--concurrent-fragments".into(),
+        "8".into(),
+        "--socket-timeout".into(),
+        "15".into(),
+        "--retries".into(),
+        "3".into(),
+        "--fragment-retries".into(),
+        "5".into(),
+        "--cache-dir".into(),
+        ytdlp_cache_dir.to_string_lossy().to_string(),
+        "--progress-template".into(),
+        "download:PIKRUSH_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s".into(),
+        "--print".into(),
+        "after_move:PIKRUSH_FINAL|%(filepath)s".into(),
+        "-P".into(),
+        format!("home:{}", save_dir.to_string_lossy()),
+        "-o".into(),
+        output_tmpl.to_string(),
+    ];
+
+    if !cache_dir.is_empty() {
+        args.push("-P".into());
+        args.push(format!("temp:{cache_dir}"));
+    }
+
+    args.extend(build_format_args(quality, toolchain.ffmpeg.is_some()));
+
+    if let Some(ref ffmpeg_path) = toolchain.ffmpeg {
+        if let Some(parent) = ffmpeg_path.parent() {
+            args.push("--ffmpeg-location".into());
+            args.push(parent.to_string_lossy().to_string());
+        }
+    }
+
+    if let Some((ref runtime_name, ref runtime_path)) = toolchain.js_runtime {
+        args.push("--js-runtimes".into());
+        args.push(format!("{runtime_name}:{}", runtime_path.to_string_lossy()));
+        args.push("--remote-components".into());
+        args.push("ejs:github".into());
+    }
+
+    if let Some(ref clients) = strategy.player_clients {
+        args.push("--extractor-args".into());
+        args.push(format!("youtube:player_client={clients}"));
+    }
+
+    if let Some(ref cookie_path) = strategy.cookies_file {
+        args.push("--cookies".into());
+        args.push(cookie_path.to_string_lossy().to_string());
+    } else if let Some(ref browser) = strategy.cookies_from_browser {
+        args.push("--cookies-from-browser".into());
+        args.push(browser.clone());
+    }
+
+    if !settings.bt_proxy_url.trim().is_empty() {
+        args.push("--proxy".into());
+        args.push(settings.bt_proxy_url.trim().to_string());
+    }
+
+    if settings.max_download_speed_bps > 0 {
+        args.push("--limit-rate".into());
+        args.push(settings.max_download_speed_bps.to_string());
+    }
+
+    args.push("--".into());
+    args.push(canonical_url.to_string());
+
+    info!(
+        bin = %toolchain.ytdlp.display(),
+        url = %canonical_url,
+        quality = ?quality,
+        has_ffmpeg = toolchain.ffmpeg.is_some(),
+        has_js = toolchain.js_runtime.is_some(),
+        has_cookies = strategy.cookies_file.is_some(),
+        browser_cookies = ?strategy.cookies_from_browser,
+        clients = ?strategy.player_clients,
+        "Starting yt-dlp attempt"
+    );
+
+    let mut cmd = Command::new(&toolchain.ytdlp);
+    cmd.args(&args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+
+    if !settings.bt_proxy_url.trim().is_empty() {
+        let p = settings.bt_proxy_url.trim();
+        cmd.env("HTTP_PROXY", p).env("HTTPS_PROXY", p);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("无法启动 yt-dlp ({})", toolchain.ytdlp.display()))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("无法读取 yt-dlp 标准输出"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("无法读取 yt-dlp 错误输出"))?;
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::with_capacity(512);
+        let mut collected = Vec::new();
+        while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf).await {
+            let trimmed = line.trim().to_string();
+            if !trimmed.is_empty() {
+                if collected.len() >= 100 {
+                    collected.remove(0);
+                }
+                collected.push(trimmed);
+            }
+        }
+        collected
+    });
+
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut stdout_buf = Vec::with_capacity(512);
+    let mut final_path: Option<PathBuf> = None;
+    let mut paused = false;
+    let mut announced_downloading = false;
+
+    loop {
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    paused = true;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break;
+                }
+            }
+            next = read_lossy_line(&mut stdout_reader, &mut stdout_buf) => {
+                match next {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if let Some(rest) = trimmed.strip_prefix("PIKRUSH_PROG|") {
+                            if !announced_downloading {
+                                announced_downloading = true;
+                                on_status("");
+                            }
+                            let parts: Vec<&str> = rest.split('|').collect();
+                            if parts.len() >= 4 {
+                                if let Some(dl) = parse_opt_u64(parts[0]) {
+                                    progress.downloaded_bytes.store(dl, Ordering::Relaxed);
+                                }
+                                let total = parse_opt_u64(parts[1])
+                                    .or_else(|| parse_opt_u64(parts[2]));
+                                if let Some(tot) = total {
+                                    if tot > 0 {
+                                        progress.total_bytes.store(tot, Ordering::Relaxed);
+                                    }
+                                }
+                                if let Some(spd) = parse_opt_u64(parts[3]) {
+                                    progress.override_speed_bps.store(spd, Ordering::Relaxed);
+                                }
+                            }
+                        } else if let Some(path_str) = trimmed.strip_prefix("PIKRUSH_FINAL|") {
+                            let p = path_str.trim();
+                            if !p.is_empty() {
+                                final_path = Some(PathBuf::from(p));
+                            }
+                        } else if trimmed.starts_with("[Merger]")
+                            || trimmed.starts_with("[Fixup")
+                            || trimmed.starts_with("[ExtractAudio]")
+                        {
+                            progress.override_speed_bps.store(0, Ordering::Relaxed);
+                            on_status("正在使用 ffmpeg 无损封装音视频...");
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    if paused {
+        progress.override_speed_bps.store(0, Ordering::Relaxed);
+        return Ok(YtDlpAttemptOutcome::Paused);
+    }
+
+    let status = child.wait().await?;
+    let stderr_lines = stderr_handle.await.unwrap_or_default();
+    progress.override_speed_bps.store(0, Ordering::Relaxed);
+
+    if status.success() {
+        Ok(YtDlpAttemptOutcome::Completed { final_path })
+    } else {
+        Ok(YtDlpAttemptOutcome::Failed {
+            code: status.code(),
+            stderr_lines,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -873,197 +1250,152 @@ where
     let canonical_url = canonicalize_youtube_url(&url).unwrap_or_else(|| url.clone());
     let output_tmpl = build_output_template(&preferred_name);
 
-    let mut args: Vec<String> = vec![
-        "--progress".into(),
-        "--newline".into(),
-        "--no-playlist".into(),
-        "--continue".into(),
-        "--concurrent-fragments".into(),
-        "8".into(),
-        "--socket-timeout".into(),
-        "15".into(),
-        "--retries".into(),
-        "3".into(),
-        "--fragment-retries".into(),
-        "5".into(),
-        "--cache-dir".into(),
-        ytdlp_cache_dir.to_string_lossy().to_string(),
-        "--progress-template".into(),
-        "download:PIKRUSH_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s".into(),
-        "--print".into(),
-        "after_move:PIKRUSH_FINAL|%(filepath)s".into(),
-        "-P".into(),
-        format!("home:{}", save_dir.to_string_lossy()),
-        "-o".into(),
-        output_tmpl,
-    ];
-
-    if !cache_dir.is_empty() {
-        args.push("-P".into());
-        args.push(format!("temp:{cache_dir}"));
-    }
-
-    args.extend(build_format_args(quality.as_deref(), toolchain.ffmpeg.is_some()));
-
-    if let Some(ref ffmpeg_path) = toolchain.ffmpeg {
-        if let Some(parent) = ffmpeg_path.parent() {
-            args.push("--ffmpeg-location".into());
-            args.push(parent.to_string_lossy().to_string());
-        }
-    }
-
-    if let Some((ref runtime_name, ref runtime_path)) = toolchain.js_runtime {
-        args.push("--js-runtimes".into());
-        args.push(format!("{runtime_name}:{}", runtime_path.to_string_lossy()));
-        args.push("--remote-components".into());
-        args.push("ejs:github".into());
-    }
-
-    if !settings.bt_proxy_url.trim().is_empty() {
-        args.push("--proxy".into());
-        args.push(settings.bt_proxy_url.trim().to_string());
-    }
-
-    if settings.max_download_speed_bps > 0 {
-        args.push("--limit-rate".into());
-        args.push(settings.max_download_speed_bps.to_string());
-    }
-
     let cookie_tmp_dir = if !cache_dir.is_empty() {
         PathBuf::from(cache_dir)
     } else {
         data_dir.join("tmp")
     };
-    let _cookie_guard = TempFileGuard(write_youtube_cookies_if_auth(&headers, &cookie_tmp_dir));
-    if let Some(ref cookie_path) = _cookie_guard.0 {
-        args.push("--cookies".into());
-        args.push(cookie_path.to_string_lossy().to_string());
-    }
+    let (cookies_file, _cookie_guard) =
+        resolve_youtube_cookies_file(&headers, &settings, &data_dir, &cookie_tmp_dir);
 
-    args.push("--".into());
-    args.push(canonical_url.clone());
+    let browser_pref = settings.youtube_cookies_browser.trim().to_ascii_lowercase();
+    let explicit_browser = match browser_pref.as_str() {
+        "firefox" | "edge" | "chrome" | "brave" | "chromium" => Some(browser_pref.clone()),
+        _ => None,
+    };
 
-    info!(
-        bin = %toolchain.ytdlp.display(),
-        url = %canonical_url,
-        quality = ?quality,
-        has_ffmpeg = toolchain.ffmpeg.is_some(),
-        has_js = toolchain.js_runtime.is_some(),
-        "Starting yt-dlp download"
-    );
+    // Stage 1: Primary clean run (with verified full HttpOnly cookies if available, else clean unauthenticated)
+    let primary = YtDlpStrategy {
+        cookies_file: cookies_file.clone(),
+        cookies_from_browser: if cookies_file.is_none() {
+            explicit_browser.clone()
+        } else {
+            None
+        },
+        player_clients: None,
+    };
 
-    let mut cmd = Command::new(&toolchain.ytdlp);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-
-    #[cfg(target_os = "windows")]
+    let mut last_failure: Option<(Option<i32>, Vec<String>)> = None;
+    let final_path = match execute_ytdlp_attempt(
+        &toolchain,
+        &canonical_url,
+        &save_dir,
+        &output_tmpl,
+        quality.as_deref(),
+        &settings,
+        &ytdlp_cache_dir,
+        &primary,
+        &progress,
+        &mut cancel_rx,
+        &on_status,
+    )
+    .await?
     {
-        cmd.creation_flags(0x0800_0000);
-    }
+        YtDlpAttemptOutcome::Completed { final_path } => Some(final_path),
+        YtDlpAttemptOutcome::Paused => return Ok(YtDlpRunOutcome::Paused),
+        YtDlpAttemptOutcome::Failed { code, stderr_lines } => {
+            let bot_gated = is_bot_gate_stderr(&stderr_lines);
+            let format_err = is_recoverable_format_stderr(&stderr_lines);
+            last_failure = Some((code, stderr_lines));
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("无法启动 yt-dlp ({})", toolchain.ytdlp.display()))?;
+            let mut recovered_path: Option<Option<PathBuf>> = None;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("无法读取 yt-dlp 标准输出"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow!("无法读取 yt-dlp 错误输出"))?;
+            // Stage 2: Automatic alternate player-client recovery (or stale-cookie bypass)
+            if bot_gated || format_err {
+                let stage2 = if primary.cookies_file.is_some() || primary.cookies_from_browser.is_some()
+                {
+                    on_status("Cookie 校验异常，正在切换免登录高清线路重试...");
+                    YtDlpStrategy {
+                        cookies_file: None,
+                        cookies_from_browser: None,
+                        player_clients: Some("android_vr,tv_simply,web".to_string()),
+                    }
+                } else {
+                    on_status("当前节点触发风控，正在自动切换抗验证解析线路...");
+                    YtDlpStrategy {
+                        cookies_file: None,
+                        cookies_from_browser: None,
+                        player_clients: Some("android_vr,tv_simply,ios".to_string()),
+                    }
+                };
 
-    let stderr_handle = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        let mut collected = Vec::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim().to_string();
-            if !trimmed.is_empty() {
-                if collected.len() >= 80 {
-                    collected.remove(0);
-                }
-                collected.push(trimmed);
-            }
-        }
-        collected
-    });
-
-    let mut stdout_lines = BufReader::new(stdout).lines();
-    let mut final_path: Option<PathBuf> = None;
-    let mut paused = false;
-    let mut announced_downloading = false;
-
-    loop {
-        tokio::select! {
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    paused = true;
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    break;
-                }
-            }
-            next = stdout_lines.next_line() => {
-                match next {
-                    Ok(Some(line)) => {
-                        let trimmed = line.trim();
-                        if let Some(rest) = trimmed.strip_prefix("PIKRUSH_PROG|") {
-                            if !announced_downloading {
-                                announced_downloading = true;
-                                on_status("");
-                            }
-                            let parts: Vec<&str> = rest.split('|').collect();
-                            if parts.len() >= 4 {
-                                if let Some(dl) = parse_opt_u64(parts[0]) {
-                                    progress.downloaded_bytes.store(dl, Ordering::Relaxed);
-                                }
-                                let total = parse_opt_u64(parts[1])
-                                    .or_else(|| parse_opt_u64(parts[2]));
-                                if let Some(tot) = total {
-                                    if tot > 0 {
-                                        progress.total_bytes.store(tot, Ordering::Relaxed);
-                                    }
-                                }
-                                if let Some(spd) = parse_opt_u64(parts[3]) {
-                                    progress.override_speed_bps.store(spd, Ordering::Relaxed);
-                                }
-                            }
-                        } else if let Some(path_str) = trimmed.strip_prefix("PIKRUSH_FINAL|") {
-                            let p = path_str.trim();
-                            if !p.is_empty() {
-                                final_path = Some(PathBuf::from(p));
-                            }
-                        } else if trimmed.starts_with("[Merger]")
-                            || trimmed.starts_with("[Fixup")
-                            || trimmed.starts_with("[ExtractAudio]")
+                match execute_ytdlp_attempt(
+                    &toolchain,
+                    &canonical_url,
+                    &save_dir,
+                    &output_tmpl,
+                    quality.as_deref(),
+                    &settings,
+                    &ytdlp_cache_dir,
+                    &stage2,
+                    &progress,
+                    &mut cancel_rx,
+                    &on_status,
+                )
+                .await?
+                {
+                    YtDlpAttemptOutcome::Completed { final_path } => {
+                        recovered_path = Some(final_path);
+                    }
+                    YtDlpAttemptOutcome::Paused => return Ok(YtDlpRunOutcome::Paused),
+                    YtDlpAttemptOutcome::Failed { code, stderr_lines } => {
+                        // Preserve earlier bot-gate diagnosis if stage 2 failed with a generic error
+                        if !last_failure
+                            .as_ref()
+                            .map(|(_, l)| is_bot_gate_stderr(l))
+                            .unwrap_or(false)
+                            || is_bot_gate_stderr(&stderr_lines)
                         {
-                            progress.override_speed_bps.store(0, Ordering::Relaxed);
-                            on_status("正在使用 ffmpeg 无损封装音视频...");
+                            last_failure = Some((code, stderr_lines));
                         }
                     }
-                    Ok(None) => break,
-                    Err(_) => break,
                 }
             }
+
+            // Stage 3: Auto Firefox cookie fallback (Firefox never suffers Windows DPAPI lock!)
+            if recovered_path.is_none()
+                && bot_gated
+                && browser_pref == "auto"
+                && primary.cookies_file.is_none()
+                && has_firefox_profile()
+            {
+                on_status("正在尝试自动读取本机 Firefox 登录态解锁 YouTube...");
+                let stage3 = YtDlpStrategy {
+                    cookies_file: None,
+                    cookies_from_browser: Some("firefox".to_string()),
+                    player_clients: None,
+                };
+                match execute_ytdlp_attempt(
+                    &toolchain,
+                    &canonical_url,
+                    &save_dir,
+                    &output_tmpl,
+                    quality.as_deref(),
+                    &settings,
+                    &ytdlp_cache_dir,
+                    &stage3,
+                    &progress,
+                    &mut cancel_rx,
+                    &on_status,
+                )
+                .await?
+                {
+                    YtDlpAttemptOutcome::Completed { final_path } => {
+                        recovered_path = Some(final_path);
+                    }
+                    YtDlpAttemptOutcome::Paused => return Ok(YtDlpRunOutcome::Paused),
+                    YtDlpAttemptOutcome::Failed { .. } => {}
+                }
+            }
+
+            recovered_path
         }
-    }
+    };
 
-    if paused {
-        progress.override_speed_bps.store(0, Ordering::Relaxed);
-        return Ok(YtDlpRunOutcome::Paused);
-    }
-
-    let status = child.wait().await?;
-    let stderr_lines = stderr_handle.await.unwrap_or_default();
-    progress.override_speed_bps.store(0, Ordering::Relaxed);
-
-    if !status.success() {
-        return Err(anyhow!("{}", friendly_ytdlp_error(&stderr_lines, status.code())));
-    }
+    let Some(final_path) = final_path else {
+        let (code, stderr_lines) = last_failure.unwrap_or((None, Vec::new()));
+        return Err(anyhow!("{}", friendly_ytdlp_error(&stderr_lines, code)));
+    };
 
     let resolved_path = match final_path {
         Some(p) if p.exists() => p,

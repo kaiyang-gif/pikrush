@@ -1,8 +1,8 @@
-// PikRush Background Service Worker v0.6.3 (MV3)
+// PikRush Background Service Worker v0.6.5 (MV3)
 // - Active-video-aware media sniffer (preserves videoId / descText / durationSec / pageUrl)
 // - Smart cross-origin header hygiene (prevents leaking page Cookies/Origin onto CDN downloads like NVIDIA -> zero 403!)
-// - Universal post-302-redirect download interception via chrome.downloads.onDeterminingFilename (Lanzou, GitHub, NVIDIA, all browsers)
-// - Pops up PikRush Black-Gold quick-download confirmation modal (prompt_confirm: true) just like IDM/MDM
+// - Universal post-JS & post-302-redirect download interception via chrome.downloads.onDeterminingFilename (100% IDM/MDM flow!)
+// - Passes real file size + filename into PikRush Black-Gold confirmation modal (prompt_confirm: true)
 
 const DEFAULT_SETTINGS = {
   bridgeUrl: "http://127.0.0.1:16889",
@@ -20,7 +20,7 @@ const FILE_EXT_INTERCEPT = new Set([
 ]);
 
 const CLOUD_DIRECT_DOWNLOAD_RE =
-  /(?:^https?:\/\/[^/]*(?:\.lanrar\.com\/file\/|lanzou[a-z0-9]*\.com\/file\/|\.woozooo\.com\/file\/|\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php|\.123pan\.(?:com|cn)\/.*download))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
+  /(?:^https?:\/\/[^/]*(?:\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
 
 const MEDIA_URL_RE = /\.(m3u8|mp4|webm|flv|mpd|mov|mkv|m4v)(\?|$|#)/i;
 const IGNORE_URL_RE = /\.(ts|m4s|jpg|jpeg|png|gif|webp|svg|css|js|woff2?|ico|vtt|srt)(\?|$)/i;
@@ -382,6 +382,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 async function getCookieHeaderForUrl(targetUrl, refererUrl, isMediaStream) {
   const cookieMap = new Map();
   const urlsToCheck = [targetUrl];
+  if (/(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/i.test(targetUrl)) {
+    urlsToCheck.push("https://www.youtube.com/", "https://youtube.com/");
+  }
   // Only include referer cookies for same-site or protected video streams (e.g., Bilibili/Douyin/YouTube)
   if (isMediaStream && refererUrl && /^https?:\/\//i.test(refererUrl)) {
     urlsToCheck.push(refererUrl);
@@ -449,6 +452,7 @@ async function sendToPikRush({
   audioUrl,
   quality,
   fileName,
+  fileSize,
   referer,
   origin,
   userAgent,
@@ -488,6 +492,7 @@ async function sendToPikRush({
   const payload = {
     source: cleanUrl,
     file_name: fileName || undefined,
+    file_size: fileSize && fileSize > 0 ? fileSize : undefined,
     start_immediately: true,
     headers: Object.keys(headers).length > 0 ? headers : undefined,
     audio_url: audioUrl || undefined,
@@ -519,8 +524,27 @@ async function sendToPikRush({
   return resp.json();
 }
 
-// Universal post-302-redirect download interceptor (fires AFTER Chrome resolves redirects & Content-Disposition,
-// so Lanzou Cloud / cloud-drive / signed CDN downloads are 100% captured with real filename & size, just like IDM/MDM!)
+async function closeDanglingRedirectTabs() {
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (!tab.id || !tab.url) continue;
+      if (
+        /^https?:\/\/[^/]*(?:\.lanrar\.com\/file\/|lanzou[a-z0-9]*\.com\/file\/|\.woozooo\.com\/file\/)/i.test(
+          tab.url
+        )
+      ) {
+        chrome.tabs.remove(tab.id).catch(() => {});
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// Universal post-JS & post-302-redirect download interceptor (100% IDM/MDM architecture!):
+// Fires AFTER Chrome/Edge executes any HTML/JS jump (e.g. Lanzou's 2.65 KB developer4.lanrar.com/file/?...)
+// and follows 302 redirects to the REAL binary CDN URL (e.g. exe2.webgetstore.com/...exe?fn=..., 45.4 MB)!
 chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
   let suggested = false;
   const safeSuggest = () => {
@@ -546,6 +570,13 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
   }
   if (bypassedUrls.has(url)) {
     bypassedUrls.delete(url);
+    safeSuggest();
+    return false;
+  }
+
+  // Never intercept HTML web pages as binary downloads
+  const mime = String(downloadItem.mime || "").toLowerCase();
+  if (mime.startsWith("text/html") || mime.startsWith("application/xhtml")) {
     safeSuggest();
     return false;
   }
@@ -577,10 +608,11 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
         return;
       }
 
-      // Send directly to PikRush first (single fast loopback call; if PikRush is closed, let browser continue seamlessly!)
+      // Send real post-redirect CDN URL + file size to PikRush first; if PikRush is closed, let browser continue!
       await sendToPikRush({
         url,
         fileName: candidateName || undefined,
+        fileSize: sizeBytes > 0 ? sizeBytes : undefined,
         referer: downloadItem.referrer || "",
         isMediaStream: false,
         focusWindow: true,
@@ -591,6 +623,7 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
       await chrome.downloads.cancel(downloadItem.id).catch(() => {});
       chrome.downloads.erase({ id: downloadItem.id }).catch(() => {});
       safeSuggest();
+      closeDanglingRedirectTabs();
     } catch (err) {
       console.warn("[PikRush] onDeterminingFilename fallback to browser:", err);
       safeSuggest();

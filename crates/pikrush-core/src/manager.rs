@@ -1691,6 +1691,11 @@ impl DownloadManager {
 
     async fn handle_task_error(self: &Arc<Self>, task_id: &str, err_msg: String) {
         error!(task_id = %task_id, error = %err_msg, "download task failed");
+        let non_retryable = err_msg.contains("人机验证")
+            || err_msg.contains("私享视频")
+            || err_msg.contains("地区限制")
+            || err_msg.contains("非真实文件直链")
+            || err_msg.contains("Sign in to confirm");
         let should_auto_retry = {
             let mut map = self.tasks.write().await;
             if let Some(t) = map.get_mut(task_id) {
@@ -1699,7 +1704,7 @@ impl DownloadManager {
                 t.eta_seconds = None;
                 t.error_message = Some(err_msg);
                 t.updated_at = now_ms();
-                if t.retry_count < t.max_retries {
+                if !non_retryable && t.retry_count < t.max_retries {
                     t.retry_count += 1;
                     t.status = TaskStatus::Queued;
                     let _ = self.store.upsert_task(t);
@@ -2055,13 +2060,6 @@ fn is_direct_download_http_url(url_str: &str) -> bool {
         || host_low.ends_with(".nvidia.com")
         || host_low == "nvidia.com")
         && path_low.contains("driverdownloads/confirmation.php")
-    {
-        return true;
-    }
-    if (host_low.ends_with(".lanrar.com")
-        || host_low == "lanrar.com"
-        || host_low.contains("lanzou"))
-        && path_low.starts_with("/file/")
     {
         return true;
     }

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { ClipboardCheck, FolderOpen, Link2, Magnet, SlidersHorizontal, X, Zap } from "lucide-react";
-import { api, isTauriRuntime } from "../api";
+import { api, formatBytes, isTauriRuntime } from "../api";
 import type { ClipboardDetectedPayload, EngineSettings } from "../types";
 
 interface ClipboardDetectModalProps {
@@ -139,13 +139,26 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
               const badge = detectBadge(link);
               return (
                 <div key={idx} className="clipboard-link-item">
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4, flexWrap: "wrap" }}>
                     {badge.isBt ? (
                       <Magnet size={13} color="var(--success)" />
                     ) : (
                       <Link2 size={13} color="var(--accent)" />
                     )}
                     <span className="kind-tag">{badge.label}</span>
+                    {idx === 0 && payload.file_size && payload.file_size > 0 && (
+                      <span
+                        className="kind-tag"
+                        style={{
+                          background: "rgba(212, 175, 55, 0.22)",
+                          color: "var(--accent-bright)",
+                          borderColor: "rgba(212, 175, 55, 0.45)",
+                          fontWeight: 700,
+                        }}
+                      >
+                        {formatBytes(payload.file_size)}
+                      </span>
+                    )}
                   </div>
                   <div className="clipboard-link-text mono">{link}</div>
                 </div>

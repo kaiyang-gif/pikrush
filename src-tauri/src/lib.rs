@@ -39,6 +39,8 @@ struct ClipboardDetectedPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     file_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    file_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     headers: Option<std::collections::HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_label: Option<String>,
@@ -60,6 +62,9 @@ struct BridgeAddTaskRequest {
     /// (IDM/MDM style) instead of starting silently in the background.
     #[serde(default)]
     prompt_confirm: bool,
+    /// Optional known file size in bytes (from browser extension chrome.downloads.onDeterminingFilename).
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[tauri::command]
@@ -423,6 +428,7 @@ async fn bridge_add_task(
                 raw: req.task.source.clone(),
                 links,
                 file_name: req.task.file_name.clone(),
+                file_size: req.file_size.filter(|&s| s > 0),
                 headers: req.task.headers.clone(),
                 source_label: Some("浏览器已接管下载".to_string()),
             };
@@ -573,6 +579,7 @@ fn spawn_clipboard_watcher(app_handle: AppHandle, manager: Arc<DownloadManager>)
                 links,
                 raw: trimmed.to_string(),
                 file_name: None,
+                file_size: None,
                 headers: None,
                 source_label: None,
             };
