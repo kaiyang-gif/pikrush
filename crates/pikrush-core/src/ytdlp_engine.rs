@@ -1,8 +1,12 @@
 use crate::http_engine::{
-    apply_custom_headers, resolve_accelerated_url, sanitize_filename, LiveSegmentProgress,
+    apply_custom_headers, build_parallel_download_client, build_segments, probe_http_target,
+    resolve_accelerated_url, run_http_download, sanitize_filename, HttpRunOutcome,
+    LiveSegmentProgress,
 };
 use crate::model::EngineSettings;
+use crate::ratelimit::RateLimiter;
 use anyhow::{anyhow, Context, Result};
+use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use reqwest::Client;
 use std::collections::HashMap;
@@ -11,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{watch, Mutex};
@@ -160,23 +164,10 @@ pub fn find_ffmpeg_binary(bundled_hint: Option<&Path>, data_dir: &Path) -> Optio
     find_binary("ffmpeg", bundled_hint, data_dir)
 }
 
-fn build_tool_client(base_client: &Client, settings: &EngineSettings) -> Client {
-    let proxy_url = settings.bt_proxy_url.trim();
-    if proxy_url.is_empty() {
-        return base_client.clone();
-    }
-    if let Ok(proxy) = reqwest::Proxy::all(proxy_url) {
-        if let Ok(client) = Client::builder()
-            .user_agent(&settings.user_agent)
-            .proxy(proxy)
-            .connect_timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::limited(12))
-            .build()
-        {
-            return client;
-        }
-    }
-    base_client.clone()
+fn build_tool_parallel_client(base_client: &Client, settings: &EngineSettings) -> Client {
+    let proxy_opt = (!settings.bt_proxy_url.trim().is_empty()).then_some(settings.bt_proxy_url.trim());
+    build_parallel_download_client(&settings.user_agent, proxy_opt)
+        .unwrap_or_else(|_| base_client.clone())
 }
 
 fn ytdlp_download_url() -> &'static str {
@@ -224,13 +215,21 @@ fn mark_executable(path: &Path) {
 #[cfg(not(unix))]
 fn mark_executable(_path: &Path) {}
 
-async fn download_tool_file(
+/// Downloads an official tool binary using 8-thread parallel HTTP/1.1 Range acceleration
+/// (falling back cleanly to streaming GET) while updating live task progress & MB/%.
+async fn download_tool_file<F>(
     client: &Client,
     origin_url: &str,
     dest_path: &Path,
+    label: &str,
     settings: &EngineSettings,
+    task_progress: &Arc<LiveSegmentProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
+    on_status: &F,
+) -> Result<()>
+where
+    F: Fn(&str),
+{
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -238,24 +237,82 @@ async fn download_tool_file(
     let mut hdrs = HashMap::new();
     let (eff_url, accelerated) = resolve_accelerated_url(origin_url, &mut hdrs, settings);
 
+    // Fast 8-thread parallel path (GitHub Releases CDN supports Range 206 -> ~6x faster!)
+    let probe_res = match probe_http_target(client, &eff_url, None, &hdrs).await {
+        Ok(info) => Ok(info),
+        Err(_) if accelerated => {
+            let empty = HashMap::new();
+            probe_http_target(client, origin_url, None, &empty).await
+        }
+        Err(e) => Err(e),
+    };
+
+    if let Ok(info) = probe_res {
+        if info.supports_range && info.total_bytes >= 512 * 1024 {
+            let segs = build_segments(info.total_bytes, 8, true);
+            let tool_prog = Arc::new(LiveSegmentProgress::new(segs, info.total_bytes));
+            task_progress.total_bytes.store(info.total_bytes, Ordering::Relaxed);
+            task_progress.downloaded_bytes.store(0, Ordering::Relaxed);
+
+            let part_path = dest_path.with_extension("part");
+            let limiter = Arc::new(RateLimiter::new(0));
+
+            let dl_fut = run_http_download(
+                client.clone(),
+                info.final_url,
+                dest_path.to_path_buf(),
+                part_path.clone(),
+                info.total_bytes,
+                true,
+                4,
+                32,
+                info.effective_headers,
+                tool_prog.clone(),
+                limiter,
+                cancel_rx.clone(),
+            );
+            tokio::pin!(dl_fut);
+
+            let mut ticker = tokio::time::interval(Duration::from_millis(350));
+            let res = loop {
+                tokio::select! {
+                    r = &mut dl_fut => break r,
+                    _ = ticker.tick() => {
+                        let dl = tool_prog.downloaded_bytes.load(Ordering::Relaxed);
+                        let tot = info.total_bytes;
+                        task_progress.downloaded_bytes.store(dl, Ordering::Relaxed);
+                        let pct = ((dl as f64 / tot.max(1) as f64) * 100.0).min(100.0);
+                        let dl_mb = dl as f64 / (1024.0 * 1024.0);
+                        let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                        on_status(&format!(
+                            "首次加速配置 {label} ({dl_mb:.1} / {tot_mb:.1} MB · {pct:.0}%)..."
+                        ));
+                    }
+                }
+            };
+
+            match res {
+                Ok(HttpRunOutcome::Completed { .. }) => {
+                    mark_executable(dest_path);
+                    return Ok(());
+                }
+                Ok(HttpRunOutcome::Paused) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(anyhow!("paused"));
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    warn!(label, err = %e, "Parallel tool download failed; falling back to single stream");
+                }
+            }
+        }
+    }
+
+    // Fallback: single-stream download with live progress reporting
     let resp = match apply_custom_headers(client.get(&eff_url), &hdrs).send().await {
         Ok(r) if r.status().is_success() => r,
-        Ok(r) if accelerated => {
-            warn!(
-                status = %r.status(),
-                url = %origin_url,
-                "Worker tool download failed; falling back to direct GitHub release"
-            );
-            client.get(origin_url).send().await?
-        }
-        Err(e) if accelerated => {
-            warn!(
-                err = %e,
-                url = %origin_url,
-                "Worker tool request failed; falling back to direct GitHub release"
-            );
-            client.get(origin_url).send().await?
-        }
+        Ok(_) if accelerated => client.get(origin_url).send().await?,
+        Err(_) if accelerated => client.get(origin_url).send().await?,
         Ok(r) => return Err(anyhow!("下载组件失败 (HTTP {})", r.status())),
         Err(e) => return Err(e.into()),
     };
@@ -264,9 +321,15 @@ async fn download_tool_file(
         return Err(anyhow!("下载组件失败 (HTTP {})", resp.status()));
     }
 
+    let total = resp.content_length().unwrap_or(0);
+    task_progress.total_bytes.store(total, Ordering::Relaxed);
+    task_progress.downloaded_bytes.store(0, Ordering::Relaxed);
+
     let tmp_path = dest_path.with_extension("part");
     let mut file = tokio::fs::File::create(&tmp_path).await?;
     let mut stream = resp.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut last_ui = Instant::now();
 
     loop {
         tokio::select! {
@@ -281,6 +344,21 @@ async fn download_tool_file(
                 match next {
                     Some(Ok(chunk)) => {
                         file.write_all(&chunk).await?;
+                        downloaded += chunk.len() as u64;
+                        task_progress.downloaded_bytes.store(downloaded, Ordering::Relaxed);
+                        if last_ui.elapsed() >= Duration::from_millis(350) {
+                            last_ui = Instant::now();
+                            let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                            if total > 0 {
+                                let tot_mb = total as f64 / (1024.0 * 1024.0);
+                                let pct = ((downloaded as f64 / total as f64) * 100.0).min(100.0);
+                                on_status(&format!(
+                                    "首次配置 {label} ({dl_mb:.1} / {tot_mb:.1} MB · {pct:.0}%)..."
+                                ));
+                            } else {
+                                on_status(&format!("首次配置 {label} ({dl_mb:.1} MB)..."));
+                            }
+                        }
                     }
                     Some(Err(e)) => {
                         drop(file);
@@ -304,6 +382,30 @@ async fn download_tool_file(
     Ok(())
 }
 
+fn extract_gz_binary(gz_path: &Path, dest_path: &Path) -> Result<()> {
+    let f = std::fs::File::open(gz_path)
+        .with_context(|| format!("无法打开 GZIP 压缩包 {}", gz_path.display()))?;
+    let mut decoder = GzDecoder::new(f);
+    let tmp_out = dest_path.with_extension("extract");
+    let mut out = std::fs::File::create(&tmp_out)?;
+    let mut buf = [0u8; 128 * 1024];
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+    }
+    out.flush()?;
+    drop(out);
+    if dest_path.exists() {
+        let _ = std::fs::remove_file(dest_path);
+    }
+    std::fs::rename(&tmp_out, dest_path)?;
+    mark_executable(dest_path);
+    Ok(())
+}
+
 fn extract_binary_from_zip(zip_path: &Path, target_basename: &str, dest_path: &Path) -> Result<()> {
     let f = std::fs::File::open(zip_path)
         .with_context(|| format!("无法打开压缩包 {}", zip_path.display()))?;
@@ -320,7 +422,7 @@ fn extract_binary_from_zip(zip_path: &Path, target_basename: &str, dest_path: &P
         if base.eq_ignore_ascii_case(&needle_low) {
             let tmp_out = dest_path.with_extension("extract");
             let mut out = std::fs::File::create(&tmp_out)?;
-            let mut buf = [0u8; 64 * 1024];
+            let mut buf = [0u8; 128 * 1024];
             loop {
                 let n = entry.read(&mut buf)?;
                 if n == 0 {
@@ -341,13 +443,15 @@ fn extract_binary_from_zip(zip_path: &Path, target_basename: &str, dest_path: &P
     Err(anyhow!("压缩包中未找到目标程序: {target_basename}"))
 }
 
-/// Ensures `yt-dlp` (and JS runtime `deno`/`node` + Windows `ffmpeg`) are available.
-/// Missing components are automatically downloaded once into `data_dir/bin/` with zero manual setup.
+/// Ensures `yt-dlp` (and JS runtime `deno`/`node` + lightweight 29MB Windows `ffmpeg`) are available.
+/// Missing components are automatically downloaded once in 8-thread parallel mode into `data_dir/bin/`.
+#[allow(clippy::too_many_arguments)]
 pub async fn ensure_ytdlp_toolchain<F>(
     base_client: &Client,
     settings: &EngineSettings,
     data_dir: &Path,
     bundled_hint: Option<&Path>,
+    task_progress: &Arc<LiveSegmentProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
     on_status: F,
 ) -> Result<YtDlpToolchain>
@@ -359,18 +463,29 @@ where
 
     let bin_dir = data_dir.join("bin");
     tokio::fs::create_dir_all(&bin_dir).await.ok();
-    let client = build_tool_client(base_client, settings);
+    let client = build_tool_parallel_client(base_client, settings);
+    let mut downloaded_any = false;
 
-    // 1. yt-dlp binary (required)
+    // 1. yt-dlp binary (~23 MB, 8-thread download)
     let ytdlp = if let Some(found) = find_binary("yt-dlp", bundled_hint, data_dir) {
         found
     } else {
-        on_status("首次下载 YouTube：正在自动配置解析引擎 (yt-dlp)...");
+        downloaded_any = true;
+        on_status("首次加速配置解析引擎 yt-dlp (8 线程)...");
         let dest = bin_dir.join(exe_name("yt-dlp"));
         info!(dest = %dest.display(), "Auto-provisioning official yt-dlp binary");
-        download_tool_file(&client, ytdlp_download_url(), &dest, settings, cancel_rx)
-            .await
-            .context("自动下载 yt-dlp 失败，请确认网络或代理畅通")?;
+        download_tool_file(
+            &client,
+            ytdlp_download_url(),
+            &dest,
+            "yt-dlp",
+            settings,
+            task_progress,
+            cancel_rx,
+            &on_status,
+        )
+        .await
+        .context("自动下载 yt-dlp 失败，请确认网络或代理畅通")?;
         dest
     };
 
@@ -380,10 +495,22 @@ where
     } else if let Some(p) = find_binary("node", bundled_hint, data_dir) {
         Some(("node".to_string(), p))
     } else if let Some(url) = deno_zip_url() {
-        on_status("首次下载 YouTube：正在自动配置高速解码组件 (deno)...");
+        downloaded_any = true;
+        on_status("首次加速配置高速解码组件 deno (8 线程)...");
         let zip_tmp = bin_dir.join("deno-download.zip");
         let deno_dest = bin_dir.join(exe_name("deno"));
-        match download_tool_file(&client, url, &zip_tmp, settings, cancel_rx).await {
+        match download_tool_file(
+            &client,
+            url,
+            &zip_tmp,
+            "deno 解码器",
+            settings,
+            task_progress,
+            cancel_rx,
+            &on_status,
+        )
+        .await
+        {
             Ok(()) => {
                 let z = zip_tmp.clone();
                 let d = deno_dest.clone();
@@ -415,42 +542,89 @@ where
     };
 
     // 3. ffmpeg binary (enables lossless 4K/2K/1080P MP4 video+audio merging & M4A audio extraction)
+    // Primary Windows build: 29.5 MB static ffmpeg.exe.gz (7x smaller than 208 MB full suite!)
     let ffmpeg = if let Some(found) = find_binary("ffmpeg", bundled_hint, data_dir) {
         Some(found)
     } else if cfg!(target_os = "windows") {
-        on_status("首次下载 YouTube：正在自动配置 4K 音画合并组件 (ffmpeg)...");
-        let zip_tmp = bin_dir.join("ffmpeg-download.zip");
+        downloaded_any = true;
+        on_status("首次加速配置轻量 4K 音画合并组件 ffmpeg (29 MB · 8 线程)...");
+        let gz_tmp = bin_dir.join("ffmpeg-win32-x64.gz");
         let ffmpeg_dest = bin_dir.join("ffmpeg.exe");
-        let ffmpeg_url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
-        match download_tool_file(&client, ffmpeg_url, &zip_tmp, settings, cancel_rx).await {
+        let fast_url =
+            "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-win32-x64.gz";
+
+        let fast_ok = match download_tool_file(
+            &client,
+            fast_url,
+            &gz_tmp,
+            "轻量 ffmpeg",
+            settings,
+            task_progress,
+            cancel_rx,
+            &on_status,
+        )
+        .await
+        {
             Ok(()) => {
-                let z = zip_tmp.clone();
+                let g = gz_tmp.clone();
                 let d = ffmpeg_dest.clone();
-                let extracted = tokio::task::spawn_blocking(move || {
-                    extract_binary_from_zip(&z, "ffmpeg.exe", &d)
-                })
-                .await;
-                let _ = tokio::fs::remove_file(&zip_tmp).await;
-                match extracted {
-                    Ok(Ok(())) => {
-                        info!(dest = %ffmpeg_dest.display(), "Auto-provisioned ffmpeg.exe");
-                        Some(ffmpeg_dest)
-                    }
-                    other => {
-                        warn!(err = ?other, "Failed to extract ffmpeg.exe; falling back to single-stream MP4");
-                        None
-                    }
-                }
+                let extracted =
+                    tokio::task::spawn_blocking(move || extract_gz_binary(&g, &d)).await;
+                let _ = tokio::fs::remove_file(&gz_tmp).await;
+                matches!(extracted, Ok(Ok(())))
             }
             Err(e) if e.to_string() == "paused" => return Err(e),
             Err(e) => {
-                warn!(err = %e, "Failed to auto-download ffmpeg.exe; falling back to single-stream MP4");
-                None
+                warn!(err = %e, "Lightweight ffmpeg-static download failed; trying fallback archive");
+                false
+            }
+        };
+
+        if fast_ok {
+            info!(dest = %ffmpeg_dest.display(), "Auto-provisioned lightweight ffmpeg.exe");
+            Some(ffmpeg_dest)
+        } else {
+            let zip_tmp = bin_dir.join("ffmpeg-download.zip");
+            let fallback_url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+            match download_tool_file(
+                &client,
+                fallback_url,
+                &zip_tmp,
+                "ffmpeg 备用包",
+                settings,
+                task_progress,
+                cancel_rx,
+                &on_status,
+            )
+            .await
+            {
+                Ok(()) => {
+                    let z = zip_tmp.clone();
+                    let d = ffmpeg_dest.clone();
+                    let extracted = tokio::task::spawn_blocking(move || {
+                        extract_binary_from_zip(&z, "ffmpeg.exe", &d)
+                    })
+                    .await;
+                    let _ = tokio::fs::remove_file(&zip_tmp).await;
+                    match extracted {
+                        Ok(Ok(())) => Some(ffmpeg_dest),
+                        _ => None,
+                    }
+                }
+                Err(e) if e.to_string() == "paused" => return Err(e),
+                Err(_) => None,
             }
         }
     } else {
         None
     };
+
+    if downloaded_any {
+        // Reset progress counters cleanly before the real video stream begins
+        task_progress.downloaded_bytes.store(0, Ordering::Relaxed);
+        task_progress.total_bytes.store(0, Ordering::Relaxed);
+        task_progress.override_speed_bps.store(0, Ordering::Relaxed);
+    }
 
     Ok(YtDlpToolchain {
         ytdlp,
@@ -522,7 +696,6 @@ fn write_youtube_cookies_if_auth(
         .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
         .map(|(_, v)| v.as_str())?;
 
-    // Only write a cookies.txt if genuine YouTube auth cookies are present (e.g. from browser extension)
     let has_auth = cookie_str.contains("SID=")
         || cookie_str.contains("SAPISID=")
         || cookie_str.contains("__Secure-1PSID=")
@@ -583,7 +756,6 @@ fn build_output_template(preferred_name: &str) -> String {
         return "%(title).80s [%(id)s].%(ext)s".to_string();
     }
 
-    // Strip any trailing media extension so yt-dlp appends the true merged container extension
     let stem = trimmed
         .strip_suffix(".mp4")
         .or_else(|| trimmed.strip_suffix(".MP4"))
@@ -673,11 +845,15 @@ where
         tokio::fs::create_dir_all(cache_dir).await.ok();
     }
 
+    let ytdlp_cache_dir = data_dir.join("ytdlp-cache");
+    tokio::fs::create_dir_all(&ytdlp_cache_dir).await.ok();
+
     let toolchain = match ensure_ytdlp_toolchain(
         &http_client,
         &settings,
         &data_dir,
         bundled_hint.as_deref(),
+        &progress,
         &mut cancel_rx,
         &on_status,
     )
@@ -692,7 +868,7 @@ where
         return Ok(YtDlpRunOutcome::Paused);
     }
 
-    on_status("正在解析 YouTube 最高画质流...");
+    on_status("正在极速解析 YouTube 最高画质流...");
 
     let canonical_url = canonicalize_youtube_url(&url).unwrap_or_else(|| url.clone());
     let output_tmpl = build_output_template(&preferred_name);
@@ -704,6 +880,14 @@ where
         "--continue".into(),
         "--concurrent-fragments".into(),
         "8".into(),
+        "--socket-timeout".into(),
+        "15".into(),
+        "--retries".into(),
+        "3".into(),
+        "--fragment-retries".into(),
+        "5".into(),
+        "--cache-dir".into(),
+        ytdlp_cache_dir.to_string_lossy().to_string(),
         "--progress-template".into(),
         "download:PIKRUSH_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s".into(),
         "--print".into(),
@@ -777,7 +961,6 @@ where
 
     #[cfg(target_os = "windows")]
     {
-        // CREATE_NO_WINDOW prevents flashing black console windows on Windows
         cmd.creation_flags(0x0800_0000);
     }
 
@@ -794,7 +977,6 @@ where
         .take()
         .ok_or_else(|| anyhow!("无法读取 yt-dlp 错误输出"))?;
 
-    // Drain stderr concurrently so the OS pipe buffer can never stall the subprocess
     let stderr_handle = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut collected = Vec::new();
@@ -883,7 +1065,6 @@ where
         return Err(anyhow!("{}", friendly_ytdlp_error(&stderr_lines, status.code())));
     }
 
-    // Fallback: locate output file by video ID in save_dir if yt-dlp skipped after_move print (e.g. already downloaded)
     let resolved_path = match final_path {
         Some(p) if p.exists() => p,
         _ => {

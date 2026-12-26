@@ -846,7 +846,7 @@ mod tests {
                                     if pos >= buf.len() {
                                         return None;
                                     }
-                                    tokio::time::sleep(Duration::from_millis(12)).await;
+                                    tokio::time::sleep(Duration::from_millis(35)).await;
                                     let next = (pos + 64 * 1024).min(buf.len());
                                     let chunk = Bytes::copy_from_slice(&buf[pos..next]);
                                     Some((Ok::<Bytes, std::io::Error>(chunk), (buf, next)))
@@ -1691,5 +1691,100 @@ exit 0
         );
 
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_lanzou_fn_filename_and_single_rtt_probe() {
+        use crate::http_engine::{build_parallel_download_client, filename_from_url, probe_http_target};
+        use crate::manager::extract_clipboard_download_links;
+        use axum::routing::head;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Lanzou ?fn= query filename extraction (real Chinese URL-encoded filename)
+        let lanzou_cdn = "https://exe2.webgetstore.com/dl/d8e7a804f28f32fe03d9a1c22ba0ad62.exe?fn=%E5%BE%AE%E8%BD%AF%E5%B8%B8%E7%94%A8%E8%BF%90%E8%A1%8C%E5%BA%93%E5%90%88%E9%9B%86%202026.11.10.exe&t=12345";
+        assert_eq!(
+            filename_from_url(lanzou_cdn).as_deref(),
+            Some("微软常用运行库合集 2026.11.10.exe")
+        );
+
+        // 2. Lanzou redirect URL detected in clipboard watcher
+        let links = extract_clipboard_download_links("https://developer4.lanrar.com/file/?AGZSE123456");
+        assert_eq!(links, vec!["https://developer4.lanrar.com/file/?AGZSE123456"]);
+
+        // 3. Single-RTT HTTP probe: MUST issue ZERO HEAD requests and complete in exactly 1 GET Range=0-0!
+        let head_hits = Arc::new(AtomicUsize::new(0));
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let payload = Arc::new(vec![0x5Au8; 64 * 1024]);
+
+        let hh = head_hits.clone();
+        let gh = get_hits.clone();
+        let data = payload.clone();
+        let app = Router::new().route(
+            "/runtime.exe",
+            head(move || {
+                let hh = hh.clone();
+                async move {
+                    hh.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::METHOD_NOT_ALLOWED
+                }
+            })
+            .get(move |headers: HeaderMap| {
+                let gh = gh.clone();
+                let data = data.clone();
+                async move {
+                    gh.fetch_add(1, Ordering::SeqCst);
+                    let total = data.len();
+                    if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(spec) = rv.strip_prefix("bytes=") {
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let end: usize = parts
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            let slice = data[start..=end].to_vec();
+                            let mut rh = HeaderMap::new();
+                            rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                            rh.insert(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                            );
+                            rh.insert(
+                                header::CONTENT_LENGTH,
+                                slice.len().to_string().parse().unwrap(),
+                            );
+                            return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
+                        }
+                    }
+                    let mut rh = HeaderMap::new();
+                    rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                    rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                    (StatusCode::OK, rh, Body::from((*data).clone()))
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = build_parallel_download_client("PikRush-Test/0.6.3", None).unwrap();
+        let url = format!(
+            "http://{addr}/runtime.exe?fn=%E5%BE%AE%E8%BD%AF%E5%B8%B8%E7%94%A8%E8%BF%90%E8%A1%8C%E5%BA%93.exe"
+        );
+        let probe = probe_http_target(&client, &url, None, &HashMap::new())
+            .await
+            .expect("single-RTT probe should succeed");
+
+        assert_eq!(head_hits.load(Ordering::SeqCst), 0, "probe must NOT waste an RTT on HEAD");
+        assert_eq!(get_hits.load(Ordering::SeqCst), 1, "probe must complete in 1 single GET RTT");
+        assert_eq!(probe.total_bytes, 64 * 1024);
+        assert!(probe.supports_range);
+        assert_eq!(probe.file_name, "微软常用运行库.exe");
     }
 }

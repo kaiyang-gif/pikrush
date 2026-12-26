@@ -36,6 +36,12 @@ struct BridgeState {
 struct ClipboardDetectedPayload {
     links: Vec<String>,
     raw: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +56,10 @@ struct BridgeAddTaskRequest {
     task: AddTaskRequest,
     #[serde(default)]
     focus_window: bool,
+    /// When true, brings PikRush to front and opens the Black-Gold quick-download confirmation modal
+    /// (IDM/MDM style) instead of starting silently in the background.
+    #[serde(default)]
+    prompt_confirm: bool,
 }
 
 #[tauri::command]
@@ -399,6 +409,36 @@ async fn bridge_add_task(
         }
     }
 
+    if req.prompt_confirm {
+        let links: Vec<String> = req
+            .task
+            .source
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !links.is_empty() {
+            show_and_focus_main(&state.app);
+            let payload = ClipboardDetectedPayload {
+                raw: req.task.source.clone(),
+                links,
+                file_name: req.task.file_name.clone(),
+                headers: req.task.headers.clone(),
+                source_label: Some("浏览器已接管下载".to_string()),
+            };
+            let _ = state.app.emit("clipboard-link-detected", &payload);
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "confirm_prompt": true,
+                    "tasks": []
+                })),
+            )
+                .into_response();
+        }
+    }
+
     match state.manager.add_tasks(req.task).await {
         Ok(tasks) => {
             if req.focus_window {
@@ -532,6 +572,9 @@ fn spawn_clipboard_watcher(app_handle: AppHandle, manager: Arc<DownloadManager>)
             let payload = ClipboardDetectedPayload {
                 links,
                 raw: trimmed.to_string(),
+                file_name: None,
+                headers: None,
+                source_label: None,
             };
 
             if settings.clipboard_auto_popup {

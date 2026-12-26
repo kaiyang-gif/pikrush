@@ -182,6 +182,9 @@ export interface TorrentPreviewResponse {
 export interface ClipboardDetectedPayload {
   links: string[];
   raw: string;
+  file_name?: string;
+  headers?: Record<string, string>;
+  source_label?: string;
 }
 
 export type NavFilter = "all" | "active" | "paused" | "completed" | "error" | "settings";

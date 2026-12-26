@@ -1,7 +1,8 @@
-// PikRush Background Service Worker v0.6.0 (MV3)
+// PikRush Background Service Worker v0.6.3 (MV3)
 // - Active-video-aware media sniffer (preserves videoId / descText / durationSec / pageUrl)
 // - Smart cross-origin header hygiene (prevents leaking page Cookies/Origin onto CDN downloads like NVIDIA -> zero 403!)
-// - Automatic NVIDIA confirmation.php unwrapping + browser download interception to PikRush (127.0.0.1:16889)
+// - Universal post-302-redirect download interception via chrome.downloads.onDeterminingFilename (Lanzou, GitHub, NVIDIA, all browsers)
+// - Pops up PikRush Black-Gold quick-download confirmation modal (prompt_confirm: true) just like IDM/MDM
 
 const DEFAULT_SETTINGS = {
   bridgeUrl: "http://127.0.0.1:16889",
@@ -18,12 +19,16 @@ const FILE_EXT_INTERCEPT = new Set([
   "mp3", "flac", "wav", "aac", "m4a", "torrent", "bin",
 ]);
 
+const CLOUD_DIRECT_DOWNLOAD_RE =
+  /(?:^https?:\/\/[^/]*(?:\.lanrar\.com\/file\/|lanzou[a-z0-9]*\.com\/file\/|\.woozooo\.com\/file\/|\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php|\.123pan\.(?:com|cn)\/.*download))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
+
 const MEDIA_URL_RE = /\.(m3u8|mp4|webm|flv|mpd|mov|mkv|m4v)(\?|$|#)/i;
 const IGNORE_URL_RE = /\.(ts|m4s|jpg|jpeg|png|gif|webp|svg|css|js|woff2?|ico|vtt|srt)(\?|$)/i;
 
 const tabMedia = new Map();
 const reqHeadersCache = new Map();
 const bypassedUrls = new Set();
+const handledDownloadIds = new Set();
 
 async function getSettings() {
   const stored = await chrome.storage.local.get("pikrushSettings");
@@ -145,14 +150,14 @@ function formatQualityBadge(item) {
   return "MP4 视频";
 }
 
-function sanitizeFileName(raw, fallbackExt = "mp4") {
+function sanitizeFileName(raw, fallbackExt = "") {
   let clean = String(raw || "")
     .replace(/[\\/:*?"<>|\r\n\t]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 100);
-  if (!clean) clean = `PikRush_Video_${Date.now()}`;
-  if (!/\.[a-z0-9]{2,5}$/i.test(clean)) {
+    .slice(0, 120);
+  if (!clean) clean = `PikRush_File_${Date.now()}`;
+  if (fallbackExt && !/\.[a-z0-9]{2,6}$/i.test(clean)) {
     clean = `${clean}.${fallbackExt}`;
   }
   return clean;
@@ -415,6 +420,30 @@ async function pingBridge(bridgeUrl) {
   }
 }
 
+function extractFileNameFromDownloadItem(downloadItem, url) {
+  if (downloadItem?.filename) {
+    const parts = String(downloadItem.filename).replace(/\\/g, "/").split("/");
+    const base = (parts[parts.length - 1] || "").trim();
+    if (base) return base;
+  }
+  try {
+    const u = new URL(url);
+    for (const key of ["fn", "attname", "filename"]) {
+      const val = u.searchParams.get(key);
+      if (val && val.trim()) {
+        try {
+          return decodeURIComponent(val).trim();
+        } catch {
+          return val.trim();
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return "";
+}
+
 async function sendToPikRush({
   url,
   audioUrl,
@@ -425,6 +454,8 @@ async function sendToPikRush({
   userAgent,
   isMediaStream,
   focusWindow,
+  promptConfirm = false,
+  timeoutMs = 3500,
 }) {
   const settings = await getSettings();
   const bridge = settings.bridgeUrl.replace(/\/$/, "");
@@ -441,6 +472,12 @@ async function sendToPikRush({
     if (origin) headers["Origin"] = origin;
   } else if (referer && sameRootSite(cleanUrl, referer)) {
     headers["Referer"] = referer;
+  } else if (
+    referer &&
+    CLOUD_DIRECT_DOWNLOAD_RE.test(cleanUrl) &&
+    !/nvidia\.(?:cn|com)/i.test(cleanUrl)
+  ) {
+    headers["Referer"] = referer;
   }
 
   if (/^https?:\/\//i.test(cleanUrl)) {
@@ -455,14 +492,25 @@ async function sendToPikRush({
     headers: Object.keys(headers).length > 0 ? headers : undefined,
     audio_url: audioUrl || undefined,
     quality: quality || undefined,
-    focus_window: typeof focusWindow === "boolean" ? focusWindow : settings.focusWindowOnSend,
+    focus_window:
+      Boolean(promptConfirm) ||
+      (typeof focusWindow === "boolean" ? focusWindow : settings.focusWindowOnSend),
+    prompt_confirm: Boolean(promptConfirm),
   };
 
-  const resp = await fetch(`${bridge}/api/tasks`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let resp;
+  try {
+    resp = await fetch(`${bridge}/api/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!resp.ok) {
     const text = await resp.text();
@@ -471,48 +519,85 @@ async function sendToPikRush({
   return resp.json();
 }
 
-chrome.downloads.onCreated.addListener(async (downloadItem) => {
-  try {
-    const url = downloadItem.finalUrl || downloadItem.url;
-    if (!url || !/^https?:\/\//i.test(url)) return;
-    if (bypassedUrls.has(url)) {
-      bypassedUrls.delete(url);
-      return;
+// Universal post-302-redirect download interceptor (fires AFTER Chrome resolves redirects & Content-Disposition,
+// so Lanzou Cloud / cloud-drive / signed CDN downloads are 100% captured with real filename & size, just like IDM/MDM!)
+chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+  let suggested = false;
+  const safeSuggest = () => {
+    if (!suggested) {
+      suggested = true;
+      try {
+        suggest();
+      } catch {
+        // ignore if already finalized
+      }
     }
+  };
 
-    const settings = await getSettings();
-    if (!settings.autoInterceptDownloads) return;
-
-    const minBytes = (settings.minInterceptSizeMB || 3) * 1024 * 1024;
-    const extMatch = (downloadItem.filename || url).match(/\.([a-z0-9]{2,8})(?:\?|$)/i);
-    const ext = extMatch ? extMatch[1].toLowerCase() : "";
-    const qualifiesBySize = downloadItem.totalBytes > 0 && downloadItem.totalBytes >= minBytes;
-    const qualifiesByExt = FILE_EXT_INTERCEPT.has(ext);
-
-    if (!qualifiesBySize && !qualifiesByExt) return;
-
-    const status = await pingBridge(settings.bridgeUrl);
-    if (!status.online) return;
-
-    await chrome.downloads.cancel(downloadItem.id);
-    chrome.downloads.erase({ id: downloadItem.id }).catch(() => {});
-
-    let fileName = "";
-    if (downloadItem.filename) {
-      const parts = downloadItem.filename.replace(/\\/g, "/").split("/");
-      fileName = parts[parts.length - 1] || "";
-    }
-
-    await sendToPikRush({
-      url,
-      fileName: fileName || undefined,
-      referer: downloadItem.referrer || "",
-      isMediaStream: false,
-      focusWindow: true,
-    });
-  } catch (err) {
-    console.warn("[PikRush] auto-intercept fallback:", err);
+  if (handledDownloadIds.has(downloadItem.id)) {
+    safeSuggest();
+    return false;
   }
+
+  const url = downloadItem.finalUrl || downloadItem.url;
+  if (!url || !/^https?:\/\//i.test(url)) {
+    safeSuggest();
+    return false;
+  }
+  if (bypassedUrls.has(url)) {
+    bypassedUrls.delete(url);
+    safeSuggest();
+    return false;
+  }
+
+  handledDownloadIds.add(downloadItem.id);
+  setTimeout(() => handledDownloadIds.delete(downloadItem.id), 60_000);
+
+  (async () => {
+    try {
+      const settings = await getSettings();
+      if (!settings.autoInterceptDownloads) {
+        safeSuggest();
+        return;
+      }
+
+      const minBytes = (settings.minInterceptSizeMB || 3) * 1024 * 1024;
+      const candidateName = extractFileNameFromDownloadItem(downloadItem, url);
+      const extMatch = (candidateName || downloadItem.filename || url).match(
+        /\.([a-z0-9]{2,8})(?:\?|$)/i
+      );
+      const ext = extMatch ? extMatch[1].toLowerCase() : "";
+      const sizeBytes = Math.max(downloadItem.fileSize || 0, downloadItem.totalBytes || 0);
+      const qualifiesBySize = sizeBytes > 0 && sizeBytes >= minBytes;
+      const qualifiesByExt = FILE_EXT_INTERCEPT.has(ext);
+      const qualifiesByCloud = CLOUD_DIRECT_DOWNLOAD_RE.test(url);
+
+      if (!qualifiesBySize && !qualifiesByExt && !qualifiesByCloud) {
+        safeSuggest();
+        return;
+      }
+
+      // Send directly to PikRush first (single fast loopback call; if PikRush is closed, let browser continue seamlessly!)
+      await sendToPikRush({
+        url,
+        fileName: candidateName || undefined,
+        referer: downloadItem.referrer || "",
+        isMediaStream: false,
+        focusWindow: true,
+        promptConfirm: true,
+        timeoutMs: 1200,
+      });
+
+      await chrome.downloads.cancel(downloadItem.id).catch(() => {});
+      chrome.downloads.erase({ id: downloadItem.id }).catch(() => {});
+      safeSuggest();
+    } catch (err) {
+      console.warn("[PikRush] onDeterminingFilename fallback to browser:", err);
+      safeSuggest();
+    }
+  })();
+
+  return true;
 });
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -529,12 +614,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== "pikrush-download-link") return;
   const targetUrl = info.linkUrl || info.srcUrl;
   if (!targetUrl) return;
+  const isMedia = info.mediaType === "video" || info.mediaType === "audio";
   try {
     await sendToPikRush({
       url: targetUrl,
       referer: info.pageUrl || tab?.url || "",
-      isMediaStream: info.mediaType === "video" || info.mediaType === "audio",
+      isMediaStream: isMedia,
       focusWindow: true,
+      promptConfirm: !isMedia && !/^magnet:\?|^thunder:\/\//i.test(targetUrl),
     });
   } catch (err) {
     console.error("[PikRush] context menu send failed:", err);
@@ -581,8 +668,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (msg.type === "SEND_TO_PIKRUSH") {
+        const fallbackExt = msg.ext || (msg.isMediaStream ? "mp4" : "");
         const fileName = msg.fileName
-          ? sanitizeFileName(msg.fileName, msg.ext || "mp4")
+          ? sanitizeFileName(msg.fileName, fallbackExt)
           : undefined;
         const result = await sendToPikRush({
           url: msg.url,
@@ -594,6 +682,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           userAgent: msg.userAgent || "",
           isMediaStream: Boolean(msg.isMediaStream),
           focusWindow: msg.focusWindow,
+          promptConfirm: Boolean(msg.promptConfirm),
         });
         sendResponse({ ok: true, result });
         return;

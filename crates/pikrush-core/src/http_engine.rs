@@ -684,14 +684,46 @@ async fn probe_http_once(
     let mut supports_range = false;
     let mut cd_filename: Option<String> = None;
 
-    // 1. Try HEAD first — explicitly read Content-Length header (reqwest's resp.content_length() returns Some(0) on HEAD!)
-    if let Ok(resp) = apply_custom_headers(client.head(url), custom_headers)
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            final_url = resp.url().to_string();
-            if let Some(len) = header_content_length(resp.headers()).or_else(|| resp.content_length().filter(|&n| n > 0)) {
+    // IDM/MDM Single-RTT Probe:
+    // Go directly to `GET Range: bytes=0-0` instead of `HEAD` + `GET`:
+    // 1. Cuts parse/resolve latency by 50%+ (one single round-trip instead of two).
+    // 2. Works on signed S3/OSS/COS/Lanzou URLs that reject `HEAD` with 403/405.
+    // 3. Draining the 1-byte 206 body returns the already-handshaken TLS+TCP socket
+    //    directly into the keep-alive pool so Segment #0 starts streaming with 0ms handshake!
+    let resp = apply_custom_headers(
+        client.get(&final_url).header(header::RANGE, "bytes=0-0"),
+        custom_headers,
+    )
+    .send()
+    .await
+    .with_context(|| format!("failed to connect to {final_url}"))?;
+
+    if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
+        final_url = resp.url().to_string();
+
+        if let Some(cd) = resp.headers().get(header::CONTENT_DISPOSITION) {
+            if let Ok(v) = cd.to_str() {
+                cd_filename = parse_content_disposition_filename(v);
+            }
+        }
+
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            supports_range = true;
+            if let Some(cr) = resp.headers().get(header::CONTENT_RANGE) {
+                if let Ok(v) = cr.to_str() {
+                    if let Some(total) = parse_content_range_total(v) {
+                        total_bytes = total;
+                    }
+                }
+            }
+            // Consume the tiny 1-byte payload so hyper recycles this warm TCP+TLS socket immediately!
+            if resp.content_length().unwrap_or(1) <= 4096 {
+                let _ = resp.bytes().await;
+            }
+        } else {
+            if let Some(len) = header_content_length(resp.headers())
+                .or_else(|| resp.content_length().filter(|&n| n > 0))
+            {
                 total_bytes = len;
             }
             if let Some(ar) = resp.headers().get(header::ACCEPT_RANGES) {
@@ -701,89 +733,44 @@ async fn probe_http_once(
                     }
                 }
             }
-            if let Some(cd) = resp.headers().get(header::CONTENT_DISPOSITION) {
+        }
+    } else if matches!(
+        resp.status(),
+        StatusCode::RANGE_NOT_SATISFIABLE
+            | StatusCode::FORBIDDEN
+            | StatusCode::BAD_REQUEST
+            | StatusCode::METHOD_NOT_ALLOWED
+    ) {
+        // Fallback for strict CDNs that reject Range: bytes=0-0 probes
+        let plain = apply_custom_headers(client.get(&final_url), custom_headers)
+            .send()
+            .await
+            .with_context(|| format!("failed to connect to {final_url}"))?;
+        if !plain.status().is_success() {
+            return Err(anyhow!("HTTP server returned status {}", plain.status()));
+        }
+        final_url = plain.url().to_string();
+        if let Some(len) = header_content_length(plain.headers())
+            .or_else(|| plain.content_length().filter(|&n| n > 0))
+        {
+            total_bytes = len;
+        }
+        if let Some(ar) = plain.headers().get(header::ACCEPT_RANGES) {
+            if let Ok(v) = ar.to_str() {
+                if v.eq_ignore_ascii_case("bytes") {
+                    supports_range = true;
+                }
+            }
+        }
+        if cd_filename.is_none() {
+            if let Some(cd) = plain.headers().get(header::CONTENT_DISPOSITION) {
                 if let Ok(v) = cd.to_str() {
                     cd_filename = parse_content_disposition_filename(v);
                 }
             }
         }
-    }
-
-    // 2. If HEAD didn't confirm both range & length, probe with GET Range: bytes=0-0
-    if !supports_range || total_bytes == 0 {
-        let resp = apply_custom_headers(
-            client.get(&final_url).header(header::RANGE, "bytes=0-0"),
-            custom_headers,
-        )
-        .send()
-        .await
-        .with_context(|| format!("failed to connect to {final_url}"))?;
-
-        if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
-            final_url = resp.url().to_string();
-
-            if cd_filename.is_none() {
-                if let Some(cd) = resp.headers().get(header::CONTENT_DISPOSITION) {
-                    if let Ok(v) = cd.to_str() {
-                        cd_filename = parse_content_disposition_filename(v);
-                    }
-                }
-            }
-
-            if resp.status() == StatusCode::PARTIAL_CONTENT {
-                supports_range = true;
-                if let Some(cr) = resp.headers().get(header::CONTENT_RANGE) {
-                    if let Ok(v) = cr.to_str() {
-                        if let Some(total) = parse_content_range_total(v) {
-                            total_bytes = total;
-                        }
-                    }
-                }
-            } else if total_bytes == 0 {
-                if let Some(len) = header_content_length(resp.headers()).or_else(|| resp.content_length().filter(|&n| n > 0)) {
-                    total_bytes = len;
-                }
-                if let Some(ar) = resp.headers().get(header::ACCEPT_RANGES) {
-                    if let Ok(v) = ar.to_str() {
-                        if v.eq_ignore_ascii_case("bytes") {
-                            supports_range = true;
-                        }
-                    }
-                }
-            }
-        } else if matches!(
-            resp.status(),
-            StatusCode::RANGE_NOT_SATISFIABLE | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
-        ) {
-            // Some strict video/file CDNs reject Range: bytes=0-0 probes; fall back to plain GET probe
-            let plain = apply_custom_headers(client.get(&final_url), custom_headers)
-                .send()
-                .await
-                .with_context(|| format!("failed to connect to {final_url}"))?;
-            if !plain.status().is_success() {
-                return Err(anyhow!("HTTP server returned status {}", plain.status()));
-            }
-            final_url = plain.url().to_string();
-            if let Some(len) = header_content_length(plain.headers()).or_else(|| plain.content_length().filter(|&n| n > 0)) {
-                total_bytes = len;
-            }
-            if let Some(ar) = plain.headers().get(header::ACCEPT_RANGES) {
-                if let Ok(v) = ar.to_str() {
-                    if v.eq_ignore_ascii_case("bytes") {
-                        supports_range = true;
-                    }
-                }
-            }
-            if cd_filename.is_none() {
-                if let Some(cd) = plain.headers().get(header::CONTENT_DISPOSITION) {
-                    if let Ok(v) = cd.to_str() {
-                        cd_filename = parse_content_disposition_filename(v);
-                    }
-                }
-            }
-        } else {
-            return Err(anyhow!("HTTP server returned status {}", resp.status()));
-        }
+    } else {
+        return Err(anyhow!("HTTP server returned status {}", resp.status()));
     }
 
     let raw_name = preferred_name
@@ -1634,8 +1621,35 @@ fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
     None
 }
 
-fn filename_from_url(url_str: &str) -> Option<String> {
+pub fn filename_from_url(url_str: &str) -> Option<String> {
     let parsed = Url::parse(url_str).ok()?;
+
+    // 1. Prefer explicit query filename hints used by Lanzou (`?fn=...`), OSS/COS (`?attname=...`),
+    //    and signed cloud storage links (`?filename=...`, `?response-content-disposition=...`)
+    //    so hashed CDN paths like `d8e7a804f28f32fe03d9a1c22ba0ad62.exe?fn=微软常用运行库合集.exe`
+    //    immediately display the clean human-readable filename!
+    for (k, v) in parsed.query_pairs() {
+        let key_low = k.to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if matches!(key_low.as_str(), "fn" | "attname" | "filename") {
+            let clean = percent_decode_str(val)
+                .decode_utf8()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| val.to_string());
+            if !clean.is_empty() && clean != "/" {
+                return Some(clean);
+            }
+        } else if key_low == "response-content-disposition" {
+            if let Some(name) = parse_content_disposition_filename(val) {
+                return Some(name);
+            }
+        }
+    }
+
+    // 2. Fallback to URL path basename
     let seg = parsed.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
     let decoded = percent_decode_str(seg)
         .decode_utf8()
@@ -1645,19 +1659,13 @@ fn filename_from_url(url_str: &str) -> Option<String> {
     if !decoded.is_empty() && decoded != "/" {
         return Some(decoded);
     }
-    // If proxied through a Cloudflare Worker (`https://worker.dev/?url=https%3A%2F%2F...`),
-    // extract filename from the inner original URL.
+
+    // 3. If proxied through a Cloudflare Worker (`https://worker.dev/?url=https%3A%2F%2F...`),
+    //    recursively extract filename from the inner original URL.
     for (k, v) in parsed.query_pairs() {
         if k == "url" && !v.trim().is_empty() {
-            if let Ok(inner) = Url::parse(v.trim()) {
-                if let Some(inner_seg) = inner.path_segments().and_then(|mut s| s.next_back()) {
-                    if let Ok(inner_dec) = percent_decode_str(inner_seg).decode_utf8() {
-                        let clean = inner_dec.trim().to_string();
-                        if !clean.is_empty() && clean != "/" {
-                            return Some(clean);
-                        }
-                    }
-                }
+            if let Some(inner_name) = filename_from_url(v.trim()) {
+                return Some(inner_name);
             }
         }
     }

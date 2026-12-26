@@ -196,6 +196,8 @@ export const App: React.FC = () => {
             setDuplicatePrompt({
               request: {
                 source: joined,
+                file_name: payload.file_name,
+                headers: payload.headers,
                 start_immediately: true,
               },
               duplicates: dups,
@@ -409,11 +411,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleClipboardDownloadNow = async (source: string, saveDir?: string) => {
+  const handleClipboardDownloadNow = async (
+    source: string,
+    saveDir?: string,
+    fileName?: string,
+    headers?: Record<string, string>
+  ) => {
     try {
       const request: AddTaskRequest = {
         source,
         save_dir: saveDir,
+        file_name: fileName,
+        headers,
         start_immediately: true,
       };
       const dups = await api.checkDuplicates(source);
@@ -422,7 +431,7 @@ export const App: React.FC = () => {
         return;
       }
       const created = await api.addTasks(request);
-      showToast(`已从剪贴板开始 ${created.length} 个高速下载任务`);
+      showToast(`已开始 ${created.length} 个高速下载任务`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
       throw err;

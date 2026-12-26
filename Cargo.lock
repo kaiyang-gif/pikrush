@@ -3944,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "pikrush-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -3952,6 +3952,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dirs 6.0.0",
+ "flate2",
  "futures-util",
  "librqbit",
  "percent-encoding",
@@ -3970,7 +3971,7 @@ dependencies = [
 
 [[package]]
 name = "pikrush-desktop"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -3991,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "pikrush-server"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "axum",

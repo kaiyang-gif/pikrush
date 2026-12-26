@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PikRush 黑金视频嗅探与高速下载助手（免开发者模式）
 // @namespace    https://github.com/kaiyang-gif/pikrush
-// @version      0.6.2
-// @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A 音画合并、抖音无水印原画、B站 4K DASH、HLS m3u8、MP4），自动接管磁力与文件链接至 PikRush 客户端。
+// @version      0.6.3
+// @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A、抖音无水印、B站 4K、HLS、MP4）；全面支持蓝奏云/网盘/软件站自动弹窗接管 + 网页黑金下载悬浮窗。
 // @author       PikRush
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/kaiyang-gif/pikrush/main/userscript/pikrush-helper.user.js
@@ -24,12 +24,30 @@
   if (win.__PIKRUSH_USERSCRIPT_ACTIVE__) return;
   win.__PIKRUSH_USERSCRIPT_ACTIVE__ = true;
 
+  const IS_TOP_FRAME = (() => {
+    try {
+      return window.self === window.top;
+    } catch {
+      return false;
+    }
+  })();
+
   const BRIDGE_BASE = "http://127.0.0.1:16889";
   const FILE_EXT_RE =
-    /\.(exe|msi|zip|rar|7z|tar|gz|xz|iso|dmg|deb|rpm|apk|mp4|mkv|mov|avi|flv|webm|mp3|flac|wav|pdf|torrent)(\?|$|#)/i;
+    /\.(exe|msi|zip|rar|7z|tar|gz|xz|bz2|zst|iso|img|dmg|pkg|deb|rpm|appimage|apk|mp4|mkv|mov|avi|flv|webm|mp3|flac|wav|m4a|pdf|torrent)(\?|$|#)/i;
+  const CLOUD_DIRECT_DOWNLOAD_RE =
+    /(?:^https?:\/\/[^/]*(?:\.lanrar\.com\/file\/|lanzou[a-z0-9]*\.com\/file\/|\.woozooo\.com\/file\/|\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php|\.123pan\.(?:com|cn)\/.*download))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
+  const CLOUD_DOWNLOAD_HOST_RE =
+    /(?:^|\.)(?:lanzou[a-z0-9]*\.com|lanrar\.com|woozooo\.com|lanzn\.com|123pan\.(?:com|cn)|ctfile\.com|feijix\.com)$/i;
+  const DOWNLOAD_BTN_TEXT_RE =
+    /^(?:极速下载|普通下载|备用下载|高速下载|立即下载|直接下载|本地下载|电信下载|联通下载|移动下载|电信线路|联通线路|移动线路|点击下载|免费下载|下载文件|原速下载|电信高速|联通高速|移动高速|Direct\s*Download|Download\s*Now)$/i;
+  const GENERIC_BTN_LABEL_RE =
+    /^(?:极速下载|普通下载|备用下载|高速下载|立即下载|直接下载|本地下载|电信下载|联通下载|移动下载|点击下载|免费下载|下载|download|click here)$/i;
 
   let showFloatingBar = GM_getValue("showFloatingBar", true);
   let interceptLinks = GM_getValue("interceptLinks", true);
+  let bridgeOnline = true;
+  let lastBridgePingAt = 0;
 
   const mediaMap = new Map();
   let sortedMedia = [];
@@ -43,6 +61,14 @@
   let hostEl = null;
   let shadow = null;
   let toastHost = null;
+
+  // File-page floating capsule state (Lanzou Cloud, GitHub Releases, software/magnet pages)
+  const fileLinksMap = new Map();
+  let sortedFileLinks = [];
+  let fileBarDismissed = false;
+  let fileDropdownOpen = false;
+  let fileHostEl = null;
+  let fileShadow = null;
 
   const SHADOW_CSS = `
     * { box-sizing: border-box; }
@@ -58,6 +84,7 @@
       padding: 0 11px 0 9px; border: none;
       background: linear-gradient(135deg, #f3da8a 0%, #d4af37 55%, #b0881f 100%);
       color: #120e05; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap;
+      max-width: 270px; overflow: hidden; text-overflow: ellipsis;
     }
     .btn-main:hover { filter: brightness(1.08); }
     .btn-icon {
@@ -73,6 +100,9 @@
       max-height: 360px; overflow-y: auto; background: #101014;
       border: 1px solid rgba(212,175,55,0.45); border-radius: 10px;
       box-shadow: 0 16px 40px rgba(0,0,0,0.75); padding: 8px; color: #f5f0e6;
+    }
+    .dropdown.drop-up {
+      top: auto; bottom: 38px;
     }
     .dropdown.open { display: block; }
     .dd-header {
@@ -191,6 +221,19 @@
     return name;
   }
 
+  async function refreshBridgeStatus(force = false) {
+    const now = Date.now();
+    if (!force && now - lastBridgePingAt < 15000) return bridgeOnline;
+    lastBridgePingAt = now;
+    const ping = await bridgeRequest("GET", "/api/ping");
+    bridgeOnline = Boolean(ping.ok);
+    return bridgeOnline;
+  }
+
+  function isCloudRedirectDownload(url) {
+    return CLOUD_DIRECT_DOWNLOAD_RE.test(String(url || ""));
+  }
+
   async function sendToPikRush({
     url,
     audioUrl,
@@ -201,6 +244,7 @@
     origin,
     isMediaStream = false,
     focusWindow = false,
+    promptConfirm = false,
   }) {
     const cleanUrl = normalizeSpecialUrl(url);
     const headers = {
@@ -209,6 +253,7 @@
 
     // Only attach Referer / Origin / Cookie for video streams or same-site links;
     // never leak page cookies/Origin onto third-party CDNs like NVIDIA Akamai!
+    // For Lanzou / cloud redirect download URLs, attach Referer only (no cross-origin Cookie/Origin).
     if (isMediaStream) {
       headers.Referer = referer || location.href;
       headers.Origin = origin || location.origin;
@@ -216,6 +261,8 @@
     } else if (/^https?:\/\//i.test(cleanUrl) && sameRootSite(cleanUrl, location.href)) {
       headers.Referer = referer || location.href;
       if (document.cookie) headers.Cookie = document.cookie;
+    } else if (/^https?:\/\//i.test(cleanUrl) && isCloudRedirectDownload(cleanUrl) && !/nvidia\.(?:cn|com)/i.test(cleanUrl)) {
+      headers.Referer = referer || location.href;
     }
 
     const payload = {
@@ -225,22 +272,34 @@
       headers,
       audio_url: audioUrl || undefined,
       quality: quality || undefined,
-      focus_window: focusWindow,
+      focus_window: Boolean(focusWindow || promptConfirm),
+      prompt_confirm: Boolean(promptConfirm),
     };
 
-    return bridgeRequest("POST", "/api/tasks", payload);
+    const res = await bridgeRequest("POST", "/api/tasks", payload);
+    bridgeOnline = Boolean(res.ok);
+    lastBridgePingAt = Date.now();
+    return res;
   }
 
   // ---------------------------------------------------------------------------
   // 2. Luxury Black-Gold Toast Notification
   // ---------------------------------------------------------------------------
   function showToast(message, isError = false) {
+    if (!IS_TOP_FRAME) {
+      try {
+        window.top.postMessage({ __pikrushToast: true, message, isError }, "*");
+        return;
+      } catch {
+        // fallback to local frame
+      }
+    }
     if (!document.documentElement) return;
     if (!toastHost) {
       toastHost = document.createElement("div");
       toastHost.id = "pikrush-toast-host";
       toastHost.style.cssText =
-        "position:fixed;right:20px;bottom:20px;z-index:2147483647;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;";
+        "position:fixed;right:20px;bottom:64px;z-index:2147483647;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;";
       document.documentElement.appendChild(toastHost);
     }
     const el = document.createElement("div");
@@ -769,6 +828,11 @@
     dismissedVideos = new WeakSet();
     dropdownOpen = false;
     showOtherVideos = false;
+    fileBarDismissed = false;
+    fileDropdownOpen = false;
+    fileLinksMap.clear();
+    sortedFileLinks = [];
+    if (fileHostEl) fileHostEl.style.display = "none";
     for (const [k, v] of mediaMap.entries()) {
       if (!v.videoId && v.pageUrl && v.pageUrl !== location.href) {
         mediaMap.delete(k);
@@ -777,6 +841,7 @@
     sortedMedia = Array.from(mediaMap.values()).sort((a, b) => b.score - a.score);
     setTimeout(() => {
       scanPageGlobals();
+      scanFileLinks();
       refreshFloatingUI();
     }, 250);
   }
@@ -1359,6 +1424,7 @@
     if (location.href !== lastHref) handleRouteChange();
     if (!showFloatingBar || !document.body || document.fullscreenElement) {
       if (hostEl) hostEl.style.display = "none";
+      if (fileHostEl) fileHostEl.style.display = "none";
       return;
     }
 
@@ -1367,6 +1433,7 @@
 
     if (!v) {
       if (hostEl && !dropdownOpen) hostEl.style.display = "none";
+      updateFileCapsuleVisibility();
       return;
     }
 
@@ -1374,6 +1441,7 @@
     const candidate = focused[0];
     if (!candidate) {
       if (hostEl && !dropdownOpen) hostEl.style.display = "none";
+      updateFileCapsuleVisibility();
       return;
     }
 
@@ -1387,6 +1455,7 @@
     hostEl.style.right = `${right}px`;
     hostEl.style.left = "auto";
     hostEl.style.display = "block";
+    if (fileHostEl) fileHostEl.style.display = "none";
 
     const label = shadow.getElementById("pk-label");
     if (label && !label.textContent.includes("✓") && !label.textContent.includes("发送")) {
@@ -1417,14 +1486,522 @@
   document.addEventListener("fullscreenchange", updatePosition);
 
   // ---------------------------------------------------------------------------
-  // 5. Smart Click Interception for Magnet / Thunder / Direct File Links
+  // 5. Smart File / Cloud-Drive Capture (Lanzou, GitHub, Magnet) + Floating Capsule
   // ---------------------------------------------------------------------------
+  const CAPSULE_ELIGIBLE_EXT_RE =
+    /\.(exe|msi|zip|rar|7z|tar|gz|xz|bz2|zst|iso|img|dmg|pkg|deb|rpm|appimage|apk|torrent)(\?|$|#)/i;
+
+  function extractPageCloudFileName(doc) {
+    if (!doc) return "";
+    try {
+      const host = doc.location?.hostname || "";
+      if (!CLOUD_DOWNLOAD_HOST_RE.test(host)) return "";
+      const selectors = [
+        ".b",
+        "#file_name",
+        ".file-name",
+        ".filename",
+        ".d2",
+        ".n_box_3fn",
+        ".md",
+        "h1",
+      ];
+      for (const sel of selectors) {
+        const txt = doc.querySelector(sel)?.textContent?.trim() || "";
+        if (txt && txt.length <= 140 && /\.[a-z0-9]{2,6}$/i.test(txt)) {
+          return txt;
+        }
+      }
+      const rawTitle = String(doc.title || "")
+        .replace(/\s*[-|_·—]\s*(蓝奏云|蓝奏|lanzou|网盘|免费高速下载).*$/i, "")
+        .trim();
+      if (rawTitle && rawTitle.length <= 140 && !GENERIC_BTN_LABEL_RE.test(rawTitle)) {
+        if (/\.[a-z0-9]{2,6}$/i.test(rawTitle) || rawTitle.length >= 4) {
+          return rawTitle;
+        }
+      }
+    } catch {
+      // cross-origin frame access ignored
+    }
+    return "";
+  }
+
+  function guessFileNameForLink(href, anchorEl) {
+    try {
+      const u = new URL(href, location.href);
+      for (const key of ["fn", "attname", "filename"]) {
+        const val = u.searchParams.get(key);
+        if (val && val.trim()) {
+          try {
+            return decodeURIComponent(val).trim();
+          } catch {
+            return val.trim();
+          }
+        }
+      }
+      const dlAttr = anchorEl?.getAttribute?.("download")?.trim() || "";
+      if (dlAttr && dlAttr.toLowerCase() !== "download") {
+        return dlAttr;
+      }
+      if (CLOUD_DOWNLOAD_HOST_RE.test(location.hostname) || isCloudRedirectDownload(href)) {
+        const localName = extractPageCloudFileName(document);
+        if (localName) return localName;
+        if (!IS_TOP_FRAME) {
+          try {
+            const topName = extractPageCloudFileName(window.top.document);
+            if (topName) return topName;
+          } catch {
+            // cross-origin top
+          }
+        }
+      }
+      const seg = decodeURIComponent((u.pathname.split("/").pop() || "").trim());
+      if (
+        seg &&
+        /\.[a-z0-9]{2,6}$/i.test(seg) &&
+        !/\.(html?|php|aspx?|jsp)$/i.test(seg) &&
+        !/^[0-9a-f]{24,}\.[a-z0-9]{2,6}$/i.test(seg)
+      ) {
+        return seg;
+      }
+    } catch {
+      // ignore
+    }
+    return "";
+  }
+
+  function classifyFileLink(href, anchorEl) {
+    const empty = { matched: false, kind: "", isMagnet: false, priority: 0, capsuleEligible: false };
+    if (!href) return empty;
+    const low = href.toLowerCase();
+    if (low.startsWith("javascript:") || low.startsWith("#") || low.startsWith("mailto:")) {
+      return empty;
+    }
+    if (low.startsWith("magnet:?")) {
+      return { matched: true, kind: "Magnet 磁力", isMagnet: true, priority: 90, capsuleEligible: true };
+    }
+    if (low.startsWith("thunder://")) {
+      return { matched: true, kind: "迅雷链接", isMagnet: true, priority: 86, capsuleEligible: true };
+    }
+    if (!/^https?:\/\//i.test(href)) return empty;
+
+    if (CLOUD_DIRECT_DOWNLOAD_RE.test(href)) {
+      const isLanzou = /lanrar\.com|lanzou[a-z0-9]*\.com|woozooo\.com|webgetstore\.com/i.test(href);
+      const isNvidia = /nvidia\.(?:cn|com)/i.test(href);
+      const isGithub = /github\.com\/.*\/releases\/download\/|objects\.githubusercontent\.com/i.test(href);
+      return {
+        matched: true,
+        kind: isLanzou ? "蓝奏云高速直链" : isNvidia ? "NVIDIA 驱动" : isGithub ? "GitHub 直链" : "网盘高速直链",
+        isMagnet: false,
+        priority: isLanzou ? 100 : isNvidia ? 98 : 95,
+        capsuleEligible: true,
+      };
+    }
+
+    if (anchorEl?.hasAttribute?.("download")) {
+      return { matched: true, kind: "文件直链", isMagnet: false, priority: 92, capsuleEligible: true };
+    }
+
+    if (FILE_EXT_RE.test(href)) {
+      return {
+        matched: true,
+        kind: "文件直链",
+        isMagnet: false,
+        priority: 82,
+        capsuleEligible: CAPSULE_ELIGIBLE_EXT_RE.test(href),
+      };
+    }
+
+    const onCloudHost =
+      CLOUD_DOWNLOAD_HOST_RE.test(location.hostname) || /^\/fn\b/i.test(location.pathname);
+    if (onCloudHost) {
+      const btnText = (anchorEl?.textContent || "").replace(/\s+/g, " ").trim();
+      const isNavNoise = /(?:login|register|vip|pay|help|about|account|mydisk|share|report)/i.test(href);
+      if (!isNavNoise && (DOWNLOAD_BTN_TEXT_RE.test(btnText) || /\/file\/\?/i.test(href))) {
+        return {
+          matched: true,
+          kind: "蓝奏云高速直链",
+          isMagnet: false,
+          priority: 99,
+          capsuleEligible: true,
+        };
+      }
+    }
+
+    return empty;
+  }
+
+  let lastRelayedFileSig = "";
+
+  function scanFileLinks() {
+    if (!document.body) return;
+    const found = [];
+    const seen = new Set();
+
+    for (const a of document.querySelectorAll("a[href]")) {
+      const href = a.href || a.getAttribute("href") || "";
+      if (!href || seen.has(href)) continue;
+      const info = classifyFileLink(href, a);
+      if (!info.matched || !info.capsuleEligible) continue;
+      seen.add(href);
+
+      const rawBtnText = (a.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40);
+      const guessed = guessFileNameForLink(href, a);
+      const label =
+        rawBtnText && guessed && GENERIC_BTN_LABEL_RE.test(rawBtnText)
+          ? `${rawBtnText} · ${guessed}`
+          : guessed || rawBtnText || href.split("/").pop()?.split("?")[0] || "高速下载链接";
+
+      found.push({
+        url: href,
+        fileName: guessed || "",
+        btnText: rawBtnText || "",
+        label,
+        kind: info.kind,
+        isMagnet: info.isMagnet,
+        priority: info.priority + (/极速|高速|电信|联通/.test(rawBtnText) ? 2 : 0),
+        referer: location.href,
+      });
+      if (found.length >= 25) break;
+    }
+
+    if (!IS_TOP_FRAME) {
+      if (found.length > 0) {
+        const sig = found.map((f) => `${f.url}|${f.label}`).join(";");
+        if (sig !== lastRelayedFileSig) {
+          lastRelayedFileSig = sig;
+          try {
+            window.top.postMessage(
+              { __pikrushFileLinks: true, frameHref: location.href, items: found },
+              "*"
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return;
+    }
+
+    mergeDiscoveredFileLinks(found);
+  }
+
+  function mergeDiscoveredFileLinks(items) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const topCloudName = extractPageCloudFileName(document);
+    let changed = false;
+
+    for (const raw of items) {
+      if (!raw || !raw.url) continue;
+      const fileName = raw.fileName || topCloudName || "";
+      const label =
+        raw.btnText && fileName && GENERIC_BTN_LABEL_RE.test(raw.btnText)
+          ? `${raw.btnText} · ${fileName}`
+          : raw.label || fileName || raw.url;
+      const entry = {
+        ...raw,
+        fileName,
+        label,
+      };
+      const existing = fileLinksMap.get(entry.url);
+      if (
+        !existing ||
+        entry.priority > existing.priority ||
+        (entry.fileName && !existing.fileName) ||
+        entry.label !== existing.label
+      ) {
+        fileLinksMap.set(entry.url, entry);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      sortedFileLinks = Array.from(fileLinksMap.values()).sort((a, b) => b.priority - a.priority);
+      updateFileCapsuleVisibility();
+      if (fileDropdownOpen) renderFileDropdown();
+    }
+  }
+
+  if (IS_TOP_FRAME) {
+    window.addEventListener("message", (event) => {
+      const data = event.data;
+      if (!data || typeof data !== "object") return;
+      if (data.__pikrushToast && data.message) {
+        showToast(String(data.message), Boolean(data.isError));
+      } else if (data.__pikrushFileLinks && Array.isArray(data.items)) {
+        mergeDiscoveredFileLinks(data.items);
+      }
+    });
+  }
+
+  async function triggerFileDownload(item, labelEl) {
+    const oldText = labelEl ? labelEl.textContent : "";
+    if (labelEl) labelEl.textContent = "唤起 PikRush...";
+
+    const res = await sendToPikRush({
+      url: item.url,
+      fileName: item.fileName || undefined,
+      referer: item.referer || location.href,
+      origin: location.origin,
+      isMediaStream: false,
+      focusWindow: true,
+      promptConfirm: !item.isMagnet,
+    });
+
+    if (res.ok) {
+      if (labelEl) labelEl.textContent = "✓ 已唤起确认窗";
+      showToast(
+        item.isMagnet
+          ? "⚡ 已自动发送磁力链接到 PikRush"
+          : "⚡ 已自动弹出 PikRush 黑金高速下载确认窗"
+      );
+    } else {
+      if (labelEl) labelEl.textContent = "请先启动 PikRush";
+      showToast("未检测到 PikRush 客户端，请先打开桌面端 PikRush", true);
+    }
+
+    setTimeout(() => {
+      if (labelEl) labelEl.textContent = oldText || "PikRush 接管下载";
+    }, 2200);
+  }
+
+  // Pure DOM Black-Gold Floating File Download Capsule (ZERO innerHTML!)
+  function ensureFileShadowHost() {
+    if (!IS_TOP_FRAME || fileHostEl || !document.documentElement) return;
+    fileHostEl = document.createElement("div");
+    fileHostEl.id = "pikrush-file-bar-host";
+    fileHostEl.style.cssText =
+      "position:fixed;right:22px;bottom:22px;z-index:2147483645;display:none;pointer-events:auto;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;";
+    fileShadow = fileHostEl.attachShadow({ mode: "open" });
+
+    const styleEl = document.createElement("style");
+    styleEl.textContent = SHADOW_CSS;
+    fileShadow.appendChild(styleEl);
+
+    const capsule = document.createElement("div");
+    capsule.className = "capsule";
+
+    const btnMain = document.createElement("button");
+    btnMain.className = "btn-main";
+    btnMain.id = "pk-file-best";
+    btnMain.title = "一键唤起 PikRush 黑金客户端高速下载当前页面资源";
+    btnMain.appendChild(createBoltSvg());
+
+    const labelSpan = document.createElement("span");
+    labelSpan.id = "pk-file-label";
+    labelSpan.textContent = "PikRush 接管下载";
+    btnMain.appendChild(labelSpan);
+
+    const btnToggle = document.createElement("button");
+    btnToggle.className = "btn-icon";
+    btnToggle.id = "pk-file-toggle";
+    btnToggle.title = "查看本页全部可下载链接";
+    btnToggle.textContent = "▾";
+
+    const btnClose = document.createElement("button");
+    btnClose.className = "btn-icon btn-close";
+    btnClose.id = "pk-file-close";
+    btnClose.title = "隐藏当前页悬浮窗";
+    btnClose.textContent = "×";
+
+    capsule.appendChild(btnMain);
+    capsule.appendChild(btnToggle);
+    capsule.appendChild(btnClose);
+
+    const dropdown = document.createElement("div");
+    dropdown.className = "dropdown drop-up";
+    dropdown.id = "pk-file-dropdown";
+
+    fileShadow.appendChild(capsule);
+    fileShadow.appendChild(dropdown);
+
+    btnMain.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (sortedFileLinks[0]) triggerFileDownload(sortedFileLinks[0], labelSpan);
+    });
+
+    btnToggle.addEventListener("click", (e) => {
+      e.stopPropagation();
+      fileDropdownOpen = !fileDropdownOpen;
+      renderFileDropdown();
+    });
+
+    btnClose.addEventListener("click", (e) => {
+      e.stopPropagation();
+      fileBarDismissed = true;
+      fileDropdownOpen = false;
+      fileHostEl.style.display = "none";
+    });
+
+    document.documentElement.appendChild(fileHostEl);
+  }
+
+  function renderFileDropdown() {
+    if (!fileShadow) return;
+    const dd = fileShadow.getElementById("pk-file-dropdown");
+    if (!fileDropdownOpen) {
+      dd.classList.remove("open");
+      return;
+    }
+    dd.classList.add("open");
+    dd.replaceChildren();
+
+    const hdr = document.createElement("div");
+    hdr.className = "dd-header";
+    const hdrSpan = document.createElement("span");
+    hdrSpan.textContent = `⚡ 已嗅探本页高速下载链接（${sortedFileLinks.length}）`;
+    hdr.appendChild(hdrSpan);
+    dd.appendChild(hdr);
+
+    sortedFileLinks.slice(0, 10).forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = "dd-item";
+
+      const info = document.createElement("div");
+      info.className = "dd-info";
+
+      const badges = document.createElement("div");
+      badges.className = "dd-badges";
+
+      const qBadge = document.createElement("span");
+      qBadge.className = "q-badge";
+      qBadge.textContent = `${idx === 0 ? "★ 推荐 · " : ""}${item.kind || "高速直链"}`;
+      badges.appendChild(qBadge);
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "dd-title";
+      titleEl.title = item.url;
+      titleEl.textContent = item.label || item.fileName || item.url;
+
+      info.appendChild(badges);
+      info.appendChild(titleEl);
+
+      const dlBtn = document.createElement("button");
+      dlBtn.className = "dd-dl-btn";
+      dlBtn.textContent = "下载";
+      dlBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        triggerFileDownload(item, dlBtn);
+      });
+
+      row.appendChild(info);
+      row.appendChild(dlBtn);
+      dd.appendChild(row);
+    });
+  }
+
+  function updateFileCapsuleVisibility() {
+    if (!IS_TOP_FRAME) return;
+    const videoBarVisible = Boolean(hostEl && hostEl.style.display === "block");
+    if (
+      !showFloatingBar ||
+      fileBarDismissed ||
+      videoBarVisible ||
+      document.fullscreenElement ||
+      sortedFileLinks.length === 0
+    ) {
+      if (fileHostEl && !fileDropdownOpen) fileHostEl.style.display = "none";
+      return;
+    }
+
+    ensureFileShadowHost();
+    if (!fileHostEl || !fileShadow) return;
+    fileHostEl.style.display = "block";
+
+    const best = sortedFileLinks[0];
+    const label = fileShadow.getElementById("pk-file-label");
+    if (label && !label.textContent.includes("✓") && !label.textContent.includes("唤起")) {
+      const shortName = (best.fileName || best.label || "").slice(0, 22);
+      label.textContent = shortName ? `PikRush 下载 · ${shortName}` : "PikRush 接管下载";
+    }
+  }
+
+  // Intercept JS window.open() downloads (Lanzou & cloud-drive redirect buttons!)
+  const origWinOpen = typeof win.open === "function" ? win.open.bind(win) : null;
+  if (origWinOpen) {
+    win.open = function (url, ...rest) {
+      try {
+        if (interceptLinks && bridgeOnline && url) {
+          const targetUrl = new URL(String(url), location.href).href;
+          const info = classifyFileLink(targetUrl, null);
+          if (info.matched) {
+            const guessed = guessFileNameForLink(targetUrl, null);
+            sendToPikRush({
+              url: targetUrl,
+              fileName: guessed || undefined,
+              referer: location.href,
+              origin: location.origin,
+              isMediaStream: false,
+              focusWindow: true,
+              promptConfirm: !info.isMagnet,
+            }).then((res) => {
+              if (res.ok) {
+                showToast(
+                  info.isMagnet
+                    ? "⚡ 已自动发送磁力链接到 PikRush"
+                    : "⚡ 已自动弹出 PikRush 黑金高速下载确认窗"
+                );
+              } else {
+                origWinOpen(targetUrl, ...rest);
+              }
+            });
+            return null;
+          }
+        }
+      } catch {
+        // fall through
+      }
+      return origWinOpen(url, ...rest);
+    };
+  }
+
+  // Intercept programmatic detached <a href="...">.click() triggers used by cloud drives
+  const origAnchorClick = win.HTMLAnchorElement?.prototype?.click;
+  if (typeof origAnchorClick === "function") {
+    win.HTMLAnchorElement.prototype.click = function (...args) {
+      try {
+        if (interceptLinks && bridgeOnline && this.href && !this.isConnected) {
+          const info = classifyFileLink(this.href, this);
+          if (info.matched) {
+            const guessed = guessFileNameForLink(this.href, this);
+            const href = this.href;
+            sendToPikRush({
+              url: href,
+              fileName: guessed || undefined,
+              referer: location.href,
+              origin: location.origin,
+              isMediaStream: false,
+              focusWindow: true,
+              promptConfirm: !info.isMagnet,
+            }).then((res) => {
+              if (res.ok) {
+                showToast("⚡ 已自动弹出 PikRush 黑金高速下载确认窗");
+              } else {
+                origAnchorClick.apply(this, args);
+              }
+            });
+            return;
+          }
+        }
+      } catch {
+        // fall through
+      }
+      return origAnchorClick.apply(this, args);
+    };
+  }
+
+  // Capture user clicks on download links / Lanzou buttons / magnet links
   document.addEventListener(
     "click",
     async (e) => {
-      if (dropdownOpen && !e.composedPath().includes(hostEl)) {
+      const path = e.composedPath();
+      if (dropdownOpen && !path.includes(hostEl)) {
         dropdownOpen = false;
         renderDropdown();
+      }
+      if (fileDropdownOpen && !path.includes(fileHostEl)) {
+        fileDropdownOpen = false;
+        renderFileDropdown();
       }
       if (!interceptLinks || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) {
         return;
@@ -1434,28 +2011,33 @@
       const href = anchor.href || anchor.getAttribute("href") || "";
       if (!href) return;
 
-      const low = href.toLowerCase();
-      const isMagnet = low.startsWith("magnet:?") || low.startsWith("thunder://");
-      const isDirectFile =
-        /^https?:\/\//i.test(href) && (anchor.hasAttribute("download") || FILE_EXT_RE.test(href));
-      if (!isMagnet && !isDirectFile) return;
+      const info = classifyFileLink(href, anchor);
+      if (!info.matched) return;
 
       e.preventDefault();
       e.stopPropagation();
 
+      const guessed = guessFileNameForLink(href, anchor);
       const res = await sendToPikRush({
         url: href,
+        fileName: guessed || undefined,
         referer: location.href,
         origin: location.origin,
         isMediaStream: false,
-        focusWindow: isMagnet,
+        focusWindow: true,
+        promptConfirm: !info.isMagnet,
       });
 
       if (res.ok) {
-        showToast(isMagnet ? "⚡ 已自动发送磁力链接到 PikRush" : "⚡ 已接管文件链接至 PikRush 高速下载");
+        showToast(
+          info.isMagnet
+            ? "⚡ 已自动发送磁力链接到 PikRush"
+            : "⚡ 已自动弹出 PikRush 黑金高速下载确认窗"
+        );
+      } else if (origWinOpen && !info.isMagnet) {
+        origWinOpen(href, "_blank");
       } else {
-        if (isDirectFile) window.open(href, "_blank");
-        else location.href = href;
+        location.href = href;
       }
     },
     true
@@ -1464,32 +2046,38 @@
   // ---------------------------------------------------------------------------
   // 6. Tampermonkey / ScriptCat Menu Controls
   // ---------------------------------------------------------------------------
-  if (typeof GM_registerMenuCommand === "function") {
+  if (IS_TOP_FRAME && typeof GM_registerMenuCommand === "function") {
     GM_registerMenuCommand(
-      `${showFloatingBar ? "✓ 已开启" : "✗ 已关闭"} 网页视频悬浮下载条`,
+      `${showFloatingBar ? "✓ 已开启" : "✗ 已关闭"} 网页视频与文件悬浮下载条`,
       () => {
         showFloatingBar = !showFloatingBar;
         GM_setValue("showFloatingBar", showFloatingBar);
-        if (!showFloatingBar && hostEl) hostEl.style.display = "none";
-        else updatePosition();
-        showToast(showFloatingBar ? "已开启网页视频悬浮下载条" : "已关闭网页视频悬浮下载条");
+        if (!showFloatingBar) {
+          if (hostEl) hostEl.style.display = "none";
+          if (fileHostEl) fileHostEl.style.display = "none";
+        } else {
+          updatePosition();
+          updateFileCapsuleVisibility();
+        }
+        showToast(showFloatingBar ? "已开启网页悬浮下载条" : "已关闭网页悬浮下载条");
       }
     );
 
     GM_registerMenuCommand(
-      `${interceptLinks ? "✓ 已开启" : "✗ 已关闭"} 自动接管文件/磁力链点击`,
+      `${interceptLinks ? "✓ 已开启" : "✗ 已关闭"} 自动接管网盘/文件/磁力链点击`,
       () => {
         interceptLinks = !interceptLinks;
         GM_setValue("interceptLinks", interceptLinks);
-        showToast(interceptLinks ? "已开启自动接管链接点击" : "已关闭自动接管链接点击");
+        showToast(interceptLinks ? "已开启自动接管下载点击" : "已关闭自动接管下载点击");
       }
     );
 
     GM_registerMenuCommand("🔍 检测 PikRush 客户端连接状态", async () => {
       const ping = await bridgeRequest("GET", "/api/ping");
+      bridgeOnline = Boolean(ping.ok);
       if (ping.ok) {
         const eng = ping.data?.bt_engine === "aria2" ? "aria2 加密引擎" : "DHT 引擎";
-        showToast(`✓ PikRush v${ping.data?.version || "0.6.2"} 已连接（${eng}）`);
+        showToast(`✓ PikRush v${ping.data?.version || "0.6.3"} 已连接（${eng}）`);
       } else {
         showToast("未连接到 PikRush 桌面端，请确认客户端正在运行", true);
       }
@@ -1497,8 +2085,16 @@
   }
 
   const startPolling = () => {
-    setTimeout(scanPageGlobals, 350);
-    setInterval(scanPageGlobals, 2500);
+    refreshBridgeStatus(true);
+    setTimeout(() => {
+      scanPageGlobals();
+      scanFileLinks();
+    }, 350);
+    setInterval(() => {
+      scanPageGlobals();
+      scanFileLinks();
+      if (!document.hidden) refreshBridgeStatus(false);
+    }, 2500);
     window.addEventListener("scroll", updatePosition, { passive: true });
     window.addEventListener("resize", updatePosition, { passive: true });
     setInterval(updatePosition, 800);

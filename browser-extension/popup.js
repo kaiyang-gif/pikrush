@@ -40,22 +40,30 @@ function sendTask(item, btnEl, isMediaStream = false) {
       : item.type
       ? "mp4"
       : undefined;
+  const isMagnet = /^magnet:\?|^thunder:\/\//i.test(item.url || "");
   chrome.runtime.sendMessage(
     {
       type: "SEND_TO_PIKRUSH",
       url: item.url,
       audioUrl: item.audioUrl || undefined,
       quality: item.quality || undefined,
-      fileName: item.title || item.label || undefined,
+      fileName: isMediaStream
+        ? item.title || item.label || undefined
+        : item.fileName || undefined,
       ext,
       referer: item.referer || currentTab?.url || "",
       origin: item.origin || "",
       isMediaStream,
       focusWindow: true,
+      promptConfirm: !isMediaStream && !isMagnet,
     },
     (resp) => {
       if (resp?.ok) {
-        showToast("已发送到 PikRush 客户端开始全速下载");
+        showToast(
+          !isMediaStream && !isMagnet
+            ? "已唤起 PikRush 黑金确认窗"
+            : "已发送到 PikRush 客户端开始全速下载"
+        );
         if (btnEl) btnEl.textContent = "已发送";
       } else {
         showToast("无法连接 PikRush，请确认桌面客户端已打开");

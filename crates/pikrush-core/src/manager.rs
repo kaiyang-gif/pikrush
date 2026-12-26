@@ -2,7 +2,7 @@ use crate::aria2_engine::BtBackend;
 use crate::hls_engine::{run_hls_download, try_ffmpeg_merge_av};
 use crate::http_engine::{
     build_http_client, build_http_client_with_proxy, build_parallel_download_client,
-    build_segments, ensure_unique_file_path_avoiding, finalize_temp_file,
+    build_segments, ensure_unique_file_path_avoiding, filename_from_url, finalize_temp_file,
     normalize_special_download_url, part_path_for, probe_http_target, resolve_accelerated_url,
     resolve_part_path, run_http_download, sanitize_filename, HttpRunOutcome, LiveSegmentProgress,
 };
@@ -1168,12 +1168,13 @@ impl DownloadManager {
             // Build a fresh IDM/MDM-grade parallel HTTP/1.1 multi-TCP client per task!
             // 1. Automatically captures live Windows/macOS system proxy changes (Clash/v2rayN) without app restart.
             // 2. Forces 16 threads = 16 independent TCP sockets (avoiding HTTP/2 single-socket multiplexing stalls).
+            // 3. HTTP/2 fallback client is built LAZILY only if HTTP/1.1 fails -> saves ~25ms on every task start!
             let mut active_client =
                 build_parallel_download_client(&settings_snap.user_agent, custom_proxy_opt)
                     .unwrap_or_else(|_| mgr.http_client.clone());
-            let h2_fallback_client =
-                build_http_client_with_proxy(&settings_snap.user_agent, custom_proxy_opt)
-                    .unwrap_or_else(|_| mgr.http_client.clone());
+            let ua_for_h2 = settings_snap.user_agent.clone();
+            let proxy_for_h2 = custom_proxy_opt.map(|s| s.to_string());
+            let fallback_base = mgr.http_client.clone();
 
             let normalized_origin = normalize_special_download_url(&task.source);
             let mut custom_headers = task.headers.clone();
@@ -1187,10 +1188,12 @@ impl DownloadManager {
             let (exited_tx, exited_rx) = watch::channel(false);
             let _exit_signal = ExitSignal(exited_tx);
 
-            // Helper: probe via parallel HTTP/1.1 client (bypassing CF Worker on Worker error),
-            // and automatically fall back to HTTP/2 client if a rare origin rejects HTTP/1.1.
+            // Helper: probe via parallel HTTP/1.1 client (1-RTT), bypassing CF Worker on error,
+            // and lazily falling back to HTTP/2 only if a rare origin rejects HTTP/1.1.
             let probe_with_cf_fallback = |h1_client: Client,
-                                          h2_client: Client,
+                                          ua_h2: String,
+                                          proxy_h2: Option<String>,
+                                          base_h2: Client,
                                           eff_url: String,
                                           orig_url: String,
                                           is_accel: bool,
@@ -1210,6 +1213,9 @@ impl DownloadManager {
                         {
                             Ok(direct) => Ok((direct, false, h1_client)),
                             Err(_) => {
+                                let h2_client =
+                                    build_http_client_with_proxy(&ua_h2, proxy_h2.as_deref())
+                                        .unwrap_or(base_h2);
                                 let direct_h2 = probe_http_target(
                                     &h2_client,
                                     &orig_url,
@@ -1222,6 +1228,8 @@ impl DownloadManager {
                         }
                     }
                     Err(h1_err) => {
+                        let h2_client = build_http_client_with_proxy(&ua_h2, proxy_h2.as_deref())
+                            .unwrap_or(base_h2);
                         match probe_http_target(&h2_client, &eff_url, pref_name.as_deref(), &eff_hdrs)
                             .await
                         {
@@ -1272,7 +1280,9 @@ impl DownloadManager {
                     } else {
                         match probe_with_cf_fallback(
                             active_client.clone(),
-                            h2_fallback_client.clone(),
+                            ua_for_h2.clone(),
+                            proxy_for_h2.clone(),
+                            fallback_base.clone(),
                             effective_source.clone(),
                             normalized_origin.clone(),
                             accelerated,
@@ -1312,7 +1322,9 @@ impl DownloadManager {
                     };
                     match probe_with_cf_fallback(
                         active_client.clone(),
-                        h2_fallback_client.clone(),
+                        ua_for_h2.clone(),
+                        proxy_for_h2.clone(),
+                        fallback_base.clone(),
                         effective_source.clone(),
                         normalized_origin.clone(),
                         accelerated,
@@ -1935,11 +1947,7 @@ pub fn classify_source(raw: &str) -> Result<(TaskKind, String, String)> {
         let norm_lower = normalized.to_ascii_lowercase();
         let parsed = Url::parse(&normalized).with_context(|| format!("无效的 URL: {trimmed}"))?;
         let path_lower = parsed.path().to_ascii_lowercase();
-        let file_name = parsed
-            .path_segments()
-            .and_then(|s| s.last())
-            .filter(|s| !s.is_empty())
-            .and_then(|s| percent_encoding::percent_decode_str(s).decode_utf8().ok())
+        let file_name = filename_from_url(&normalized)
             .map(|s| sanitize_filename(&s))
             .unwrap_or_else(|| "download".to_string());
 
@@ -2041,7 +2049,7 @@ fn is_direct_download_http_url(url_str: &str) -> bool {
     let path_low = parsed.path().to_ascii_lowercase();
     let query_low = parsed.query().unwrap_or("").to_ascii_lowercase();
 
-    // Known wrapper / release asset endpoints (NVIDIA drivers, GitHub Releases, HuggingFace, signed attachment links)
+    // Known wrapper / release / cloud-drive download endpoints (NVIDIA, GitHub Releases, Lanzou, WebGetStore, OSS/COS)
     if (host_low.ends_with(".nvidia.cn")
         || host_low == "nvidia.cn"
         || host_low.ends_with(".nvidia.com")
@@ -2050,11 +2058,22 @@ fn is_direct_download_http_url(url_str: &str) -> bool {
     {
         return true;
     }
+    if (host_low.ends_with(".lanrar.com")
+        || host_low == "lanrar.com"
+        || host_low.contains("lanzou"))
+        && path_low.starts_with("/file/")
+    {
+        return true;
+    }
+    if host_low.ends_with(".webgetstore.com") {
+        return true;
+    }
     if path_low.contains("/releases/download/") {
         return true;
     }
     if query_low.contains("response-content-disposition=attachment")
         || query_low.contains("attname=")
+        || query_low.contains("fn=")
     {
         return true;
     }

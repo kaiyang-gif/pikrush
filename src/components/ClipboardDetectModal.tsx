@@ -7,7 +7,12 @@ interface ClipboardDetectModalProps {
   payload: ClipboardDetectedPayload | null;
   settings: EngineSettings | null;
   onClose: () => void;
-  onDownloadNow: (source: string, saveDir?: string) => Promise<void>;
+  onDownloadNow: (
+    source: string,
+    saveDir?: string,
+    fileName?: string,
+    headers?: Record<string, string>
+  ) => Promise<void>;
   onOpenAdvanced: (source: string) => void;
 }
 
@@ -19,9 +24,28 @@ function detectBadge(link: string): { label: string; isBt: boolean } {
   if (low.includes("youtube.com/") || low.includes("youtu.be/")) {
     return { label: "YouTube 高清视频", isBt: false };
   }
+  if (low.includes("lanrar.com") || low.includes("lanzou") || low.includes("webgetstore.com")) {
+    return { label: "蓝奏云高速直链", isBt: false };
+  }
   if (low.includes(".m3u8")) return { label: "HLS 高清视频", isBt: false };
   if (low.includes("nvidia.")) return { label: "NVIDIA 驱动", isBt: false };
   return { label: "HTTP 直链", isBt: false };
+}
+
+function guessInitialFileName(payload: ClipboardDetectedPayload | null): string {
+  if (!payload) return "";
+  if (payload.file_name && payload.file_name.trim()) return payload.file_name.trim();
+  if (payload.links.length !== 1) return "";
+  try {
+    const u = new URL(payload.links[0]);
+    const qName = u.searchParams.get("fn") || u.searchParams.get("attname") || u.searchParams.get("filename");
+    if (qName && qName.trim()) return decodeURIComponent(qName).trim();
+    const seg = decodeURIComponent((u.pathname.split("/").pop() || "").trim());
+    if (seg && seg.includes(".") && seg.length <= 120) return seg;
+  } catch {
+    // ignore
+  }
+  return "";
 }
 
 export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
@@ -32,21 +56,29 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
   onOpenAdvanced,
 }) => {
   const [saveDir, setSaveDir] = useState(settings?.download_dir || "");
+  const [fileName, setFileName] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (payload) {
       setSaveDir(settings?.download_dir || "");
+      setFileName(guessInitialFileName(payload));
     }
   }, [payload, settings]);
 
   const joined = payload ? payload.links.join("\n") : "";
+  const isBrowserCapture = Boolean(payload?.source_label);
 
   const handleQuickDownload = async () => {
     if (!joined || submitting) return;
     setSubmitting(true);
     try {
-      await onDownloadNow(joined, saveDir.trim() || undefined);
+      await onDownloadNow(
+        joined,
+        saveDir.trim() || undefined,
+        payload?.links.length === 1 ? fileName.trim() || undefined : undefined,
+        payload?.headers
+      );
       onClose();
     } finally {
       setSubmitting(false);
@@ -66,7 +98,7 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [payload, joined, saveDir, submitting]);
+  }, [payload, joined, saveDir, fileName, submitting]);
 
   if (!payload || payload.links.length === 0) return null;
 
@@ -87,10 +119,12 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
             </div>
             <div>
               <h2 id="clipboard-modal-title" style={{ fontSize: 15.5 }}>
-                检测到剪贴板中的下载链接
+                {payload.source_label || "检测到剪贴板中的下载链接"}
               </h2>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                已极速识别 {payload.links.length} 条链接 · 按 Enter 回车立即全速下载
+                {isBrowserCapture
+                  ? "已自动捕获真实下载地址 · 按 Enter 回车立即 16 线程满速下载"
+                  : `已极速识别 ${payload.links.length} 条链接 · 按 Enter 回车立即全速下载`}
               </div>
             </div>
           </div>
@@ -118,6 +152,21 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
               );
             })}
           </div>
+
+          {payload.links.length === 1 && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="clip-file-name">
+                <span>保存文件名（可自定义）</span>
+              </label>
+              <input
+                id="clip-file-name"
+                className="text-input"
+                value={fileName}
+                onChange={(e) => setFileName(e.target.value)}
+                placeholder="自动识别服务器真实文件名"
+              />
+            </div>
+          )}
 
           <div className="field-group">
             <label className="field-label" htmlFor="clip-save-dir">
