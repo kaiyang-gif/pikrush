@@ -1,4 +1,4 @@
-// PikRush Background Service Worker v0.6.6 (MV3)
+// PikRush Background Service Worker v0.6.7 (MV3)
 // - Active-video-aware media sniffer (preserves videoId / descText / durationSec / pageUrl)
 // - Smart cross-origin header hygiene (prevents leaking page Cookies/Origin onto CDN downloads like NVIDIA -> zero 403!)
 // - Universal post-JS & post-302-redirect download interception via chrome.downloads.onDeterminingFilename (100% IDM/MDM flow!)

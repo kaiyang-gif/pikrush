@@ -1,12 +1,14 @@
 use crate::bt_engine::{
     load_initial_trackers, refresh_public_trackers_to_cache, BtTaskSnapshot,
 };
+use crate::http_engine::build_http_client_with_proxy;
 use crate::model::{EngineSettings, TorrentFileInfo};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
+use percent_encoding::percent_decode_str;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -15,7 +17,119 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
+use url::Url;
 use uuid::Uuid;
+
+/// Public HTTPS `.torrent` metadata caches raced in parallel (with cryptographic `info_hash` verification!)
+/// so magnet links resolve instantaneously in < 1s over the user's system proxy instead of waiting on DHT!
+const ONLINE_TORRENT_CACHE_URLS: &[&str] = &[
+    "https://itorrents.org/torrent/{HASH_UPPER}.torrent",
+    "https://torrage.info/torrent.php?h={HASH_UPPER}",
+    "https://btcache.me/torrent/{HASH_UPPER}",
+];
+
+/// Decodes an RFC-4648 Base32-encoded 20-byte BitTorrent v1 InfoHash (32 chars) into 40-char lowercase hex.
+fn decode_base32_info_hash(input: &str) -> Option<String> {
+    let clean = input.trim().to_ascii_uppercase();
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut bits: u64 = 0;
+    let mut bit_count: u32 = 0;
+    let mut bytes = Vec::with_capacity(20);
+    for ch in clean.bytes() {
+        let val: u64 = match ch {
+            b'A'..=b'Z' => (ch - b'A') as u64,
+            b'2'..=b'7' => (ch - b'2' + 26) as u64,
+            _ => return None,
+        };
+        bits = (bits << 5) | val;
+        bit_count += 5;
+        while bit_count >= 8 {
+            bit_count -= 8;
+            bytes.push(((bits >> bit_count) & 0xFF) as u8);
+        }
+    }
+    if bytes.len() != 20 {
+        return None;
+    }
+    let mut hex = String::with_capacity(40);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+/// Extracts the canonical 40-char lowercase hex BitTorrent v1 InfoHash from a `magnet:?` URI
+/// (supporting both 40-char hex and 32-char Base32 `xt=urn:btih:` formats).
+pub fn extract_magnet_info_hash(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if !trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        return None;
+    }
+    let query = trimmed.split_once('?')?.1;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if !k.eq_ignore_ascii_case("xt") {
+            continue;
+        }
+        let decoded = percent_decode_str(v).decode_utf8_lossy();
+        let low = decoded.trim().to_ascii_lowercase();
+        if let Some(hash_raw) = low.strip_prefix("urn:btih:") {
+            let hash = hash_raw.trim();
+            if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(hash.to_string());
+            }
+            if hash.len() == 32 {
+                if let Some(hex) = decode_base32_info_hash(hash) {
+                    return Some(hex);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts any embedded `tr=` tracker URLs from a magnet URI.
+pub fn extract_magnet_trackers(source: &str) -> Vec<String> {
+    let trimmed = source.trim();
+    let Some((_, query)) = trimmed.split_once('?') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if !k.eq_ignore_ascii_case("tr") {
+            continue;
+        }
+        let decoded = percent_decode_str(v).decode_utf8_lossy().trim().to_string();
+        if let Ok(u) = Url::parse(&decoded) {
+            if matches!(u.scheme(), "udp" | "http" | "https" | "ws" | "wss") {
+                out.push(decoded);
+            }
+        }
+    }
+    out
+}
+
+fn extract_info_hash_from_error_msg(err: &str) -> Option<String> {
+    // Matches aria2 message: "InfoHash 9b01109ce5be72d0b53325e96ec3b415bc20f655 is already registered."
+    for token in err.split_whitespace() {
+        let clean = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if clean.len() == 40 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(clean.to_ascii_lowercase());
+        }
+    }
+    None
+}
 
 pub struct Aria2BtEngine {
     rpc_url: String,
@@ -24,6 +138,8 @@ pub struct Aria2BtEngine {
     child: Mutex<Option<Child>>,
     /// Maps PikRush task_id -> aria2 GID
     handles: RwLock<HashMap<String, String>>,
+    /// Latest curated + auto-synced public trackers merged into every newly added magnet/torrent
+    trackers: Arc<RwLock<Vec<String>>>,
     dht_enabled: bool,
     live_peer_sum: AtomicU32,
     tracker_count: Arc<AtomicU32>,
@@ -129,11 +245,11 @@ impl Aria2BtEngine {
             .arg("--bt-remove-unselected-file=false")
             .arg("--enable-peer-exchange=true")
             .arg("--bt-enable-lpd=true")
-            .arg("--bt-max-peers=256")
-            .arg("--bt-request-peer-speed-limit=10M")
+            .arg("--bt-max-peers=512")
+            .arg("--bt-request-peer-speed-limit=20M")
             .arg("--bt-max-open-files=256")
-            .arg("--bt-tracker-connect-timeout=10")
-            .arg("--bt-tracker-timeout=10")
+            .arg("--bt-tracker-connect-timeout=15")
+            .arg("--bt-tracker-timeout=15")
             .arg("--listen-port=51413-52413")
             .arg("--dht-listen-port=51413-52413")
             .arg("--peer-agent=qBittorrent/4.6.7")
@@ -155,24 +271,25 @@ impl Aria2BtEngine {
         }
 
         if settings.enable_dht {
+            // `router.bittorrent.com:6881` is far more reliable for IPv4 DHT cold-start than transmissionbt alone.
             cmd.arg("--enable-dht=true")
                 .arg("--enable-dht6=true")
                 .arg(format!("--dht-file-path={}", dht_file.display()))
                 .arg(format!("--dht-file-path6={}", dht6_file.display()))
-                .arg("--dht-entry-point=dht.transmissionbt.com:6881")
+                .arg("--dht-entry-point=router.bittorrent.com:6881")
                 .arg("--dht-entry-point6=dht.transmissionbt.com:6881");
         } else {
             cmd.arg("--enable-dht=false").arg("--enable-dht6=false");
         }
 
-        if settings.bt_force_encryption {
-            cmd.arg("--bt-force-encryption=true")
-                .arg("--bt-require-crypto=true")
-                .arg("--bt-min-crypto-level=arc4");
-        } else {
-            cmd.arg("--bt-force-encryption=false")
-                .arg("--bt-require-crypto=false");
-        }
+        // CRITICAL: Prefer MSE/PE encryption without hard-blocking non-RC4 peers!
+        // Setting `--bt-force-encryption=true --bt-min-crypto-level=arc4` drops 50-80% of swarm peers
+        // (especially during magnet BEP-9 `ut_metadata` fetching, causing permanent `0 节点` stalls).
+        // With `plain` min-level + `require-crypto=false`, aria2 negotiates MSE/PE encryption with
+        // every supporting peer (defeating plaintext DPI) while still accepting legacy seeders.
+        cmd.arg("--bt-force-encryption=false")
+            .arg("--bt-require-crypto=false")
+            .arg("--bt-min-crypto-level=plain");
 
         if !settings.seed_after_complete {
             cmd.arg("--seed-time=0");
@@ -195,7 +312,7 @@ impl Aria2BtEngine {
         // Hide console window on Windows
         #[cfg(windows)]
         {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
@@ -209,12 +326,14 @@ impl Aria2BtEngine {
             .build()?;
 
         let tracker_count = Arc::new(AtomicU32::new(initial_tracker_count));
+        let trackers_store = Arc::new(RwLock::new(trackers));
         let engine = Self {
             rpc_url,
             rpc_secret,
             http,
             child: Mutex::new(Some(child)),
             handles: RwLock::new(HashMap::new()),
+            trackers: trackers_store.clone(),
             dht_enabled: settings.enable_dht,
             live_peer_sum: AtomicU32::new(0),
             tracker_count: tracker_count.clone(),
@@ -238,10 +357,9 @@ impl Aria2BtEngine {
         info!(
             bin = %bin_path.display(),
             port = port,
-            encrypted = settings.bt_force_encryption,
             dht = settings.enable_dht,
             trackers = initial_tracker_count,
-            "aria2c encrypted BitTorrent sidecar started"
+            "aria2c BitTorrent sidecar started"
         );
 
         // Refresh live public trackers silently in background and push directly to aria2c
@@ -254,6 +372,7 @@ impl Aria2BtEngine {
                 if let Some(fresh) = refresh_public_trackers_to_cache(&cache_path).await {
                     let count = fresh.len() as u32;
                     let joined = fresh.join(",");
+                    *trackers_store.write().await = fresh;
                     let body = json!({
                         "jsonrpc": "2.0",
                         "id": "pikrush-trackers",
@@ -321,6 +440,154 @@ impl Aria2BtEngine {
         Ok(val.get("result").cloned().unwrap_or(Value::Null))
     }
 
+    async fn list_all_aria2_items(&self) -> Vec<Value> {
+        let mut all = Vec::new();
+        if let Ok(Value::Array(a)) = self.rpc_call("aria2.tellActive", vec![]).await {
+            all.extend(a);
+        }
+        if let Ok(Value::Array(w)) = self
+            .rpc_call("aria2.tellWaiting", vec![json!(0), json!(500)])
+            .await
+        {
+            all.extend(w);
+        }
+        if let Ok(Value::Array(s)) = self
+            .rpc_call("aria2.tellStopped", vec![json!(0), json!(500)])
+            .await
+        {
+            all.extend(s);
+        }
+        all
+    }
+
+    fn item_matches_info_hash(item: &Value, target_hash_lower: &str) -> bool {
+        let ih = item.get("infoHash").and_then(|v| v.as_str()).unwrap_or("");
+        if !ih.is_empty() && ih.eq_ignore_ascii_case(target_hash_lower) {
+            return true;
+        }
+        if let Some(files) = item.get("files").and_then(|f| f.as_array()) {
+            for f in files {
+                if let Some(uris) = f.get("uris").and_then(|u| u.as_array()) {
+                    for u in uris {
+                        if let Some(uri_str) = u.get("uri").and_then(|s| s.as_str()) {
+                            if let Some(extracted) = extract_magnet_info_hash(uri_str) {
+                                if extracted.eq_ignore_ascii_case(target_hash_lower) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    async fn force_remove_gid(&self, gid: &str) {
+        let _ = self.rpc_call("aria2.forceRemove", vec![json!(gid)]).await;
+        let _ = self
+            .rpc_call("aria2.removeDownloadResult", vec![json!(gid)])
+            .await;
+    }
+
+    /// Removes ALL aria2 GIDs (active, waiting, paused, stopped, AND `followedBy` children)
+    /// that own `info_hash`, preventing aria2's infamous `"InfoHash ... is already registered."` error!
+    async fn purge_info_hash_gids(&self, info_hash: &str, keep_gid: Option<&str>) -> usize {
+        let target = info_hash.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return 0;
+        }
+        let all = self.list_all_aria2_items().await;
+        let mut to_remove: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for item in &all {
+            if !Self::item_matches_info_hash(item, &target) {
+                continue;
+            }
+            if let Some(gid) = item.get("gid").and_then(|v| v.as_str()) {
+                if keep_gid != Some(gid) && seen.insert(gid.to_string()) {
+                    to_remove.push(gid.to_string());
+                }
+            }
+            if let Some(arr) = item.get("followedBy").and_then(|v| v.as_array()) {
+                for child in arr {
+                    if let Some(cgid) = child.as_str() {
+                        if keep_gid != Some(cgid) && seen.insert(cgid.to_string()) {
+                            to_remove.push(cgid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        for gid in &to_remove {
+            self.force_remove_gid(gid).await;
+        }
+        if !to_remove.is_empty() {
+            let _ = self.rpc_call("aria2.saveSession", vec![]).await;
+            // Give aria2's BtRegistry a brief tick to finalize removal before a fresh addUri/addTorrent
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        to_remove.len()
+    }
+
+    /// Prunes orphaned GIDs reloaded from `aria2.session` that no longer exist in PikRush's task database.
+    pub async fn prune_orphan_gids(&self, known_info_hashes: &HashSet<String>) {
+        let mapped_gids: HashSet<String> = self.handles.read().await.values().cloned().collect();
+        let all = self.list_all_aria2_items().await;
+        let mut pruned = 0usize;
+
+        for item in &all {
+            let Some(gid) = item.get("gid").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if mapped_gids.contains(gid) {
+                continue;
+            }
+            let status_str = item.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            let ih = item
+                .get("infoHash")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_known_live = !ih.is_empty()
+                && known_info_hashes.contains(&ih)
+                && matches!(status_str, "active" | "waiting" | "paused");
+            if !is_known_live {
+                self.force_remove_gid(gid).await;
+                pruned += 1;
+            }
+        }
+
+        if pruned > 0 {
+            let _ = self.rpc_call("aria2.saveSession", vec![]).await;
+            info!(pruned, "pruned orphaned GIDs from aria2.session on startup");
+        }
+    }
+
+    async fn build_merged_tracker_csv(&self, extra_trackers: &[String]) -> Option<String> {
+        let mut seen = HashSet::new();
+        let mut merged = Vec::new();
+        for t in extra_trackers {
+            if seen.insert(t.clone()) {
+                merged.push(t.clone());
+            }
+        }
+        let global = self.trackers.read().await;
+        for t in global.iter() {
+            if seen.insert(t.clone()) {
+                merged.push(t.clone());
+            }
+        }
+        if merged.is_empty() {
+            None
+        } else {
+            merged.truncate(80);
+            Some(merged.join(","))
+        }
+    }
+
     pub async fn apply_limits(&self, download_bps: u64, upload_bps: u64) {
         let _ = self
             .rpc_call(
@@ -348,16 +615,33 @@ impl Aria2BtEngine {
         paused: bool,
     ) -> Result<BtTaskSnapshot> {
         tokio::fs::create_dir_all(save_dir).await.ok();
+
+        // Clean any old handle owned by this task_id first
+        if let Some(old_gid) = self.handles.write().await.remove(task_id) {
+            self.force_remove_gid(&old_gid).await;
+        }
+
+        let magnet_hash = extract_magnet_info_hash(source);
+        if let Some(ref ih) = magnet_hash {
+            self.purge_info_hash_gids(ih, None).await;
+        }
+
+        let extra_trackers = extract_magnet_trackers(source);
+        let merged_trackers = self.build_merged_tracker_csv(&extra_trackers).await;
+
         let mut opts = serde_json::Map::new();
         opts.insert("dir".to_string(), json!(save_dir));
         if paused {
             opts.insert("pause".to_string(), json!("true"));
         }
+        if let Some(ref tr_csv) = merged_trackers {
+            opts.insert("bt-tracker".to_string(), json!(tr_csv));
+        }
 
         let res = self
-            .rpc_call("aria2.addUri", vec![json!([source]), Value::Object(opts)])
+            .rpc_call("aria2.addUri", vec![json!([source]), Value::Object(opts.clone())])
             .await?;
-        let gid = res
+        let mut gid = res
             .as_str()
             .ok_or_else(|| anyhow!("aria2.addUri did not return a gid"))?
             .to_string();
@@ -366,7 +650,37 @@ impl Aria2BtEngine {
             .write()
             .await
             .insert(task_id.to_string(), gid.clone());
-        self.fetch_snapshot_for_gid(task_id, &gid).await
+
+        // Brief settle check: catch immediate async "InfoHash ... is already registered." collisions
+        // and self-heal transparently on the spot!
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let snap = self.fetch_snapshot_for_gid(task_id, &gid).await?;
+        if let Some(ref err) = snap.error {
+            if err.to_ascii_lowercase().contains("already registered") {
+                warn!(task_id, err = %err, "Detected aria2 InfoHash registration race; purging & retrying cleanly");
+                if let Some(ih) = magnet_hash.or_else(|| extract_info_hash_from_error_msg(err)) {
+                    self.purge_info_hash_gids(&ih, None).await;
+                } else {
+                    self.force_remove_gid(&gid).await;
+                }
+                let retry_res = self
+                    .rpc_call("aria2.addUri", vec![json!([source]), Value::Object(opts)])
+                    .await?;
+                gid = retry_res
+                    .as_str()
+                    .ok_or_else(|| anyhow!("aria2.addUri retry did not return a gid"))?
+                    .to_string();
+                self.handles
+                    .write()
+                    .await
+                    .insert(task_id.to_string(), gid.clone());
+                let _ = self.rpc_call("aria2.saveSession", vec![]).await;
+                return self.fetch_snapshot_for_gid(task_id, &gid).await;
+            }
+        }
+
+        let _ = self.rpc_call("aria2.saveSession", vec![]).await;
+        Ok(snap)
     }
 
     pub async fn add_torrent_bytes(
@@ -376,14 +690,28 @@ impl Aria2BtEngine {
         save_dir: &str,
         paused: bool,
         only_files: Option<Vec<usize>>,
+        known_info_hash: Option<&str>,
+        extra_trackers: &[String],
     ) -> Result<BtTaskSnapshot> {
         tokio::fs::create_dir_all(save_dir).await.ok();
+
+        if let Some(old_gid) = self.handles.write().await.remove(task_id) {
+            self.force_remove_gid(&old_gid).await;
+        }
+        if let Some(ih) = known_info_hash {
+            self.purge_info_hash_gids(ih, None).await;
+        }
+
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let merged_trackers = self.build_merged_tracker_csv(extra_trackers).await;
 
         let mut opts = serde_json::Map::new();
         opts.insert("dir".to_string(), json!(save_dir));
         if paused {
             opts.insert("pause".to_string(), json!("true"));
+        }
+        if let Some(ref tr_csv) = merged_trackers {
+            opts.insert("bt-tracker".to_string(), json!(tr_csv));
         }
         if let Some(indices) = only_files.filter(|v| !v.is_empty()) {
             // aria2 uses 1-based file indices in `select-file`
@@ -398,10 +726,10 @@ impl Aria2BtEngine {
         let res = self
             .rpc_call(
                 "aria2.addTorrent",
-                vec![json!(b64), json!([]), Value::Object(opts)],
+                vec![json!(b64), json!([]), Value::Object(opts.clone())],
             )
             .await?;
-        let gid = res
+        let mut gid = res
             .as_str()
             .ok_or_else(|| anyhow!("aria2.addTorrent did not return a gid"))?
             .to_string();
@@ -410,7 +738,41 @@ impl Aria2BtEngine {
             .write()
             .await
             .insert(task_id.to_string(), gid.clone());
-        self.fetch_snapshot_for_gid(task_id, &gid).await
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let snap = self.fetch_snapshot_for_gid(task_id, &gid).await?;
+        if let Some(ref err) = snap.error {
+            if err.to_ascii_lowercase().contains("already registered") {
+                warn!(task_id, err = %err, "Detected aria2 torrent InfoHash collision; purging & retrying cleanly");
+                if let Some(ih) = known_info_hash
+                    .map(|s| s.to_string())
+                    .or_else(|| extract_info_hash_from_error_msg(err))
+                {
+                    self.purge_info_hash_gids(&ih, None).await;
+                } else {
+                    self.force_remove_gid(&gid).await;
+                }
+                let retry_res = self
+                    .rpc_call(
+                        "aria2.addTorrent",
+                        vec![json!(b64), json!([]), Value::Object(opts)],
+                    )
+                    .await?;
+                gid = retry_res
+                    .as_str()
+                    .ok_or_else(|| anyhow!("aria2.addTorrent retry did not return a gid"))?
+                    .to_string();
+                self.handles
+                    .write()
+                    .await
+                    .insert(task_id.to_string(), gid.clone());
+                let _ = self.rpc_call("aria2.saveSession", vec![]).await;
+                return self.fetch_snapshot_for_gid(task_id, &gid).await;
+            }
+        }
+
+        let _ = self.rpc_call("aria2.saveSession", vec![]).await;
+        Ok(snap)
     }
 
     pub async fn update_only_files(
@@ -457,33 +819,34 @@ impl Aria2BtEngine {
     }
 
     pub async fn try_rebind_by_info_hash(&self, task_id: &str, info_hash: &str) -> bool {
-        let mut all = Vec::new();
-        if let Ok(Value::Array(a)) = self.rpc_call("aria2.tellActive", vec![]).await {
-            all.extend(a);
+        let target = info_hash.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return false;
         }
-        if let Ok(Value::Array(w)) = self
-            .rpc_call("aria2.tellWaiting", vec![json!(0), json!(200)])
-            .await
-        {
-            all.extend(w);
-        }
-        if let Ok(Value::Array(s)) = self
-            .rpc_call("aria2.tellStopped", vec![json!(0), json!(200)])
-            .await
-        {
-            all.extend(s);
-        }
+        let all = self.list_all_aria2_items().await;
 
-        for item in all {
-            let ih = item.get("infoHash").and_then(|v| v.as_str()).unwrap_or("");
-            if !ih.is_empty() && ih.eq_ignore_ascii_case(info_hash) {
-                if let Some(gid) = item.get("gid").and_then(|v| v.as_str()) {
-                    self.handles
-                        .write()
-                        .await
-                        .insert(task_id.to_string(), gid.to_string());
-                    return true;
-                }
+        // Only bind to healthy live/paused/waiting GIDs — NEVER bind to an errored/removed stopped GID!
+        for item in &all {
+            if !Self::item_matches_info_hash(item, &target) {
+                continue;
+            }
+            let status_str = item.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            if !matches!(status_str, "active" | "waiting" | "paused") {
+                continue;
+            }
+            let effective_gid = item
+                .get("followedBy")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("gid").and_then(|v| v.as_str()));
+
+            if let Some(gid) = effective_gid {
+                self.handles
+                    .write()
+                    .await
+                    .insert(task_id.to_string(), gid.to_string());
+                return true;
             }
         }
         false
@@ -496,6 +859,7 @@ impl Aria2BtEngine {
 
     async fn fetch_snapshot_for_gid(&self, task_id: &str, gid: &str) -> Result<BtTaskSnapshot> {
         let mut status = self.rpc_call("aria2.tellStatus", vec![json!(gid)]).await?;
+        let mut active_gid = gid.to_string();
 
         // CRITICAL: Magnet links in aria2 finish metadata GID and spawn a new GID in `followedBy`!
         if let Some(next_gid) = status
@@ -510,10 +874,44 @@ impl Aria2BtEngine {
                 .write()
                 .await
                 .insert(task_id.to_string(), next_gid.clone());
-            status = self.rpc_call("aria2.tellStatus", vec![json!(next_gid)]).await?;
+            active_gid = next_gid;
+            status = self
+                .rpc_call("aria2.tellStatus", vec![json!(&active_gid)])
+                .await?;
         }
 
         let snap = parse_aria2_status(&status);
+
+        // Self-heal asynchronous "InfoHash ... is already registered." if another live GID holds it!
+        if let Some(ref err) = snap.error {
+            if err.to_ascii_lowercase().contains("already registered") {
+                if let Some(ih) = (!snap.info_hash.is_empty())
+                    .then(|| snap.info_hash.clone())
+                    .or_else(|| extract_info_hash_from_error_msg(err))
+                {
+                    if self.try_rebind_by_info_hash(task_id, &ih).await {
+                        let rebound_gid = self.handles.read().await.get(task_id).cloned();
+                        if let Some(new_gid) = rebound_gid {
+                            if new_gid != active_gid {
+                                self.force_remove_gid(&active_gid).await;
+                                let _ = self.rpc_call("aria2.unpause", vec![json!(&new_gid)]).await;
+                                if let Ok(rebound_status) =
+                                    self.rpc_call("aria2.tellStatus", vec![json!(&new_gid)]).await
+                                {
+                                    let healed = parse_aria2_status(&rebound_status);
+                                    if healed.peers_live > 0 {
+                                        self.live_peer_sum
+                                            .store(healed.peers_live, Ordering::Relaxed);
+                                    }
+                                    return Ok(healed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if snap.peers_live > 0 {
             self.live_peer_sum.store(snap.peers_live, Ordering::Relaxed);
         }
@@ -526,6 +924,7 @@ impl Aria2BtEngine {
             None => return Ok(()),
         };
         let _ = self.rpc_call("aria2.forcePause", vec![json!(gid)]).await;
+        let _ = self.rpc_call("aria2.saveSession", vec![]).await;
         Ok(())
     }
 
@@ -534,35 +933,93 @@ impl Aria2BtEngine {
             Some(g) => g,
             None => return Ok(false),
         };
-        if self.rpc_call("aria2.unpause", vec![json!(gid)]).await.is_ok() {
-            return Ok(true);
+
+        // Check live state first! Calling `aria2.unpause` on an ALREADY active GID returns an error,
+        // which previously tricked `spawn_torrent_task` into calling `addUri` a second time and triggering
+        // `InfoHash ... is already registered.`!
+        let Ok(mut status) = self.rpc_call("aria2.tellStatus", vec![json!(&gid)]).await else {
+            self.handles.write().await.remove(task_id);
+            return Ok(false);
+        };
+
+        let mut target_gid = gid;
+        if let Some(next_gid) = status
+            .get("followedBy")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+        {
+            target_gid = next_gid.to_string();
+            self.handles
+                .write()
+                .await
+                .insert(task_id.to_string(), target_gid.clone());
+            if let Ok(s) = self.rpc_call("aria2.tellStatus", vec![json!(&target_gid)]).await {
+                status = s;
+            }
         }
-        Ok(false)
+
+        let status_str = status.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        match status_str {
+            "active" | "waiting" => Ok(true),
+            "paused" => Ok(self
+                .rpc_call("aria2.unpause", vec![json!(&target_gid)])
+                .await
+                .is_ok()),
+            _ => {
+                // Dead/errored/removed GID: purge it cleanly so `spawn_torrent_task` can re-add fresh!
+                self.handles.write().await.remove(task_id);
+                self.force_remove_gid(&target_gid).await;
+                Ok(false)
+            }
+        }
     }
 
-    pub async fn delete(&self, task_id: &str, delete_files: bool) -> Result<()> {
+    pub async fn delete(
+        &self,
+        task_id: &str,
+        info_hash: Option<&str>,
+        delete_files: bool,
+    ) -> Result<()> {
         let gid = self.handles.write().await.remove(task_id);
+        let mut removed_paths: Vec<String> = Vec::new();
+
         if let Some(g) = gid {
-            let snap = self.rpc_call("aria2.tellStatus", vec![json!(&g)]).await.ok();
-            let _ = self.rpc_call("aria2.forceRemove", vec![json!(&g)]).await;
-            let _ = self
-                .rpc_call("aria2.removeDownloadResult", vec![json!(&g)])
-                .await;
-            if delete_files {
-                if let Some(val) = snap {
+            if let Ok(val) = self.rpc_call("aria2.tellStatus", vec![json!(&g)]).await {
+                if let Some(arr) = val.get("followedBy").and_then(|v| v.as_array()) {
+                    for child in arr {
+                        if let Some(cgid) = child.as_str() {
+                            self.force_remove_gid(cgid).await;
+                        }
+                    }
+                }
+                if delete_files {
                     if let Some(files) = val.get("files").and_then(|f| f.as_array()) {
                         for f in files {
                             if let Some(p) = f.get("path").and_then(|s| s.as_str()) {
                                 if !p.is_empty() {
-                                    let _ = tokio::fs::remove_file(p).await;
-                                    let _ = tokio::fs::remove_file(format!("{p}.aria2")).await;
+                                    removed_paths.push(p.to_string());
                                 }
                             }
                         }
                     }
                 }
             }
+            self.force_remove_gid(&g).await;
         }
+
+        if let Some(ih) = info_hash.filter(|s| !s.trim().is_empty()) {
+            self.purge_info_hash_gids(ih, None).await;
+        }
+
+        if delete_files {
+            for p in removed_paths {
+                let _ = tokio::fs::remove_file(&p).await;
+                let _ = tokio::fs::remove_file(format!("{p}.aria2")).await;
+            }
+        }
+
+        let _ = self.rpc_call("aria2.saveSession", vec![]).await;
         Ok(())
     }
 
@@ -660,9 +1117,7 @@ fn parse_aria2_status(val: &Value) -> BtTaskSnapshot {
         }
     }
 
-    let is_metadata_only = total_bytes == 0
-        && files.is_empty()
-        && status_str == "active";
+    let is_metadata_only = total_bytes == 0 && files.is_empty() && status_str == "active";
 
     let finished = status_str == "complete"
         || (total_bytes > 0 && downloaded_bytes >= total_bytes && !is_metadata_only);
@@ -701,13 +1156,91 @@ fn pick_free_local_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-/// Unified BT backend facade: runs aria2c (forced BT encryption + dual-stack DHT + auto trackers)
-/// when available and enabled, with seamless fallback to pure-Rust librqbit.
+/// Races public HTTPS `.torrent` metadata caches in parallel (2.5s budget, automatically inheriting
+/// Windows system proxy!) and cryptographically verifies the bencoded `info_hash` via `preview_only`
+/// so magnet links resolve instantaneously without waiting on UDP DHT!
+async fn fetch_verified_torrent_from_caches(
+    info_hash_lower: &str,
+    save_dir: &str,
+    preview_only: &crate::bt_engine::BtEngine,
+    custom_proxy: Option<&str>,
+) -> Option<Vec<u8>> {
+    // 1. Check if aria2 already saved `<save_dir>/<hash>.torrent` locally from a previous run!
+    for cand in [
+        Path::new(save_dir).join(format!("{info_hash_lower}.torrent")),
+        Path::new(save_dir).join(format!("{}.torrent", info_hash_lower.to_ascii_uppercase())),
+    ] {
+        if let Ok(bytes) = tokio::fs::read(&cand).await {
+            if bytes.len() >= 64 && bytes.len() <= 16 * 1024 * 1024 && bytes[0] == b'd' {
+                if let Ok(meta) = preview_only.preview_torrent_bytes(bytes.clone(), "cached.torrent").await {
+                    if meta.info_hash.eq_ignore_ascii_case(info_hash_lower) {
+                        info!(info_hash = %info_hash_lower, path = %cand.display(), "Loaded verified local saved .torrent metadata (0ms)");
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Race public HTTPS .torrent caches in parallel with a tight 2.5s timeout
+    let client = build_http_client_with_proxy(crate::model::DEFAULT_BROWSER_USER_AGENT, custom_proxy).ok()?;
+    let hash_upper = info_hash_lower.to_ascii_uppercase();
+
+    let mut handles = Vec::with_capacity(ONLINE_TORRENT_CACHE_URLS.len());
+    for &tmpl in ONLINE_TORRENT_CACHE_URLS {
+        let url = tmpl.replace("{HASH_UPPER}", &hash_upper);
+        let c = client.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = tokio::time::timeout(Duration::from_millis(2400), c.get(&url).send())
+                .await
+                .ok()?
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = tokio::time::timeout(Duration::from_millis(1800), resp.bytes())
+                .await
+                .ok()?
+                .ok()?;
+            let vec = bytes.to_vec();
+            // Genuine bencoded torrent dictionaries always start with `d`
+            if vec.len() < 64 || vec.len() > 16 * 1024 * 1024 || vec[0] != b'd' {
+                return None;
+            }
+            Some((url, vec))
+        }));
+    }
+
+    for h in handles {
+        if let Ok(Some((url, bytes))) = h.await {
+            if let Ok(meta) = preview_only
+                .preview_torrent_bytes(bytes.clone(), "cache.torrent")
+                .await
+            {
+                if meta.info_hash.eq_ignore_ascii_case(info_hash_lower) {
+                    info!(
+                        info_hash = %info_hash_lower,
+                        source = %url,
+                        files = meta.files.len(),
+                        "Instant magnet metadata resolved via verified HTTPS .torrent cache!"
+                    );
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Unified BT backend facade: runs aria2c (compatible MSE/PE encryption + dual-stack DHT + auto trackers
+/// + verified HTTPS `.torrent` cache instant magnet resolution) when available and enabled,
+/// with seamless fallback to pure-Rust librqbit.
 pub enum BtBackend {
     Aria2 {
         aria2: Arc<Aria2BtEngine>,
-        /// Lightweight librqbit parser fallback solely for instant offline `.torrent` preview
+        /// Lightweight librqbit parser fallback solely for instant offline `.torrent` preview & hash verification
         preview_only: Arc<crate::bt_engine::BtEngine>,
+        custom_proxy: Option<String>,
     },
     Rqbit(Arc<crate::bt_engine::BtEngine>),
 }
@@ -729,9 +1262,12 @@ impl BtBackend {
                     let preview_only =
                         crate::bt_engine::BtEngine::new_preview_only(data_dir, &preview_settings)
                             .await?;
+                    let custom_proxy = (!settings.bt_proxy_url.trim().is_empty())
+                        .then(|| settings.bt_proxy_url.trim().to_string());
                     return Ok(Self::Aria2 {
                         aria2: Arc::new(aria2),
                         preview_only: Arc::new(preview_only),
+                        custom_proxy,
                     });
                 }
                 Err(e) => {
@@ -786,7 +1322,42 @@ impl BtBackend {
         paused: bool,
     ) -> Result<BtTaskSnapshot> {
         match self {
-            Self::Aria2 { aria2, .. } => {
+            Self::Aria2 {
+                aria2,
+                preview_only,
+                custom_proxy,
+            } => {
+                // Fast-path: race verified local/online `.torrent` metadata caches (<2.5s over system proxy)
+                // so magnets resolve instantly with full file list instead of waiting on UDP DHT!
+                if let Some(ih) = extract_magnet_info_hash(source) {
+                    if let Some(torrent_bytes) = fetch_verified_torrent_from_caches(
+                        &ih,
+                        save_dir,
+                        preview_only,
+                        custom_proxy.as_deref(),
+                    )
+                    .await
+                    {
+                        let extra_tr = extract_magnet_trackers(source);
+                        match aria2
+                            .add_torrent_bytes(
+                                task_id,
+                                torrent_bytes,
+                                save_dir,
+                                paused,
+                                None,
+                                Some(&ih),
+                                &extra_tr,
+                            )
+                            .await
+                        {
+                            Ok(snap) => return Ok(snap),
+                            Err(e) => {
+                                warn!(task_id, err = %e, "addTorrent from verified cache failed; falling back to addUri");
+                            }
+                        }
+                    }
+                }
                 aria2.add_magnet_or_url(task_id, source, save_dir, paused).await
             }
             Self::Rqbit(r) => r.add_magnet_or_url(task_id, source, save_dir, paused).await,
@@ -802,9 +1373,26 @@ impl BtBackend {
         only_files: Option<Vec<usize>>,
     ) -> Result<BtTaskSnapshot> {
         match self {
-            Self::Aria2 { aria2, .. } => {
+            Self::Aria2 {
+                aria2,
+                preview_only,
+                ..
+            } => {
+                let known_ih = preview_only
+                    .preview_torrent_bytes(bytes.clone(), "upload.torrent")
+                    .await
+                    .ok()
+                    .map(|m| m.info_hash);
                 aria2
-                    .add_torrent_bytes(task_id, bytes, save_dir, paused, only_files)
+                    .add_torrent_bytes(
+                        task_id,
+                        bytes,
+                        save_dir,
+                        paused,
+                        only_files,
+                        known_ih.as_deref(),
+                        &[],
+                    )
                     .await
             }
             Self::Rqbit(r) => {
@@ -832,6 +1420,12 @@ impl BtBackend {
         }
     }
 
+    pub async fn prune_orphan_gids(&self, known_info_hashes: &HashSet<String>) {
+        if let Self::Aria2 { aria2, .. } = self {
+            aria2.prune_orphan_gids(known_info_hashes).await;
+        }
+    }
+
     pub async fn get_snapshot(&self, task_id: &str) -> Option<BtTaskSnapshot> {
         match self {
             Self::Aria2 { aria2, .. } => aria2.get_snapshot(task_id).await,
@@ -854,15 +1448,24 @@ impl BtBackend {
     }
 
     pub async fn delete(&self, task_id: &str, delete_files: bool) -> Result<()> {
+        self.delete_with_hash(task_id, None, delete_files).await
+    }
+
+    pub async fn delete_with_hash(
+        &self,
+        task_id: &str,
+        info_hash: Option<&str>,
+        delete_files: bool,
+    ) -> Result<()> {
         match self {
-            Self::Aria2 { aria2, .. } => aria2.delete(task_id, delete_files).await,
+            Self::Aria2 { aria2, .. } => aria2.delete(task_id, info_hash, delete_files).await,
             Self::Rqbit(r) => r.delete(task_id, delete_files).await,
         }
     }
 
     pub async fn stop(&self) {
         match self {
-            Self::Aria2 { aria2, preview_only } => {
+            Self::Aria2 { aria2, preview_only, .. } => {
                 aria2.stop().await;
                 preview_only.stop().await;
             }

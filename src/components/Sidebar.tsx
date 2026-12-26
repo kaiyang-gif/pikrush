@@ -184,7 +184,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         <div className="dht-status-row">
-          <span title={stats.bt_engine_name === "aria2" ? "内置 aria2 强制加密 BT 内核 + 自动 Tracker" : "内置 Rust librqbit DHT 内核"}>
+          <span title={stats.bt_engine_name === "aria2" ? "内置 aria2 智能加密 BT 内核 + 在线种子秒解 + 自动 Tracker" : "内置 Rust librqbit DHT 内核"}>
             <span className={`dht-dot ${stats.dht_enabled ? "" : "off"}`} />
             {stats.bt_engine_name === "aria2"
               ? `aria2 加密 · ${stats.dht_peers}`

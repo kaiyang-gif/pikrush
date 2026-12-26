@@ -311,8 +311,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="setting-row">
             <div className="setting-desc">
-              <strong>强制开启 BT 协议加密（RC4 混淆防限速）</strong>
-              <span>强制加密 BT 握手与流量，有效绕开国内运营商对明文 BitTorrent 的限速与掐断（重启生效）</span>
+              <strong>优先开启 BT 协议加密（高兼容 MSE/PE 混淆防限速）</strong>
+              <span>优先加密 BT 握手与流量绕开运营商限速，同时兼容所有普通做种节点，不再拒连冷门磁力（重启生效）</span>
             </div>
             <label className="switch">
               <input
@@ -618,7 +618,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <section className="settings-card">
           <h3>
             <Sparkles size={17} color="var(--accent)" />
-            <span>在线热更新与版本管理（当前 v0.6.6）</span>
+            <span>在线热更新与版本管理（当前 v0.6.7）</span>
           </h3>
 
           <div className="setting-row">

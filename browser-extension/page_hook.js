@@ -1,4 +1,4 @@
-// PikRush Page Hook v0.6.6 (MAIN world)
+// PikRush Page Hook v0.6.7 (MAIN world)
 // Extracts highest-resolution media streams tagged with exact videoId, caption, duration, and SPA URL
 // (including native YouTube 4K/2K/1080P/M4A player metadata) so the active playing video is cleanly isolated.
 

@@ -2307,4 +2307,153 @@ sys.exit(2)
         server.abort();
         cap_server.abort();
     }
+
+    #[tokio::test]
+    async fn test_aria2_magnet_readd_no_already_registered_and_hash_extract() {
+        use crate::aria2_engine::{
+            extract_magnet_info_hash, extract_magnet_trackers, find_aria2c_binary, Aria2BtEngine,
+        };
+        use std::collections::HashSet;
+
+        // 1. Hex, uppercase, URL-encoded, bare hash, and RFC-4648 Base32 btih extraction
+        let target_hash = "9b01109ce5be72d0b53325e96ec3b415bc20f655";
+        assert_eq!(
+            extract_magnet_info_hash(&format!(
+                "magnet:?xt=urn:btih:{target_hash}&dn=Sample&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+            ))
+            .as_deref(),
+            Some(target_hash)
+        );
+        assert_eq!(
+            extract_magnet_info_hash(&format!(
+                "magnet:?xt=urn%3Abtih%3A{}",
+                target_hash.to_ascii_uppercase()
+            ))
+            .as_deref(),
+            Some(target_hash)
+        );
+        assert_eq!(
+            extract_magnet_info_hash(&target_hash.to_ascii_uppercase()).as_deref(),
+            Some(target_hash)
+        );
+        assert_eq!(
+            extract_magnet_info_hash("magnet:?xt=urn:btih:77777777777777777777777777777777")
+                .as_deref(),
+            Some("ffffffffffffffffffffffffffffffffffffffff")
+        );
+        assert_eq!(
+            extract_magnet_info_hash("magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .as_deref(),
+            Some("0000000000000000000000000000000000000000")
+        );
+        let trs = extract_magnet_trackers(
+            "magnet:?xt=urn:btih:9b01109ce5be72d0b53325e96ec3b415bc20f655&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=https%3A%2F%2Ftracker.tamersunion.org%3A443%2Fannounce",
+        );
+        assert_eq!(trs.len(), 2);
+        assert_eq!(trs[0], "udp://tracker.opentrackr.org:1337/announce");
+        assert_eq!(trs[1], "https://tracker.tamersunion.org:443/announce");
+
+        // 2. End-to-end real aria2c RPC test reproducing & proving fix for
+        //    `InfoHash 9b01109ce5be72d0b53325e96ec3b415bc20f655 is already registered.`
+        if find_aria2c_binary(None).is_none() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let save_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let mut settings = EngineSettings::default();
+        settings.download_dir = save_dir.to_string_lossy().to_string();
+        settings.auto_sync_trackers = false;
+
+        let aria2 = Aria2BtEngine::try_start(tmp.path(), &settings, None)
+            .await
+            .expect("real aria2c sidecar should start");
+        let magnet = format!("magnet:?xt=urn:btih:{target_hash}&dn=PikRushTest");
+        let save_str = save_dir.to_string_lossy().to_string();
+
+        // Add magnet under task-1
+        let snap1 = aria2
+            .add_magnet_or_url("task-1", &magnet, &save_str, false)
+            .await
+            .expect("first magnet add must succeed");
+        assert!(
+            snap1.error.is_none(),
+            "first magnet add must not error, got {:?}",
+            snap1.error
+        );
+
+        // Calling resume() on an ALREADY active GID must return Ok(true) (never trick caller into re-adding!)
+        let resumed_active = aria2
+            .resume("task-1")
+            .await
+            .expect("resume on active gid must not error");
+        assert!(
+            resumed_active,
+            "resume() on already-active magnet GID must return true"
+        );
+
+        // Re-adding the EXACT same magnet under a different task ID while task-1 is still active
+        // must cleanly purge the old GID and NEVER return `InfoHash ... is already registered.`!
+        let snap2 = aria2
+            .add_magnet_or_url("task-2", &magnet, &save_str, false)
+            .await
+            .expect("re-adding same InfoHash magnet must succeed without collision");
+        assert!(
+            snap2.error.is_none(),
+            "re-adding same InfoHash must NOT fail with already registered, got {:?}",
+            snap2.error
+        );
+
+        // Rebinding by InfoHash finds the live GID
+        assert!(
+            aria2.try_rebind_by_info_hash("task-rebound", target_hash).await,
+            "try_rebind_by_info_hash should locate the active GID"
+        );
+        let rebound_snap = aria2
+            .get_snapshot("task-rebound")
+            .await
+            .expect("rebound task snapshot must exist");
+        assert!(rebound_snap.error.is_none());
+
+        // Deleting via info_hash even with an unmapped task_id purges the GID completely
+        aria2
+            .delete("unmapped-task-id", Some(target_hash), false)
+            .await
+            .expect("delete by info_hash must succeed");
+        assert!(
+            !aria2.try_rebind_by_info_hash("after-delete", target_hash).await,
+            "deleted InfoHash must no longer remain registered in aria2"
+        );
+
+        // Re-add, shut down aria2 (saving aria2.session), restart a fresh Aria2BtEngine on the same
+        // data_dir, and verify startup orphan pruning purges reloaded zombie GIDs cleanly!
+        let snap3 = aria2
+            .add_magnet_or_url("task-3", &magnet, &save_str, false)
+            .await
+            .expect("re-add after delete must succeed");
+        assert!(snap3.error.is_none());
+        aria2.stop().await;
+
+        let aria2_restarted = Aria2BtEngine::try_start(tmp.path(), &settings, None)
+            .await
+            .expect("restarted aria2c sidecar should load saved session");
+        aria2_restarted.prune_orphan_gids(&HashSet::new()).await;
+        assert!(
+            !aria2_restarted
+                .try_rebind_by_info_hash("after-prune", target_hash)
+                .await,
+            "prune_orphan_gids must remove orphaned GIDs reloaded from aria2.session"
+        );
+
+        let snap4 = aria2_restarted
+            .add_magnet_or_url("task-4", &magnet, &save_str, false)
+            .await
+            .expect("adding magnet after session restart & prune must succeed");
+        assert!(
+            snap4.error.is_none(),
+            "post-restart magnet add must not error, got {:?}",
+            snap4.error
+        );
+        aria2_restarted.stop().await;
+    }
 }

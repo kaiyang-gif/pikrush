@@ -88,14 +88,34 @@ impl DownloadManager {
 
         let loaded_tasks = store.load_all_tasks()?;
         let mut task_map = HashMap::new();
-        for task in loaded_tasks {
+        let mut known_bt_hashes = std::collections::HashSet::new();
+        for mut task in loaded_tasks {
             if task.kind == TaskKind::Torrent {
-                if let Some(ref hash) = task.info_hash {
-                    let _ = bt_engine.try_rebind_by_info_hash(&task.id, hash).await;
+                let resolved_hash = task
+                    .info_hash
+                    .clone()
+                    .filter(|h| !h.trim().is_empty())
+                    .or_else(|| extract_magnet_info_hash(&task.source));
+                if let Some(ref hash) = resolved_hash {
+                    if task.info_hash.is_none() {
+                        task.info_hash = Some(hash.clone());
+                    }
+                    known_bt_hashes.insert(hash.to_ascii_lowercase());
+                    let rebound = bt_engine.try_rebind_by_info_hash(&task.id, hash).await;
+                    if rebound
+                        && matches!(
+                            task.status,
+                            TaskStatus::Paused | TaskStatus::Error | TaskStatus::Completed
+                        )
+                    {
+                        let _ = bt_engine.pause(&task.id).await;
+                    }
                 }
             }
             task_map.insert(task.id.clone(), task);
         }
+        // Purge any orphaned GIDs resurrected from aria2.session that are no longer in SQLite
+        bt_engine.prune_orphan_gids(&known_bt_hashes).await;
 
         let (events_tx, _) = broadcast::channel(64);
 
@@ -343,7 +363,23 @@ impl DownloadManager {
                             let _ = self.delete_task(&old.id, true).await;
                         }
                     }
-                    DuplicatePolicy::Rename => {}
+                    DuplicatePolicy::Rename => {
+                        if kind == TaskKind::Torrent {
+                            // BitTorrent / aria2 enforces a single active session per InfoHash:
+                            // reuse & resume/retry the existing task instead of spawning a colliding row.
+                            if start_immediately
+                                && matches!(primary.status, TaskStatus::Paused | TaskStatus::Error)
+                            {
+                                let _ = self.resume_task(&primary.id).await;
+                            }
+                            if let Some(refreshed) =
+                                self.tasks.read().await.get(&primary.id).cloned()
+                            {
+                                created.push(refreshed);
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -672,7 +708,14 @@ impl DownloadManager {
         if let Some(task) = removed {
             match task.kind {
                 TaskKind::Torrent => {
-                    let _ = self.bt_engine.delete(id, delete_files).await;
+                    let ih = task
+                        .info_hash
+                        .clone()
+                        .or_else(|| extract_magnet_info_hash(&task.source));
+                    let _ = self
+                        .bt_engine
+                        .delete_with_hash(id, ih.as_deref(), delete_files)
+                        .await;
                     // Remove stored .torrent copy if it was inside data_dir/torrents
                     if task.source.ends_with(".torrent") && Path::new(&task.source).starts_with(&self.data_dir) {
                         let _ = tokio::fs::remove_file(&task.source).await;
@@ -1640,15 +1683,17 @@ impl DownloadManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             let task_id = task.id.clone();
+            let is_local_torrent =
+                Path::new(&task.source).exists() && task.source.ends_with(".torrent");
 
-            // First try resuming if already managed in librqbit session
+            // First try resuming if already managed in aria2 / librqbit session
             let resumed = mgr.bt_engine.resume(&task_id).await.unwrap_or(false);
             let snap_res = if resumed {
                 match mgr.bt_engine.get_snapshot(&task_id).await {
                     Some(s) => Ok(s),
                     None => Err(anyhow!("torrent handle vanished after resume")),
                 }
-            } else if Path::new(&task.source).exists() && task.source.ends_with(".torrent") {
+            } else if is_local_torrent {
                 match tokio::fs::read(&task.source).await {
                     Ok(bytes) => {
                         let only_files = if task.files.iter().any(|f| !f.included) {
@@ -1669,6 +1714,17 @@ impl DownloadManager {
                     Err(e) => Err(anyhow!("无法读取种子文件: {e}")),
                 }
             } else {
+                {
+                    let mut map = mgr.tasks.write().await;
+                    if let Some(t) = map.get_mut(&task_id) {
+                        t.status = TaskStatus::FetchingMeta;
+                        t.error_message = None;
+                        t.status_note = Some(
+                            "正在极速解析磁力元数据（在线种子缓存 + DHT/Tracker）...".to_string(),
+                        );
+                    }
+                }
+                mgr.emit_snapshot().await;
                 mgr.bt_engine
                     .add_magnet_or_url(&task_id, &task.source, &task.save_dir, false)
                     .await
@@ -1676,6 +1732,11 @@ impl DownloadManager {
 
             match snap_res {
                 Ok(snap) => {
+                    if let Some(err) = snap.error {
+                        mgr.handle_task_error(&task_id, format!("BT/磁力解析失败: {err}"))
+                            .await;
+                        return;
+                    }
                     let ts = now_ms();
                     let updated = {
                         let mut map = mgr.tasks.write().await;
@@ -1683,20 +1744,37 @@ impl DownloadManager {
                             if let Some(name) = snap.name {
                                 t.name = name;
                             }
-                            t.info_hash = Some(snap.info_hash);
+                            if !snap.info_hash.is_empty() {
+                                t.info_hash = Some(snap.info_hash);
+                            }
                             if t.file_path.is_none() {
                                 t.file_path = Some(t.save_dir.clone());
                             }
                             t.total_bytes = snap.total_bytes;
                             t.downloaded_bytes = snap.downloaded_bytes;
                             t.uploaded_bytes = snap.uploaded_bytes;
-                            t.files = snap.files;
-                            t.status = if snap.finished {
+                            if !snap.files.is_empty() {
+                                t.files = snap.files;
+                            }
+                            t.error_message = None;
+                            if snap.finished {
                                 t.completed_at = Some(ts);
-                                TaskStatus::Completed
+                                t.status = TaskStatus::Completed;
+                                t.status_note = None;
+                            } else if snap.initializing {
+                                t.status = TaskStatus::FetchingMeta;
+                                t.status_note = Some(if snap.peers_live > 0 {
+                                    format!(
+                                        "已连接 {} 个节点，正在拉取种子文件目录...",
+                                        snap.peers_live
+                                    )
+                                } else {
+                                    "正在通过 DHT 与全球 Tracker 搜索节点解析元数据...".to_string()
+                                });
                             } else {
-                                TaskStatus::Downloading
-                            };
+                                t.status = TaskStatus::Downloading;
+                                t.status_note = None;
+                            }
                             t.updated_at = ts;
                             t.recompute_progress();
                             Some(t.clone())
@@ -1855,7 +1933,9 @@ impl DownloadManager {
                                 if let Some(name) = snap.name {
                                     t.name = name;
                                 }
-                                t.info_hash = Some(snap.info_hash);
+                                if !snap.info_hash.is_empty() {
+                                    t.info_hash = Some(snap.info_hash);
+                                }
                                 t.total_bytes = snap.total_bytes;
                                 t.downloaded_bytes = snap.downloaded_bytes;
                                 t.uploaded_bytes = snap.uploaded_bytes;
@@ -1869,10 +1949,13 @@ impl DownloadManager {
                                 }
                                 if let Some(err) = snap.error {
                                     t.error_message = Some(err);
+                                    t.status_note = None;
                                     t.status = TaskStatus::Error;
                                     t.download_speed = 0;
                                     t.upload_speed = 0;
                                 } else if snap.finished {
+                                    t.error_message = None;
+                                    t.status_note = None;
                                     if t.completed_at.is_none() {
                                         t.completed_at = Some(now_ms());
                                     }
@@ -1886,10 +1969,22 @@ impl DownloadManager {
                                     }
                                     t.progress = 100.0;
                                 } else if snap.initializing {
+                                    t.error_message = None;
                                     t.status = TaskStatus::FetchingMeta;
+                                    t.status_note = Some(if snap.peers_live > 0 {
+                                        format!(
+                                            "已连接 {} 个节点，正在拉取种子文件目录...",
+                                            snap.peers_live
+                                        )
+                                    } else {
+                                        "正在通过 DHT 与全球 Tracker 搜索节点解析元数据...".to_string()
+                                    });
                                 } else if snap.paused {
+                                    t.status_note = None;
                                     t.status = TaskStatus::Paused;
                                 } else {
+                                    t.error_message = None;
+                                    t.status_note = None;
                                     t.status = TaskStatus::Downloading;
                                 }
                                 t.updated_at = now_ms();
@@ -2027,21 +2122,7 @@ fn extract_magnet_display_name(magnet: &str) -> Option<String> {
 }
 
 fn extract_magnet_info_hash(raw: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
-    if let Some(pos) = lower.find("urn:btih:") {
-        let rest = &raw[pos + 9..];
-        let hash: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect();
-        if !hash.is_empty() {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    if raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some(raw.to_ascii_lowercase());
-    }
-    None
+    crate::aria2_engine::extract_magnet_info_hash(raw)
 }
 
 fn canonical_source_key(normalized_source: &str) -> String {

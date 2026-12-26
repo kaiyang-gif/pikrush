@@ -1,9 +1,12 @@
-# PikRush v0.6.6 — 黑金全能高速下载器
+# PikRush v0.6.7 — 黑金全能高速下载器
 
-基于 **Rust + Tokio + HTTP/1.1 独立多 TCP + 内置 aria2 加密内核 + 自动托管 yt-dlp/ffmpeg + Tauri 2 + React** 构建的跨平台黑金桌面下载客户端，融合 IDM/MDM 同款浏览器后置接管（绝不误抓 2.65 KB 网盘 HTML 跳转页）、网页黑金文件/视频悬浮窗、单 RTT 极速解析、动态偷取多线程直链、YouTube 4K/1080P/M4A 抗风控音画合并、Cloudflare 免费海外加速、一键在线热更新与强力加密 BT/磁力下载。
+基于 **Rust + Tokio + HTTP/1.1 独立多 TCP + 内置 aria2 智能加密 BT 内核 + 自动托管 yt-dlp/ffmpeg + Tauri 2 + React** 构建的跨平台黑金桌面下载客户端，融合 IDM/MDM 同款浏览器后置接管（绝不误抓 2.65 KB 网盘 HTML 跳转页）、网页黑金文件/视频悬浮窗、单 RTT 极速解析、动态偷取多线程直链、YouTube 16 线程并行加速与音画合并、磁力在线缓存秒解零冲突、Cloudflare 免费海外加速与一键在线热更新。
 
 ## 核心特性
 
+- **磁力/BT 极速解析 + `InfoHash is already registered` 彻底根治（v0.6.7 核心修复）**
+  - 修复 `aria2.unpause` 活跃误判、`aria2.session` 启动残留孤儿 GID 与删除任务漏清子 GID 导致的 `InfoHash ... is already registered.` 死锁报错，重复添加/重试/重启全面自愈零冲突（兼容 40 位十六进制与 32 位 Base32 磁力哈希）
+  - 放宽 BT 协议握手为高兼容 MSE/PE 优先加密（不再因强制 RC4 拒连 50%~80% 普通节点），新增多源 HTTPS 加密 `.torrent` 元数据缓存并发竞速（自动走系统代理并校验 `info_hash`，热门磁力 1 秒出目录）+ 每次任务显式注入全部 60+ 实时公共 Tracker + `router.bittorrent.com` DHT 引导
 - **YouTube 极速解析 + 16 线程并行直链加速引擎（v0.6.6 核心提速）**
   - 自动升级 Windows 免解压高速版 `yt-dlp_win.zip`（消除 PyInstaller 每次冷启动解压与 Defender 扫描，启动从 ~5 秒降至 ~0.3 秒）+ 鼠标悬停悬浮窗预解析缓存（10 分钟去重秒开）+ `--force-ipv4` / 跳过冗余多语言字幕
   - 解析出真实 `googlevideo.com` 音视频流后，直接交由 PikRush **Rust 16 线程 HTTP/1.1 独立多 TCP 引擎**并行拉取视频 + 音频，**每个分片请求严格限流在 8 MiB 内**（精准规避 YouTube 10 MiB 单请求限速悬崖），支持动态偷取、慢连踢换、16 分片黑金进度条、断点续传与 `ffmpeg` 无损音画封装
@@ -17,11 +20,11 @@
   - 探测阶段跳过冗余 `HEAD`，单次 `GET Range: bytes=0-0` 完成大小/断点/文件名解析并复用热连接直入首分片
   - 强制独立多 TCP 管道（16 线程 = 16 条独立 TCP 连接），消除 HTTP/2 单连接复用在高延迟跨境链路下的队头阻塞；Windows NTFS 自动启用 `FSCTL_SET_SPARSE` 稀疏文件标记 + 慢连接换线 + 动态窃取
   - 内置 4 级防 403 自动恢复机制（含国内英伟达 `cn.download.nvidia.cn` 403 根治）+ 自动跟随系统代理 + 重复链接智能弹窗
-- **应用内一键在线升级（热更新） & 内置 aria2 强力加密 BT 内核**
-  - 默认启用 BT 协议强制加密 + 双栈 DHT + 自动同步公共 Tracker + 种子内勾选部分文件
+- **应用内一键在线升级（热更新） & 内置 aria2 强力 BT 内核**
+  - 默认启用智能优先 MSE/PE 加密 + 在线 `.torrent` 秒解缓存 + 双栈 DHT + 自动同步公共 Tracker + 种子内勾选部分文件
 - **浏览器嗅探与接管（独立扩展 + 油猴脚本）**
-  - [browser-extension/](browser-extension/)：完整独立 Manifest V3 扩展包（v0.6.6，推荐——支持与 IDM/MDM 同款的蓝奏云/网盘 302 后置真实直链接管）
-  - [userscript/pikrush-helper.user.js](userscript/pikrush-helper.user.js)：配合正版「篡改猴/脚本猫」免开发者模式即装即用（v0.6.6，专攻视频嗅探 + 真实直链/磁力接管）
+  - [browser-extension/](browser-extension/)：完整独立 Manifest V3 扩展包（v0.6.7，推荐——支持与 IDM/MDM 同款的蓝奏云/网盘 302 后置真实直链接管）
+  - [userscript/pikrush-helper.user.js](userscript/pikrush-helper.user.js)：配合正版「篡改猴/脚本猫」免开发者模式即装即用（v0.6.7，专攻视频嗅探 + 真实直链/磁力接管）
 - **Cloudflare 免费海外直链加速**
   - 自带零服务器成本的 [cloudflare-worker/worker.js](cloudflare-worker/worker.js)，支持全流式 Range 206 透传与 `AUTH_TOKEN` 防盗刷
 

@@ -1,4 +1,4 @@
-// PikRush Content Script v0.6.6 (ISOLATED world)
+// PikRush Content Script v0.6.7 (ISOLATED world)
 // - 100% Trusted Types CSP compliant (ZERO innerHTML!) so YouTube never blocks the Black-Gold floating capsule
 // - Native YouTube 4K/2K/1080P/720P/M4A player support with instant SPA navigation tracking
 // - Precisely locks onto the ACTIVE / CLICKED / PLAYING <video> on multi-video feeds (Douyin, Bilibili, etc.)
