@@ -27,6 +27,11 @@ struct UpdateFilesBody {
     only_files: Vec<usize>,
 }
 
+#[derive(Deserialize)]
+struct CheckDuplicatesBody {
+    source: String,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -58,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
     let api = Router::new()
         .route("/snapshot", get(api_snapshot))
         .route("/tasks", post(api_add_tasks))
+        .route("/tasks/check-duplicates", post(api_check_duplicates))
         .route("/tasks/torrent", post(api_add_torrent))
         .route("/tasks/torrent/preview", post(api_preview_torrent))
         .route("/tasks/pause-all", post(api_pause_all))
@@ -69,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/tasks/{id}/files", put(api_update_torrent_files))
         .route("/tasks/{id}", delete(api_delete_task))
         .route("/settings", get(api_get_settings).put(api_update_settings))
+        .route("/update/check", get(api_check_updates))
         .route("/ws", get(api_ws))
         .with_state(manager);
 
@@ -89,6 +96,13 @@ async fn main() -> anyhow::Result<()> {
 
 async fn api_snapshot(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
     Json(mgr.snapshot().await)
+}
+
+async fn api_check_duplicates(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(body): Json<CheckDuplicatesBody>,
+) -> impl IntoResponse {
+    Json(mgr.find_duplicates(&body.source).await)
 }
 
 async fn api_add_tasks(
@@ -216,6 +230,24 @@ async fn api_update_settings(
         Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_check_updates(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    let settings = mgr.get_settings().await;
+    match pikrush_core::updater::check_for_updates(
+        &mgr.http_client(),
+        &settings,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+    {
+        Ok(info) => (StatusCode::OK, Json(serde_json::json!(info))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),

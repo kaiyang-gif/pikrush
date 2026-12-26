@@ -1,18 +1,38 @@
 import React, { useEffect, useState } from "react";
-import { FolderOpen, Gauge, Globe, HardDrive, Magnet, Save } from "lucide-react";
-import { api, isTauriRuntime } from "../api";
-import type { EngineSettings } from "../types";
+import {
+  Download,
+  FolderOpen,
+  Gauge,
+  Globe,
+  HardDrive,
+  Magnet,
+  RefreshCw,
+  Save,
+  Sparkles,
+} from "lucide-react";
+import { api, formatBytes, formatSpeed, isTauriRuntime } from "../api";
+import type { EngineSettings, UpdateCheckResult, UpdateProgressEvent } from "../types";
 
 interface SettingsViewProps {
   settings: EngineSettings | null;
   onSaved: (next: EngineSettings) => void;
   onError: (msg: string) => void;
+  updateInfo: UpdateCheckResult | null;
+  updateProgress: UpdateProgressEvent | null;
+  checkingUpdate: boolean;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onSaved,
   onError,
+  updateInfo,
+  updateProgress,
+  checkingUpdate,
+  onCheckUpdates,
+  onInstallUpdate,
 }) => {
   const [form, setForm] = useState<EngineSettings | null>(settings);
   const [saving, setSaving] = useState(false);
@@ -46,8 +66,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handlePickDir = async () => {
-    const dir = await api.pickDirectory(form.download_dir);
+    const dir = await api.pickDirectory(form.download_dir, "选择下载保存目录");
     if (dir) setForm({ ...form, download_dir: dir });
+  };
+
+  const handlePickCacheDir = async () => {
+    const dir = await api.pickDirectory(
+      form.cache_dir || form.download_dir,
+      "选择临时下载缓存目录"
+    );
+    if (dir) setForm({ ...form, cache_dir: dir });
   };
 
   return (
@@ -56,7 +84,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <section className="settings-card">
           <h3>
             <HardDrive size={17} color="var(--accent)" />
-            <span>存储与队列调度</span>
+            <span>存储、临时缓存与写入加速</span>
           </h3>
 
           <div className="field-group">
@@ -76,6 +104,86 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span>选择</span>
                 </button>
               )}
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-cache-dir">
+              <span>临时缓存目录（.pikrush.part / 视频分片缓存，可选）</span>
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                留空则存在下载目录；可指向高速 SSD 分区，下完后自动跨盘移入下载目录
+              </span>
+            </label>
+            <div className="input-row">
+              <input
+                id="set-cache-dir"
+                className="text-input mono"
+                value={form.cache_dir || ""}
+                placeholder="留空默认保存在下载目录（支持断点续传）"
+                onChange={(e) => setForm({ ...form, cache_dir: e.target.value })}
+              />
+              {form.cache_dir && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => setForm({ ...form, cache_dir: "" })}
+                >
+                  <span>恢复默认</span>
+                </button>
+              )}
+              {isTauriRuntime() && (
+                <button type="button" className="ghost-btn" onClick={handlePickCacheDir}>
+                  <FolderOpen size={15} />
+                  <span>选择</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="two-col">
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-disk-cache-mb">
+                <span>内存写入缓存（平衡下载速度与磁盘 I/O）</span>
+                <span className="mono">{form.disk_cache_mb || 64} MB</span>
+              </label>
+              <select
+                id="set-disk-cache-mb"
+                className="text-input"
+                value={form.disk_cache_mb || 64}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    disk_cache_mb: Number(e.target.value) || 64,
+                  })
+                }
+              >
+                <option value={16}>16 MB（低内存占用）</option>
+                <option value={32}>32 MB（均衡模式）</option>
+                <option value={64}>64 MB（推荐 · 满速合并大块写入）</option>
+                <option value={128}>128 MB（千兆宽带 / 机械硬盘防卡顿）</option>
+                <option value={256}>256 MB（极速大缓存 · 最大化吞吐）</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-http-threads">
+                <span>默认 HTTP 分片并发线程（含动态分片窃取）</span>
+                <span className="mono">{form.http_threads} 线程</span>
+              </label>
+              <input
+                id="set-http-threads"
+                className="text-input mono"
+                type="number"
+                min={1}
+                max={64}
+                value={form.http_threads}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    http_threads: Math.max(1, Math.min(64, Number(e.target.value) || 16)),
+                  })
+                }
+              />
             </div>
           </div>
 
@@ -102,46 +210,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div className="field-group">
-              <label className="field-label" htmlFor="set-http-threads">
-                <span>默认 HTTP 分片并发线程（1 - 64）</span>
-                <span className="mono">{form.http_threads}</span>
+              <label className="field-label" htmlFor="set-max-retries">
+                <span>网络中断自动重试次数</span>
+                <span className="mono">{form.max_retries} 次</span>
               </label>
               <input
-                id="set-http-threads"
+                id="set-max-retries"
                 className="text-input mono"
                 type="number"
-                min={1}
-                max={64}
-                value={form.http_threads}
+                min={0}
+                max={20}
+                value={form.max_retries}
                 onChange={(e) =>
                   setForm({
                     ...form,
-                    http_threads: Math.max(1, Math.min(64, Number(e.target.value) || 16)),
+                    max_retries: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
                   })
                 }
               />
             </div>
-          </div>
-
-          <div className="field-group">
-            <label className="field-label" htmlFor="set-max-retries">
-              <span>网络中断自动重试次数</span>
-              <span className="mono">{form.max_retries} 次</span>
-            </label>
-            <input
-              id="set-max-retries"
-              className="text-input mono"
-              type="number"
-              min={0}
-              max={20}
-              value={form.max_retries}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  max_retries: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
-                })
-              }
-            />
           </div>
         </section>
 
@@ -399,8 +486,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="setting-row">
             <div className="setting-desc">
-              <strong>自动监听剪贴板磁力链 / 种子链接</strong>
-              <span>复制 magnet:?、40 位 InfoHash、.torrent 或迅雷 thunder:// 链接时自动捕获</span>
+              <strong>200ms 极速监听剪贴板下载链接 / 磁力链</strong>
+              <span>复制直链（.exe/.zip/.mp4/驱动/GitHub 发行版）、magnet:?、40 位 InfoHash、.torrent 或迅雷链时毫秒级捕获</span>
             </div>
             <label className="switch">
               <input
@@ -447,6 +534,111 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
               <span className="switch-slider" />
             </label>
+          </div>
+        </section>
+
+        <section className="settings-card">
+          <h3>
+            <Sparkles size={17} color="var(--accent)" />
+            <span>在线热更新与版本管理（当前 v0.6.0）</span>
+          </h3>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>启动时自动检查 GitHub Releases 新版本</strong>
+              <span>发现新版本后在顶部提示，支持应用内多线程高速下载并一键覆盖升级</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.auto_check_updates !== false}
+                onChange={(e) =>
+                  setForm({ ...form, auto_check_updates: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="set-update-repo">
+              <span>在线更新源仓库（GitHub owner/repo）</span>
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                如已配置 Cloudflare Worker，检查与拉取更新包会自动走加速线路
+              </span>
+            </label>
+            <input
+              id="set-update-repo"
+              className="text-input mono"
+              type="text"
+              placeholder="kaiyang-gif/pikrush"
+              value={form.update_repo || "kaiyang-gif/pikrush"}
+              onChange={(e) => setForm({ ...form, update_repo: e.target.value })}
+            />
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+              padding: "10px 12px",
+              borderRadius: 10,
+              background: "var(--bg-app)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+              {updateProgress ? (
+                <span style={{ color: "var(--accent-bright)" }}>
+                  {updateProgress.message}
+                  {updateProgress.speed_bps > 0
+                    ? ` · ${formatSpeed(updateProgress.speed_bps)}`
+                    : ""}
+                </span>
+              ) : updateInfo ? (
+                updateInfo.has_update ? (
+                  <span>
+                    发现新版本{" "}
+                    <strong style={{ color: "var(--accent-bright)" }}>
+                      v{updateInfo.latest_version}
+                    </strong>
+                    {updateInfo.asset_size > 0
+                      ? `（${formatBytes(updateInfo.asset_size)}）`
+                      : ""}
+                  </span>
+                ) : (
+                  <span>当前已是最新版本（v{updateInfo.current_version}）</span>
+                )
+              ) : (
+                <span>点击右侧按钮检查在线最新版本</span>
+              )}
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={checkingUpdate || Boolean(updateProgress && updateProgress.stage === "downloading")}
+                onClick={onCheckUpdates}
+              >
+                <RefreshCw size={14} />
+                <span>{checkingUpdate ? "检查中..." : "检查更新"}</span>
+              </button>
+              {updateInfo?.has_update && updateInfo.download_url && isTauriRuntime() && (
+                <button
+                  type="button"
+                  className="primary-btn"
+                  disabled={Boolean(updateProgress && updateProgress.stage === "downloading")}
+                  onClick={onInstallUpdate}
+                >
+                  <Download size={14} />
+                  <span>立即在线升级</span>
+                </button>
+              )}
+            </div>
           </div>
         </section>
 

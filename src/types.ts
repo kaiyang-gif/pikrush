@@ -32,6 +32,7 @@ export interface DownloadTask {
   source: string;
   save_dir: string;
   file_path: string | null;
+  temp_path?: string | null;
   status: TaskStatus;
   total_bytes: number;
   downloaded_bytes: number;
@@ -57,6 +58,8 @@ export interface DownloadTask {
 
 export interface EngineSettings {
   download_dir: string;
+  cache_dir: string;
+  disk_cache_mb: number;
   max_concurrent_downloads: number;
   http_threads: number;
   max_download_speed_bps: number;
@@ -77,6 +80,49 @@ export interface EngineSettings {
   cf_worker_token: string;
   cf_worker_mode: "off" | "domains" | "all";
   cf_worker_domains: string;
+  auto_check_updates: boolean;
+  update_repo: string;
+}
+
+export type DuplicatePolicy = "overwrite" | "skip" | "rename" | "resume_existing";
+
+export interface DuplicateTaskMatch {
+  input_source: string;
+  normalized_source: string;
+  existing_task_id: string;
+  existing_name: string;
+  existing_status: TaskStatus;
+  existing_progress: number;
+  existing_total_bytes: number;
+  existing_downloaded_bytes: number;
+  existing_file_path: string | null;
+}
+
+export interface DuplicatePromptPayload {
+  request: AddTaskRequest;
+  duplicates: DuplicateTaskMatch[];
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  asset_name: string | null;
+  download_url: string | null;
+  asset_size: number;
+  published_at: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: "downloading" | "launching" | "error";
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress: number;
+  speed_bps: number;
+  message: string;
 }
 
 export interface GlobalStats {
@@ -105,6 +151,9 @@ export interface AddTaskRequest {
   file_name?: string;
   threads?: number;
   start_immediately?: boolean;
+  headers?: Record<string, string>;
+  audio_url?: string;
+  duplicate_policy?: DuplicatePolicy;
 }
 
 export interface AddTorrentBytesRequest {

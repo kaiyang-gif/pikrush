@@ -6,12 +6,14 @@ pub mod manager;
 pub mod model;
 pub mod ratelimit;
 pub mod storage;
+pub mod updater;
 
 pub use manager::{classify_source, extract_clipboard_download_links, DownloadManager};
 pub use model::{
-    AddTaskRequest, AddTorrentBytesRequest, DownloadTask, EngineSettings, EngineSnapshot,
-    GlobalStats, SegmentState, TaskKind, TaskStatus, TorrentFileInfo, TorrentPreviewRequest,
-    TorrentPreviewResponse, UpdateTorrentFilesRequest,
+    AddTaskRequest, AddTorrentBytesRequest, DownloadTask, DuplicatePolicy, DuplicateTaskMatch,
+    EngineSettings, EngineSnapshot, GlobalStats, SegmentState, TaskKind, TaskStatus,
+    TorrentFileInfo, TorrentPreviewRequest, TorrentPreviewResponse, UpdateCheckResult,
+    UpdateProgressEvent, UpdateTorrentFilesRequest,
 };
 
 #[cfg(test)]
@@ -142,6 +144,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                duplicate_policy: None,
             })
             .await
             .unwrap();
@@ -165,7 +168,7 @@ mod tests {
 
         let task = final_task.expect("download did not complete in time");
         assert!(task.supports_range);
-        assert_eq!(task.segments.len(), 8);
+        assert!(task.segments.len() >= 8);
         assert_eq!(task.total_bytes, payload_len as u64);
         assert_eq!(task.downloaded_bytes, payload_len as u64);
         assert_eq!(task.name, "test-video-4mb.bin");
@@ -269,9 +272,12 @@ mod tests {
             abcdef0123456789abcdef0123456789abcdef01
             https://example.org/releases/debian.iso.torrent
             thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2ZpbGUubWt2Wlo=
+            https://www.nvidia.cn/content/DriverDownloads/confirmation.php?url=/Windows/621.47/621.47-whql.exe&lang=cn
+            https://github.com/kaiyang-gif/pikrush/releases/download/v0.6.0/PikRush_0.6.0_x64-setup.exe
+            https://cdn.example.com/archive/game-pack.7z
         "#;
         let links = extract_clipboard_download_links(sample);
-        assert_eq!(links.len(), 4);
+        assert_eq!(links.len(), 7);
         assert!(links[0].starts_with("magnet:?xt=urn:btih:0123456789"));
         assert_eq!(
             links[1],
@@ -279,9 +285,13 @@ mod tests {
         );
         assert_eq!(links[2], "https://example.org/releases/debian.iso.torrent");
         assert!(links[3].starts_with("thunder://"));
+        assert!(links[4].contains("confirmation.php"));
+        assert!(links[5].ends_with("-setup.exe"));
+        assert!(links[6].ends_with("game-pack.7z"));
 
         // Plain webpage URLs should not trigger false popups
         assert!(extract_clipboard_download_links("https://github.com/tauri-apps/tauri").is_empty());
+        assert!(extract_clipboard_download_links("https://www.bilibili.com/video/BV1xx411c7mD").is_empty());
     }
 
     #[tokio::test]
@@ -344,6 +354,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: Some(headers),
                 audio_url: None,
+                duplicate_policy: None,
             })
             .await
             .unwrap();
@@ -559,6 +570,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                duplicate_policy: None,
             })
             .await
             .unwrap();
@@ -594,6 +606,654 @@ mod tests {
         );
         let saved = tokio::fs::read(done.file_path.unwrap()).await.unwrap();
         assert_eq!(saved, payload);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_nvidia_unwrap_anti_403_recovery_and_updater_semver() {
+        use crate::http_engine::{normalize_special_download_url, nvidia_mirror_fallback};
+        use crate::updater::is_newer_version;
+        use std::collections::HashMap;
+
+        // 1. NVIDIA confirmation.php unwrapper & regional mirror fallback
+        let wrapped = "https://www.nvidia.cn/content/DriverDownloads/confirmation.php?url=/Windows/621.47/621.47-desktop-win10-win11-64bit-international-nsd-dch-whql.exe&lang=cn&type=geforce";
+        let unwrapped = normalize_special_download_url(wrapped);
+        assert_eq!(
+            unwrapped,
+            "https://cn.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-nsd-dch-whql.exe"
+        );
+        assert_eq!(
+            nvidia_mirror_fallback(&unwrapped).as_deref(),
+            Some("https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-nsd-dch-whql.exe")
+        );
+
+        // 2. Updater semver logic
+        assert!(is_newer_version("0.6.0", "v0.6.1"));
+        assert!(is_newer_version("0.6.0", "1.0.0"));
+        assert!(!is_newer_version("0.6.0", "v0.6.0"));
+        assert!(!is_newer_version("0.6.0", "0.5.9"));
+
+        // 3. Anti-403 header-strip recovery + CF Worker 403 auto-bypass
+        let payload: Vec<u8> = (0..512 * 1024).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
+        let data_state = Arc::new(payload.clone());
+
+        // Strict origin returns 403 whenever cross-origin Cookie or Origin header is present!
+        let origin_app = Router::new()
+            .route(
+                "/driver.exe",
+                get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
+                    if headers.contains_key(header::COOKIE) || headers.contains_key(header::ORIGIN) {
+                        return (StatusCode::FORBIDDEN, HeaderMap::new(), Body::from("403 WAF"));
+                    }
+                    let total = data.len();
+                    if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(spec) = rv.strip_prefix("bytes=") {
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let end: usize = parts
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            let slice = data[start..=end].to_vec();
+                            let mut rh = HeaderMap::new();
+                            rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                            rh.insert(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                            );
+                            rh.insert(
+                                header::CONTENT_LENGTH,
+                                slice.len().to_string().parse().unwrap(),
+                            );
+                            return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
+                        }
+                    }
+                    let mut rh = HeaderMap::new();
+                    rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                    rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                    (StatusCode::OK, rh, Body::from((*data).clone()))
+                }),
+            )
+            .with_state(data_state);
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(origin_listener, origin_app).await.unwrap();
+        });
+
+        // Broken CF Worker returning 403 to verify auto-bypass!
+        let bad_worker_app = Router::new().route(
+            "/",
+            get(|| async { (StatusCode::FORBIDDEN, "worker 403") }),
+        );
+        let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_addr = worker_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(worker_listener, bad_worker_app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = tmp.path().join("dl").to_string_lossy().to_string();
+        settings.cf_worker_url = format!("http://{worker_addr}");
+        settings.cf_worker_mode = "domains".to_string();
+        settings.cf_worker_domains = "127.0.0.1".to_string();
+        mgr.update_settings(settings).await.unwrap();
+
+        let mut toxic_headers = HashMap::new();
+        toxic_headers.insert("Cookie".to_string(), "akamai_abck=bad_cross_origin".to_string());
+        toxic_headers.insert("Origin".to_string(), "https://www.nvidia.cn".to_string());
+
+        let created = mgr
+            .add_tasks(AddTaskRequest {
+                source: format!("http://{origin_addr}/driver.exe"),
+                save_dir: None,
+                file_name: None,
+                threads: Some(4),
+                start_immediately: Some(true),
+                headers: Some(toxic_headers),
+                audio_url: None,
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        let task_id = created[0].id.clone();
+
+        let mut done = None;
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == task_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                done = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("Anti-403 recovery failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        let task = done.expect("download should auto-recover from CF 403 and toxic Cookie/Origin");
+        let saved = tokio::fs::read(task.file_path.unwrap()).await.unwrap();
+        assert_eq!(saved, payload);
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_work_stealing_and_custom_cache_dir_resume() {
+        use bytes::Bytes;
+        use futures_util::stream;
+
+        let payload_len = 6 * 1024 * 1024; // 6 MiB -> 1.5 MiB per initial segment on 4 threads
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+            .collect();
+        let state = Arc::new(payload.clone());
+
+        let app = Router::new()
+            .route(
+                "/steal.bin",
+                get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
+                    let total = data.len();
+                    if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(spec) = rv.strip_prefix("bytes=") {
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let end: usize = parts
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            let slice = data[start..=end].to_vec();
+                            let mut rh = HeaderMap::new();
+                            rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                            rh.insert(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                            );
+                            rh.insert(
+                                header::CONTENT_LENGTH,
+                                slice.len().to_string().parse().unwrap(),
+                            );
+                            // Throttle ONLY segment 0 (start == 0 and len > 1) so other 3 workers finish early and steal!
+                            if start == 0 && slice.len() > 1 {
+                                let slow_stream = stream::unfold((slice, 0usize), |(buf, pos)| async move {
+                                    if pos >= buf.len() {
+                                        return None;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    let next = (pos + 64 * 1024).min(buf.len());
+                                    let chunk = Bytes::copy_from_slice(&buf[pos..next]);
+                                    Some((Ok::<Bytes, std::io::Error>(chunk), (buf, next)))
+                                });
+                                return (
+                                    StatusCode::PARTIAL_CONTENT,
+                                    rh,
+                                    Body::from_stream(slow_stream),
+                                );
+                            }
+                            return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
+                        }
+                    }
+                    let mut rh = HeaderMap::new();
+                    rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                    rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                    (StatusCode::OK, rh, Body::from((*data).clone()))
+                }),
+            )
+            .route(
+                "/resumable.bin",
+                get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
+                    let total = data.len();
+                    if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(spec) = rv.strip_prefix("bytes=") {
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let end: usize = parts
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            let slice = data[start..=end].to_vec();
+                            let mut rh = HeaderMap::new();
+                            rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                            rh.insert(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                            );
+                            rh.insert(
+                                header::CONTENT_LENGTH,
+                                slice.len().to_string().parse().unwrap(),
+                            );
+                            if slice.len() > 1 {
+                                let paced = stream::unfold((slice, 0usize), |(buf, pos)| async move {
+                                    if pos >= buf.len() {
+                                        return None;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(12)).await;
+                                    let next = (pos + 64 * 1024).min(buf.len());
+                                    let chunk = Bytes::copy_from_slice(&buf[pos..next]);
+                                    Some((Ok::<Bytes, std::io::Error>(chunk), (buf, next)))
+                                });
+                                return (StatusCode::PARTIAL_CONTENT, rh, Body::from_stream(paced));
+                            }
+                            return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
+                        }
+                    }
+                    let mut rh = HeaderMap::new();
+                    rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                    rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                    (StatusCode::OK, rh, Body::from((*data).clone()))
+                }),
+            )
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let dl_dir = tmp.path().join("final_downloads");
+        let cache_dir = tmp.path().join("custom_ssd_cache");
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = dl_dir.to_string_lossy().to_string();
+        settings.cache_dir = cache_dir.to_string_lossy().to_string();
+        settings.disk_cache_mb = 32;
+        settings.http_threads = 4;
+        mgr.update_settings(settings).await.unwrap();
+
+        // Part A: Dynamic Work Stealing splits slow segment #0 across finished workers & moves from cache_dir -> dl_dir
+        let created = mgr
+            .add_tasks(AddTaskRequest {
+                source: format!("http://{addr}/steal.bin"),
+                save_dir: None,
+                file_name: None,
+                threads: Some(4),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        let steal_id = created[0].id.clone();
+
+        let mut steal_done = None;
+        for _ in 0..150 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == steal_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                steal_done = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("work stealing task failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let steal_task = steal_done.expect("work stealing task did not complete");
+        assert!(
+            steal_task.segments.len() > 4,
+            "expected dynamic work stealing to split slow segment 0 (> 4 segments, got {})",
+            steal_task.segments.len()
+        );
+        assert!(steal_task.temp_path.is_none());
+        let final_path = std::path::PathBuf::from(steal_task.file_path.unwrap());
+        assert!(final_path.starts_with(&dl_dir));
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), payload);
+
+        // Part B: Mid-flight Pause -> verify .pikrush.part lives in custom cache_dir -> Resume -> byte-exact completion
+        let created2 = mgr
+            .add_tasks(AddTaskRequest {
+                source: format!("http://{addr}/resumable.bin"),
+                save_dir: None,
+                file_name: None,
+                threads: Some(4),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        let resume_id = created2[0].id.clone();
+
+        // Wait until some bytes have been downloaded into custom cache_dir, then pause
+        let mut saw_progress = false;
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == resume_id)
+                .unwrap();
+            if t.status == TaskStatus::Downloading && t.downloaded_bytes >= 256 * 1024 {
+                saw_progress = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(saw_progress, "resumable task should make progress before pause");
+
+        mgr.pause_task(&resume_id).await.unwrap();
+        let mut paused_task = None;
+        for _ in 0..80 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == resume_id)
+                .unwrap();
+            if t.status == TaskStatus::Paused && t.downloaded_bytes > 0 && t.temp_path.is_some() {
+                paused_task = Some(t);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let pt = paused_task.expect("task should enter paused state with saved temp_path");
+        let part_in_cache = std::path::PathBuf::from(pt.temp_path.as_ref().unwrap());
+        assert!(
+            part_in_cache.starts_with(&cache_dir),
+            "temp .pikrush.part must reside in custom cache_dir"
+        );
+        assert!(part_in_cache.exists(), "temp .pikrush.part must exist while paused");
+        assert!(
+            !dl_dir.join("resumable.bin.pikrush.part").exists(),
+            "save_dir must not hold .pikrush.part when cache_dir is configured"
+        );
+
+        // Resume from exact byte checkpoint and verify byte-for-byte integrity!
+        mgr.resume_task(&resume_id).await.unwrap();
+        let mut resumed_done = None;
+        for _ in 0..150 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == resume_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                resumed_done = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("resumed task failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let rt = resumed_done.expect("resumed task did not complete");
+        assert!(rt.temp_path.is_none());
+        assert!(!part_in_cache.exists(), "cache file must be moved/cleaned after completion");
+        let resumed_bytes = tokio::fs::read(rt.file_path.unwrap()).await.unwrap();
+        assert_eq!(resumed_bytes, payload, "resumed file must match byte-for-byte");
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_link_detection_and_policies() {
+        use base64::Engine as _;
+        use tokio::sync::RwLock;
+
+        let v1 = vec![0xAAu8; 256 * 1024];
+        let v2 = vec![0x55u8; 256 * 1024];
+        let payload_store = Arc::new(RwLock::new(v1.clone()));
+
+        let app = Router::new()
+            .route(
+                "/pkg.zip",
+                get(|State(store): State<Arc<RwLock<Vec<u8>>>>, headers: HeaderMap| async move {
+                    let data = store.read().await.clone();
+                    let total = data.len();
+                    if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(spec) = rv.strip_prefix("bytes=") {
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let end: usize = parts
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            let slice = data[start..=end].to_vec();
+                            let mut rh = HeaderMap::new();
+                            rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                            rh.insert(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                            );
+                            rh.insert(
+                                header::CONTENT_LENGTH,
+                                slice.len().to_string().parse().unwrap(),
+                            );
+                            return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
+                        }
+                    }
+                    let mut rh = HeaderMap::new();
+                    rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                    rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                    (StatusCode::OK, rh, Body::from(data))
+                }),
+            )
+            .with_state(payload_store.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = dl_dir.to_string_lossy().to_string();
+        mgr.update_settings(settings).await.unwrap();
+
+        let url = format!("http://{addr}/pkg.zip");
+        let first = mgr
+            .add_tasks(AddTaskRequest {
+                source: url.clone(),
+                save_dir: None,
+                file_name: None,
+                threads: Some(2),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        let first_id = first[0].id.clone();
+
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == first_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(tokio::fs::read(dl_dir.join("pkg.zip")).await.unwrap(), v1);
+
+        // 1. Direct & thunder:// duplicate detection
+        let dups = mgr.find_duplicates(&url).await;
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].existing_task_id, first_id);
+        assert_eq!(dups[0].existing_status, TaskStatus::Completed);
+
+        let thunder = format!(
+            "thunder://{}",
+            base64::engine::general_purpose::STANDARD.encode(format!("AA{url}ZZ"))
+        );
+        assert_eq!(mgr.find_duplicates(&thunder).await.len(), 1);
+
+        // 2. Skip policy creates 0 tasks
+        let skipped = mgr
+            .add_tasks(AddTaskRequest {
+                source: url.clone(),
+                save_dir: None,
+                file_name: None,
+                threads: Some(2),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: Some(DuplicatePolicy::Skip),
+            })
+            .await
+            .unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(mgr.list_tasks().await.len(), 1);
+
+        // 3. Overwrite policy removes old task & file and re-downloads updated v2 into pkg.zip
+        *payload_store.write().await = v2.clone();
+        let overwritten = mgr
+            .add_tasks(AddTaskRequest {
+                source: url.clone(),
+                save_dir: None,
+                file_name: None,
+                threads: Some(2),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: Some(DuplicatePolicy::Overwrite),
+            })
+            .await
+            .unwrap();
+        assert_eq!(overwritten.len(), 1);
+        let ow_id = overwritten[0].id.clone();
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == ow_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(mgr.list_tasks().await.len(), 1);
+        assert_eq!(tokio::fs::read(dl_dir.join("pkg.zip")).await.unwrap(), v2);
+
+        // 4. Rename policy saves a separate copy pkg (1).zip
+        let renamed = mgr
+            .add_tasks(AddTaskRequest {
+                source: url.clone(),
+                save_dir: None,
+                file_name: None,
+                threads: Some(2),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: Some(DuplicatePolicy::Rename),
+            })
+            .await
+            .unwrap();
+        let ren_id = renamed[0].id.clone();
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == ren_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(mgr.list_tasks().await.len(), 2);
+        assert!(dl_dir.join("pkg (1).zip").exists());
+
+        // 5. Magnet info_hash duplicate match across bare uppercase 40-char hash
+        let mag_created = mgr
+            .add_tasks(AddTaskRequest {
+                source: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo"
+                    .to_string(),
+                save_dir: None,
+                file_name: None,
+                threads: None,
+                start_immediately: Some(false),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        let mag_dups = mgr
+            .find_duplicates("0123456789ABCDEF0123456789ABCDEF01234567")
+            .await;
+        assert_eq!(mag_dups.len(), 1);
+        assert_eq!(mag_dups[0].existing_task_id, mag_created[0].id);
+
+        // 6. ResumeExisting wakes paused task instead of duplicating
+        let paused_url = format!("http://{addr}/pkg.zip?case=resume");
+        let paused_task = mgr
+            .add_tasks(AddTaskRequest {
+                source: paused_url.clone(),
+                save_dir: None,
+                file_name: Some("paused_resume.zip".to_string()),
+                threads: Some(2),
+                start_immediately: Some(false),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(paused_task[0].status, TaskStatus::Paused);
+        let resumed_list = mgr
+            .add_tasks(AddTaskRequest {
+                source: paused_url,
+                save_dir: None,
+                file_name: None,
+                threads: Some(2),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+                duplicate_policy: Some(DuplicatePolicy::ResumeExisting),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resumed_list.len(), 1);
+        assert_eq!(resumed_list[0].id, paused_task[0].id);
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == paused_task[0].id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(dl_dir.join("paused_resume.zip").exists());
 
         mgr.shutdown().await;
     }

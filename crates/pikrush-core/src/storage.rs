@@ -59,12 +59,13 @@ impl TaskStore {
             "#,
         )?;
 
-        // Safe schema migrations for existing v0.1-v0.3 databases
+        // Safe schema migrations for existing v0.1-v0.5 databases
         let _ = conn.execute(
             "ALTER TABLE tasks ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN audio_url TEXT", []);
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN temp_path TEXT", []);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -110,19 +111,19 @@ impl TaskStore {
         conn.execute(
             r#"
             INSERT INTO tasks (
-                id, kind, name, source, save_dir, file_path, status,
+                id, kind, name, source, save_dir, file_path, temp_path, status,
                 total_bytes, downloaded_bytes, uploaded_bytes, threads,
                 supports_range, segments_json, files_json, info_hash,
                 headers_json, audio_url,
                 retry_count, max_retries, error_message,
                 created_at, updated_at, completed_at
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15,
-                ?16, ?17,
-                ?18, ?19, ?20,
-                ?21, ?22, ?23
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16,
+                ?17, ?18,
+                ?19, ?20, ?21,
+                ?22, ?23, ?24
             )
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
@@ -130,6 +131,7 @@ impl TaskStore {
                 source = excluded.source,
                 save_dir = excluded.save_dir,
                 file_path = excluded.file_path,
+                temp_path = excluded.temp_path,
                 status = excluded.status,
                 total_bytes = excluded.total_bytes,
                 downloaded_bytes = excluded.downloaded_bytes,
@@ -154,6 +156,7 @@ impl TaskStore {
                 task.source,
                 task.save_dir,
                 task.file_path,
+                task.temp_path,
                 status_str,
                 task.total_bytes as i64,
                 task.downloaded_bytes as i64,
@@ -187,7 +190,7 @@ impl TaskStore {
         let mut stmt = conn.prepare(
             r#"
             SELECT
-                id, kind, name, source, save_dir, file_path, status,
+                id, kind, name, source, save_dir, file_path, temp_path, status,
                 total_bytes, downloaded_bytes, uploaded_bytes, threads,
                 supports_range, segments_json, files_json, info_hash,
                 headers_json, audio_url,
@@ -200,10 +203,10 @@ impl TaskStore {
 
         let rows = stmt.query_map([], |row| {
             let kind_str: String = row.get(1)?;
-            let status_str: String = row.get(6)?;
-            let segments_json: String = row.get(12)?;
-            let files_json: String = row.get(13)?;
-            let headers_json: String = row.get(15)?;
+            let status_str: String = row.get(7)?;
+            let segments_json: String = row.get(13)?;
+            let files_json: String = row.get(14)?;
+            let headers_json: String = row.get(16)?;
 
             let kind: TaskKind = serde_json::from_str(&kind_str).unwrap_or(TaskKind::Http);
             let mut status: TaskStatus =
@@ -229,29 +232,30 @@ impl TaskStore {
                 source: row.get(3)?,
                 save_dir: row.get(4)?,
                 file_path: row.get(5)?,
+                temp_path: row.get(6)?,
                 status,
-                total_bytes: row.get::<_, i64>(7)?.max(0) as u64,
-                downloaded_bytes: row.get::<_, i64>(8)?.max(0) as u64,
-                uploaded_bytes: row.get::<_, i64>(9)?.max(0) as u64,
+                total_bytes: row.get::<_, i64>(8)?.max(0) as u64,
+                downloaded_bytes: row.get::<_, i64>(9)?.max(0) as u64,
+                uploaded_bytes: row.get::<_, i64>(10)?.max(0) as u64,
                 download_speed: 0,
                 upload_speed: 0,
                 eta_seconds: None,
                 progress: 0.0,
-                threads: row.get(10)?,
+                threads: row.get(11)?,
                 peers_live: 0,
                 peers_seen: 0,
-                supports_range: row.get::<_, i64>(11)? != 0,
+                supports_range: row.get::<_, i64>(12)? != 0,
                 segments,
                 files,
-                info_hash: row.get(14)?,
+                info_hash: row.get(15)?,
                 headers,
-                audio_url: row.get(16)?,
-                retry_count: row.get(17)?,
-                max_retries: row.get(18)?,
-                error_message: row.get(19)?,
-                created_at: row.get(20)?,
-                updated_at: row.get(21)?,
-                completed_at: row.get(22)?,
+                audio_url: row.get(17)?,
+                retry_count: row.get(18)?,
+                max_retries: row.get(19)?,
+                error_message: row.get(20)?,
+                created_at: row.get(21)?,
+                updated_at: row.get(22)?,
+                completed_at: row.get(23)?,
             };
             task.recompute_progress();
             Ok(task)

@@ -1,13 +1,14 @@
 use crate::aria2_engine::BtBackend;
 use crate::hls_engine::{run_hls_download, try_ffmpeg_merge_av};
 use crate::http_engine::{
-    build_http_client, build_segments, ensure_unique_file_path, part_path_for, probe_http_target,
-    resolve_accelerated_url, run_http_download, sanitize_filename, HttpRunOutcome,
-    LiveSegmentProgress,
+    build_http_client, build_segments, ensure_unique_file_path_avoiding, finalize_temp_file,
+    normalize_special_download_url, part_path_for, probe_http_target, resolve_accelerated_url,
+    resolve_part_path, run_http_download, sanitize_filename, HttpRunOutcome, LiveSegmentProgress,
 };
 use crate::model::{
-    now_ms, AddTaskRequest, AddTorrentBytesRequest, DownloadTask, EngineSettings, EngineSnapshot,
-    GlobalStats, TaskKind, TaskStatus, TorrentPreviewRequest, TorrentPreviewResponse,
+    now_ms, AddTaskRequest, AddTorrentBytesRequest, DownloadTask, DuplicatePolicy,
+    DuplicateTaskMatch, EngineSettings, EngineSnapshot, GlobalStats, TaskKind, TaskStatus,
+    TorrentPreviewRequest, TorrentPreviewResponse,
 };
 use crate::ratelimit::RateLimiter;
 use crate::storage::TaskStore;
@@ -16,7 +17,7 @@ use base64::Engine as _;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, RwLock};
@@ -24,8 +25,18 @@ use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
 
+struct ExitSignal(watch::Sender<bool>);
+
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 struct ActiveHttpRuntime {
+    run_id: u64,
     cancel_tx: watch::Sender<bool>,
+    exited_rx: watch::Receiver<bool>,
     progress: Arc<LiveSegmentProgress>,
     last_bytes: u64,
     last_tick: Instant,
@@ -37,6 +48,7 @@ pub struct DownloadManager {
     settings: RwLock<EngineSettings>,
     tasks: RwLock<HashMap<String, DownloadTask>>,
     http_runtimes: RwLock<HashMap<String, ActiveHttpRuntime>>,
+    next_run_id: AtomicU64,
     http_client: Client,
     rate_limiter: Arc<RateLimiter>,
     bt_engine: Arc<BtBackend>,
@@ -58,6 +70,9 @@ impl DownloadManager {
         let store = Arc::new(TaskStore::open(&db_path)?);
         let settings = store.load_settings()?;
         tokio::fs::create_dir_all(&settings.download_dir).await.ok();
+        if !settings.cache_dir.trim().is_empty() {
+            tokio::fs::create_dir_all(settings.cache_dir.trim()).await.ok();
+        }
 
         let http_client = build_http_client(&settings.user_agent)?;
         let rate_limiter = Arc::new(RateLimiter::new(settings.max_download_speed_bps));
@@ -83,6 +98,7 @@ impl DownloadManager {
             settings: RwLock::new(settings),
             tasks: RwLock::new(task_map),
             http_runtimes: RwLock::new(HashMap::new()),
+            next_run_id: AtomicU64::new(1),
             http_client,
             rate_limiter,
             bt_engine,
@@ -98,6 +114,10 @@ impl DownloadManager {
         &self.data_dir
     }
 
+    pub fn http_client(&self) -> Client {
+        self.http_client.clone()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<EngineSnapshot> {
         self.events_tx.subscribe()
     }
@@ -110,15 +130,20 @@ impl DownloadManager {
         next.http_threads = next.http_threads.clamp(1, 64);
         next.max_concurrent_downloads = next.max_concurrent_downloads.clamp(1, 32);
         next.max_retries = next.max_retries.min(20);
+        next.disk_cache_mb = next.disk_cache_mb.clamp(8, 512);
         if next.download_dir.trim().is_empty() {
             next.download_dir = EngineSettings::default().download_dir;
         }
+        next.cache_dir = next.cache_dir.trim().to_string();
         next.cf_worker_url = next.cf_worker_url.trim().trim_end_matches('/').to_string();
         next.cf_worker_token = next.cf_worker_token.trim().to_string();
         if !matches!(next.cf_worker_mode.as_str(), "off" | "domains" | "all") {
             next.cf_worker_mode = "domains".to_string();
         }
         tokio::fs::create_dir_all(&next.download_dir).await.ok();
+        if !next.cache_dir.is_empty() {
+            tokio::fs::create_dir_all(&next.cache_dir).await.ok();
+        }
 
         self.store.save_settings(&next)?;
         self.rate_limiter.set_limit(next.max_download_speed_bps);
@@ -191,6 +216,69 @@ impl DownloadManager {
         }
     }
 
+    pub async fn find_duplicates(&self, raw_source: &str) -> Vec<DuplicateTaskMatch> {
+        let lines: Vec<String> = raw_source
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return Vec::new();
+        }
+
+        let map = self.tasks.read().await;
+        let mut matches = Vec::new();
+        let mut seen_task_ids = std::collections::HashSet::new();
+
+        for raw_line in lines {
+            let Ok((_, normalized_source, _)) = classify_source(&raw_line) else {
+                continue;
+            };
+            let info_hash = extract_magnet_info_hash(&normalized_source)
+                .or_else(|| extract_magnet_info_hash(&raw_line));
+            let key = canonical_source_key(&normalized_source);
+
+            let best = map
+                .values()
+                .filter(|t| task_matches_source(t, &key, info_hash.as_deref()))
+                .max_by_key(|t| t.updated_at);
+
+            if let Some(existing) = best {
+                if seen_task_ids.insert(existing.id.clone()) {
+                    matches.push(DuplicateTaskMatch {
+                        input_source: raw_line,
+                        normalized_source,
+                        existing_task_id: existing.id.clone(),
+                        existing_name: existing.name.clone(),
+                        existing_status: existing.status,
+                        existing_progress: existing.progress,
+                        existing_total_bytes: existing.total_bytes,
+                        existing_downloaded_bytes: existing.downloaded_bytes,
+                        existing_file_path: existing.file_path.clone(),
+                    });
+                }
+            }
+        }
+
+        matches
+    }
+
+    async fn find_matching_task_ids(
+        &self,
+        normalized_source: &str,
+        info_hash: Option<&str>,
+    ) -> Vec<DownloadTask> {
+        let key = canonical_source_key(normalized_source);
+        let map = self.tasks.read().await;
+        let mut matched: Vec<DownloadTask> = map
+            .values()
+            .filter(|t| task_matches_source(t, &key, info_hash))
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        matched
+    }
+
     pub async fn add_tasks(self: &Arc<Self>, req: AddTaskRequest) -> Result<Vec<DownloadTask>> {
         let lines: Vec<String> = req
             .source
@@ -215,11 +303,43 @@ impl DownloadManager {
             .unwrap_or(settings.http_threads)
             .clamp(1, 64);
         let start_immediately = req.start_immediately.unwrap_or(true);
+        let duplicate_policy = req.duplicate_policy.unwrap_or(DuplicatePolicy::Rename);
         let multiple = lines.len() > 1;
 
         let mut created = Vec::new();
         for raw_line in lines {
             let (kind, normalized_source, initial_name) = classify_source(&raw_line)?;
+            let info_hash = extract_magnet_info_hash(&normalized_source)
+                .or_else(|| extract_magnet_info_hash(&raw_line));
+
+            let existing_matches = self
+                .find_matching_task_ids(&normalized_source, info_hash.as_deref())
+                .await;
+            if let Some(primary) = existing_matches.first() {
+                match duplicate_policy {
+                    DuplicatePolicy::Skip => {
+                        info!(source = %normalized_source, existing_id = %primary.id, "Skipping duplicate download link");
+                        continue;
+                    }
+                    DuplicatePolicy::ResumeExisting => {
+                        if matches!(primary.status, TaskStatus::Paused | TaskStatus::Error) {
+                            let _ = self.resume_task(&primary.id).await;
+                        }
+                        if let Some(refreshed) = self.tasks.read().await.get(&primary.id).cloned() {
+                            created.push(refreshed);
+                        }
+                        continue;
+                    }
+                    DuplicatePolicy::Overwrite => {
+                        for old in &existing_matches {
+                            info!(existing_id = %old.id, "Overwriting existing duplicate download task");
+                            let _ = self.delete_task(&old.id, true).await;
+                        }
+                    }
+                    DuplicatePolicy::Rename => {}
+                }
+            }
+
             let name = if !multiple {
                 req.file_name
                     .as_deref()
@@ -245,6 +365,7 @@ impl DownloadManager {
                 source: normalized_source,
                 save_dir: save_dir.clone(),
                 file_path: None,
+                temp_path: None,
                 status: if start_immediately {
                     TaskStatus::Queued
                 } else {
@@ -263,7 +384,7 @@ impl DownloadManager {
                 supports_range: false,
                 segments: Vec::new(),
                 files: Vec::new(),
-                info_hash: extract_magnet_info_hash(&raw_line),
+                info_hash,
                 headers,
                 audio_url,
                 retry_count: 0,
@@ -343,6 +464,7 @@ impl DownloadManager {
             source: stored_torrent.to_string_lossy().to_string(),
             save_dir: save_dir.clone(),
             file_path: Some(save_dir.clone()),
+            temp_path: None,
             status: if start_immediately {
                 if snap.finished {
                     TaskStatus::Completed
@@ -416,6 +538,30 @@ impl DownloadManager {
         Ok(updated)
     }
 
+    async fn wait_and_cancel_existing_runtime(&self, id: &str) {
+        let exited_opt = {
+            let rts = self.http_runtimes.read().await;
+            if let Some(rt) = rts.get(id) {
+                let _ = rt.cancel_tx.send(true);
+                Some(rt.exited_rx.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(mut rx) = exited_opt {
+            if !*rx.borrow() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
     pub async fn pause_task(self: &Arc<Self>, id: &str) -> Result<()> {
         let kind = {
             let map = self.tasks.read().await;
@@ -427,9 +573,7 @@ impl DownloadManager {
 
         match kind {
             TaskKind::Http | TaskKind::Hls => {
-                if let Some(rt) = self.http_runtimes.read().await.get(id) {
-                    let _ = rt.cancel_tx.send(true);
-                }
+                self.wait_and_cancel_existing_runtime(id).await;
             }
             TaskKind::Torrent => {
                 let _ = self.bt_engine.pause(id).await;
@@ -501,10 +645,10 @@ impl DownloadManager {
     }
 
     pub async fn delete_task(self: &Arc<Self>, id: &str, delete_files: bool) -> Result<()> {
+        // Wait for active HTTP/HLS workers to flush & close file handles first (prevents Windows lock errors on overwrite/delete)
+        self.wait_and_cancel_existing_runtime(id).await;
         let removed = self.tasks.write().await.remove(id);
-        if let Some(rt) = self.http_runtimes.write().await.remove(id) {
-            let _ = rt.cancel_tx.send(true);
-        }
+        self.http_runtimes.write().await.remove(id);
 
         if let Some(task) = removed {
             match task.kind {
@@ -516,6 +660,9 @@ impl DownloadManager {
                     }
                 }
                 TaskKind::Http | TaskKind::Hls => {
+                    if let Some(ref tp) = task.temp_path {
+                        let _ = tokio::fs::remove_file(tp).await;
+                    }
                     if let Some(ref fp) = task.file_path {
                         let path = PathBuf::from(fp);
                         let part = part_path_for(&path);
@@ -631,7 +778,17 @@ impl DownloadManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             let task_id = task.id.clone();
+            mgr.wait_and_cancel_existing_runtime(&task_id).await;
+
+            let task = match mgr.tasks.read().await.get(&task_id).cloned() {
+                Some(t) if !matches!(t.status, TaskStatus::Paused | TaskStatus::Completed) => t,
+                _ => return,
+            };
+
+            let run_id = mgr.next_run_id.fetch_add(1, Ordering::Relaxed);
             let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (exited_tx, exited_rx) = watch::channel(false);
+            let _exit_signal = ExitSignal(exited_tx);
             let progress = Arc::new(LiveSegmentProgress::new(Vec::new(), 0));
 
             {
@@ -639,7 +796,9 @@ impl DownloadManager {
                 rts.insert(
                     task_id.clone(),
                     ActiveHttpRuntime {
+                        run_id,
                         cancel_tx,
+                        exited_rx,
                         progress: progress.clone(),
                         last_bytes: 0,
                         last_tick: Instant::now(),
@@ -651,11 +810,22 @@ impl DownloadManager {
             {
                 let mut map = mgr.tasks.write().await;
                 if let Some(t) = map.get_mut(&task_id) {
+                    if t.status == TaskStatus::Paused {
+                        drop(map);
+                        let mut rts = mgr.http_runtimes.write().await;
+                        if rts.get(&task_id).map(|r| r.run_id) == Some(run_id) {
+                            rts.remove(&task_id);
+                        }
+                        return;
+                    }
                     t.status = TaskStatus::Downloading;
                     t.updated_at = now_ms();
                     let _ = mgr.store.upsert_task(t);
                 } else {
-                    mgr.http_runtimes.write().await.remove(&task_id);
+                    let mut rts = mgr.http_runtimes.write().await;
+                    if rts.get(&task_id).map(|r| r.run_id) == Some(run_id) {
+                        rts.remove(&task_id);
+                    }
                     return;
                 }
             }
@@ -677,7 +847,18 @@ impl DownloadManager {
             )
             .await;
 
-            mgr.http_runtimes.write().await.remove(&task_id);
+            let still_owner = {
+                let mut rts = mgr.http_runtimes.write().await;
+                if rts.get(&task_id).map(|r| r.run_id) == Some(run_id) {
+                    rts.remove(&task_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_owner {
+                return;
+            }
 
             match result {
                 Ok(HttpRunOutcome::Completed { file_path, total_bytes }) => {
@@ -740,40 +921,112 @@ impl DownloadManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             let task_id = task.id.clone();
+            // Ensure any previous run for this task has flushed & exited before reading segment checkpoints
+            mgr.wait_and_cancel_existing_runtime(&task_id).await;
+            let task = match mgr.tasks.read().await.get(&task_id).cloned() {
+                Some(t) if !matches!(t.status, TaskStatus::Paused | TaskStatus::Completed) => t,
+                _ => return,
+            };
+
+            let run_id = mgr.next_run_id.fetch_add(1, Ordering::Relaxed);
             let settings_snap = mgr.settings.read().await.clone();
+            let normalized_origin = normalize_special_download_url(&task.source);
             let mut custom_headers = task.headers.clone();
-            let (effective_source, accelerated) =
-                resolve_accelerated_url(&task.source, &mut custom_headers, &settings_snap);
+            let (mut effective_source, mut accelerated) =
+                resolve_accelerated_url(&normalized_origin, &mut custom_headers, &settings_snap);
             if accelerated {
-                info!(task_id = %task_id, origin = %task.source, "Accelerating HTTP download via Cloudflare Worker");
+                info!(task_id = %task_id, origin = %normalized_origin, "Accelerating HTTP download via Cloudflare Worker");
             }
             let audio_url = task.audio_url.clone();
             let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (exited_tx, exited_rx) = watch::channel(false);
+            let _exit_signal = ExitSignal(exited_tx);
 
-            // Probe if we don't yet have target file / segments
-            let (final_url, target_path, total_bytes, supports_range, segments) =
+            // Helper: probe via effective URL, and if Cloudflare Worker returned an error (e.g. origin blocked CF IP with 403),
+            // automatically bypass CF Worker and retry direct so the download never fails unnecessarily!
+            let probe_with_cf_fallback = |client: Client,
+                                          eff_url: String,
+                                          orig_url: String,
+                                          is_accel: bool,
+                                          pref_name: Option<String>,
+                                          eff_hdrs: HashMap<String, String>,
+                                          orig_hdrs: HashMap<String, String>| async move {
+                match probe_http_target(&client, &eff_url, pref_name.as_deref(), &eff_hdrs).await {
+                    Ok(info) => Ok((info, is_accel)),
+                    Err(e) if is_accel => {
+                        warn!(
+                            origin = %orig_url,
+                            err = %e,
+                            "Cloudflare Worker probe failed; automatically bypassing Worker to download direct"
+                        );
+                        let direct =
+                            probe_http_target(&client, &orig_url, pref_name.as_deref(), &orig_hdrs)
+                                .await?;
+                        Ok((direct, false))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+            // Probe if we don't yet have target file / verified resumable part file
+            let (final_url, target_path, part_path, total_bytes, supports_range, segments, working_headers) =
                 if let Some(ref existing_fp) = task.file_path {
                     let fp = PathBuf::from(existing_fp);
-                    if !task.segments.is_empty() && task.total_bytes > 0 && part_path_for(&fp).exists() {
+                    let existing_part = task
+                        .temp_path
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| part_path_for(&fp));
+                    let part_valid = !task.segments.is_empty()
+                        && task.total_bytes > 0
+                        && tokio::fs::metadata(&existing_part)
+                            .await
+                            .map(|m| m.len() == task.total_bytes)
+                            .unwrap_or(false);
+
+                    if part_valid {
+                        info!(
+                            task_id = %task_id,
+                            part = %existing_part.display(),
+                            downloaded = task.downloaded_bytes,
+                            total = task.total_bytes,
+                            "Resuming HTTP download from verified segment checkpoint"
+                        );
                         (
                             effective_source.clone(),
                             fp,
+                            existing_part,
                             task.total_bytes,
                             task.supports_range,
                             task.segments.clone(),
+                            custom_headers.clone(),
                         )
                     } else {
-                        match probe_http_target(
-                            &mgr.http_client,
-                            &effective_source,
-                            Some(&task.name),
-                            &custom_headers,
+                        match probe_with_cf_fallback(
+                            mgr.http_client.clone(),
+                            effective_source.clone(),
+                            normalized_origin.clone(),
+                            accelerated,
+                            Some(task.name.clone()),
+                            custom_headers.clone(),
+                            task.headers.clone(),
                         )
                         .await
                         {
-                            Ok(info) => {
+                            Ok((info, used_accel)) => {
+                                accelerated = used_accel;
                                 let segs = build_segments(info.total_bytes, task.threads, info.supports_range);
-                                (info.final_url, fp, info.total_bytes, info.supports_range, segs)
+                                let pp = resolve_part_path(&fp, &task_id, &settings_snap.cache_dir);
+                                (
+                                    info.final_url,
+                                    fp,
+                                    pp,
+                                    info.total_bytes,
+                                    info.supports_range,
+                                    segs,
+                                    info.effective_headers,
+                                )
                             }
                             Err(e) => {
                                 mgr.handle_task_error(&task_id, format!("连接目标失败: {e}")).await;
@@ -782,24 +1035,49 @@ impl DownloadManager {
                         }
                     }
                 } else {
-                    let auto_name = classify_source(&task.source).ok().map(|(_, _, n)| n);
+                    let auto_name = classify_source(&normalized_origin).ok().map(|(_, _, n)| n);
                     let custom_name = if auto_name.as_deref() == Some(task.name.as_str()) {
                         None
                     } else {
-                        Some(task.name.as_str())
+                        Some(task.name.clone())
                     };
-                    match probe_http_target(
-                        &mgr.http_client,
-                        &effective_source,
+                    match probe_with_cf_fallback(
+                        mgr.http_client.clone(),
+                        effective_source.clone(),
+                        normalized_origin.clone(),
+                        accelerated,
                         custom_name,
-                        &custom_headers,
+                        custom_headers.clone(),
+                        task.headers.clone(),
                     )
                     .await
                     {
-                        Ok(info) => {
-                            let fp = ensure_unique_file_path(Path::new(&task.save_dir), &info.file_name);
+                        Ok((info, used_accel)) => {
+                            accelerated = used_accel;
+                            let reserved: Vec<String> = mgr
+                                .tasks
+                                .read()
+                                .await
+                                .values()
+                                .filter(|other| other.id != task_id)
+                                .filter_map(|other| other.file_path.clone())
+                                .collect();
+                            let fp = ensure_unique_file_path_avoiding(
+                                Path::new(&task.save_dir),
+                                &info.file_name,
+                                &reserved,
+                            );
+                            let pp = resolve_part_path(&fp, &task_id, &settings_snap.cache_dir);
                             let segs = build_segments(info.total_bytes, task.threads, info.supports_range);
-                            (info.final_url, fp, info.total_bytes, info.supports_range, segs)
+                            (
+                                info.final_url,
+                                fp,
+                                pp,
+                                info.total_bytes,
+                                info.supports_range,
+                                segs,
+                                info.effective_headers,
+                            )
                         }
                         Err(e) => {
                             mgr.handle_task_error(&task_id, format!("解析 HTTP 资源失败: {e}")).await;
@@ -808,6 +1086,7 @@ impl DownloadManager {
                     }
                 };
 
+            let _ = &mut effective_source;
             let final_name = target_path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -822,7 +1101,9 @@ impl DownloadManager {
                 rts.insert(
                     task_id.clone(),
                     ActiveHttpRuntime {
+                        run_id,
                         cancel_tx,
+                        exited_rx,
                         progress: progress.clone(),
                         last_bytes: initial_downloaded,
                         last_tick: Instant::now(),
@@ -837,15 +1118,22 @@ impl DownloadManager {
                 if let Some(t) = map.get_mut(&task_id) {
                     if t.status == TaskStatus::Paused {
                         drop(map);
-                        mgr.http_runtimes.write().await.remove(&task_id);
+                        let mut rts = mgr.http_runtimes.write().await;
+                        if rts.get(&task_id).map(|r| r.run_id) == Some(run_id) {
+                            rts.remove(&task_id);
+                        }
                         return;
                     }
                     t.name = final_name;
-                    // Preserve original source URL when accelerated via Cloudflare Worker so UI & resume stay clean
+                    // Preserve original normalized source URL when accelerated via Cloudflare Worker so UI & resume stay clean
                     if !accelerated {
                         t.source = final_url.clone();
+                        t.headers = working_headers.clone();
+                    } else if normalized_origin != task.source {
+                        t.source = normalized_origin.clone();
                     }
                     t.file_path = Some(target_path.to_string_lossy().to_string());
+                    t.temp_path = Some(part_path.to_string_lossy().to_string());
                     t.total_bytes = total_bytes;
                     t.supports_range = supports_range;
                     t.segments = segments;
@@ -854,7 +1142,10 @@ impl DownloadManager {
                     t.recompute_progress();
                     let _ = mgr.store.upsert_task(t);
                 } else {
-                    mgr.http_runtimes.write().await.remove(&task_id);
+                    let mut rts = mgr.http_runtimes.write().await;
+                    if rts.get(&task_id).map(|r| r.run_id) == Some(run_id) {
+                        rts.remove(&task_id);
+                    }
                     return;
                 }
             }
@@ -864,31 +1155,50 @@ impl DownloadManager {
                 mgr.http_client.clone(),
                 final_url,
                 target_path.clone(),
+                part_path.clone(),
                 total_bytes,
                 supports_range,
                 task.max_retries,
-                custom_headers.clone(),
+                settings_snap.disk_cache_mb,
+                working_headers.clone(),
                 progress.clone(),
                 mgr.rate_limiter.clone(),
                 cancel_rx.clone(),
             )
             .await;
 
-            // Sync final segment checkpoint before removing runtime
-            let final_segments = progress.segments.lock().await.clone();
+            // Sync final segment checkpoint before removing runtime (lock-free!)
+            let final_segments = progress.snapshot_segments();
             let final_downloaded = progress.downloaded_bytes.load(Ordering::Relaxed);
             let final_total = progress.total_bytes.load(Ordering::Relaxed);
-            mgr.http_runtimes.write().await.remove(&task_id);
+            let still_owner = {
+                let mut rts = mgr.http_runtimes.write().await;
+                if rts.get(&task_id).map(|r| r.run_id) == Some(run_id) {
+                    rts.remove(&task_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_owner {
+                return;
+            }
 
             match result {
                 Ok(HttpRunOutcome::Completed { file_path, mut total_bytes }) => {
                     // If a separate DASH audio track was provided (e.g. Bilibili highest quality),
                     // download audio track and losslessly mux into MP4 via ffmpeg if available.
                     if let Some(ref a_url) = audio_url {
-                        let audio_tmp = PathBuf::from(&task.save_dir).join(format!(
+                        let cache_root = if !settings_snap.cache_dir.trim().is_empty() {
+                            PathBuf::from(settings_snap.cache_dir.trim())
+                        } else {
+                            PathBuf::from(&task.save_dir)
+                        };
+                        let audio_tmp = cache_root.join(format!(
                             ".pikrush_audio_{}.m4a",
                             uuid::Uuid::new_v4().simple()
                         ));
+                        let audio_part = part_path_for(&audio_tmp);
                         let mut a_headers = task.headers.clone();
                         let (eff_a_url, _) =
                             resolve_accelerated_url(a_url, &mut a_headers, &settings_snap);
@@ -907,31 +1217,33 @@ impl DownloadManager {
                                     mgr.http_client.clone(),
                                     a_probe.final_url,
                                     audio_tmp,
+                                    audio_part,
                                     a_probe.total_bytes,
                                     a_probe.supports_range,
                                     task.max_retries,
-                                    a_headers,
+                                    settings_snap.disk_cache_mb,
+                                    a_probe.effective_headers,
                                     a_prog,
                                     mgr.rate_limiter.clone(),
                                     cancel_rx,
                                 )
                                 .await
                             {
-                                let merged_tmp = PathBuf::from(&task.save_dir).join(format!(
+                                let merged_tmp = cache_root.join(format!(
                                     ".pikrush_merged_{}.mp4",
                                     uuid::Uuid::new_v4().simple()
                                 ));
                                 if try_ffmpeg_merge_av(&file_path, &audio_path, &merged_tmp).await {
                                     let _ = tokio::fs::remove_file(&file_path).await;
                                     let _ = tokio::fs::remove_file(&audio_path).await;
-                                    let _ = tokio::fs::rename(&merged_tmp, &file_path).await;
+                                    let _ = finalize_temp_file(&merged_tmp, &file_path).await;
                                     if let Ok(meta) = tokio::fs::metadata(&file_path).await {
                                         total_bytes = meta.len();
                                     }
                                 } else {
                                     // Keep clean audio file next to video when ffmpeg isn't installed
                                     let side_audio = file_path.with_extension("m4a");
-                                    let _ = tokio::fs::rename(&audio_path, &side_audio).await;
+                                    let _ = finalize_temp_file(&audio_path, &side_audio).await;
                                 }
                             }
                         }
@@ -943,6 +1255,7 @@ impl DownloadManager {
                         let mut map = mgr.tasks.write().await;
                         if let Some(t) = map.get_mut(&task_id) {
                             t.file_path = Some(file_path.to_string_lossy().to_string());
+                            t.temp_path = None;
                             t.total_bytes = total_bytes;
                             t.downloaded_bytes = total_bytes;
                             t.download_speed = 0;
@@ -1122,7 +1435,8 @@ impl DownloadManager {
 
     fn spawn_ticker(mgr: Arc<Self>) {
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            // 333ms tick gives ultra-responsive live progress & speed telemetry without flooding IPC
+            let mut interval = tokio::time::interval(Duration::from_millis(333));
             let mut tick_count = 0u64;
 
             loop {
@@ -1130,121 +1444,137 @@ impl DownloadManager {
                 tick_count += 1;
 
                 let mut any_changed = false;
+                let mut dirty_for_db: Vec<DownloadTask> = Vec::new();
+                let persist_this_tick = tick_count % 6 == 0; // persist checkpoints every ~2s off the async runtime
                 let seed_after_complete = mgr.settings.read().await.seed_after_complete;
 
-                // 1. Update active HTTP tasks
-                let http_ids: Vec<String> = mgr.http_runtimes.read().await.keys().cloned().collect();
-                for id in http_ids {
-                    let (downloaded, total, speed, segs) = {
-                        let mut rts = mgr.http_runtimes.write().await;
-                        if let Some(rt) = rts.get_mut(&id) {
-                            let now = Instant::now();
-                            let dt = now.duration_since(rt.last_tick).as_secs_f64().max(0.05);
-                            let curr = rt.progress.downloaded_bytes.load(Ordering::Relaxed);
-                            let total = rt.progress.total_bytes.load(Ordering::Relaxed);
-                            let delta = curr.saturating_sub(rt.last_bytes);
-                            let inst_speed = delta as f64 / dt;
-                            rt.smoothed_speed = if rt.smoothed_speed == 0.0 {
-                                inst_speed
-                            } else {
-                                rt.smoothed_speed * 0.65 + inst_speed * 0.35
-                            };
-                            rt.last_bytes = curr;
-                            rt.last_tick = now;
-                            let segs = rt.progress.segments.lock().await.clone();
-                            (curr, total, rt.smoothed_speed as u64, segs)
+                // 1. Sample active HTTP tasks lock-free, then update task map in ONE write-lock acquisition
+                let http_samples: Vec<(String, u64, u64, u64, Vec<crate::model::SegmentState>)> = {
+                    let mut rts = mgr.http_runtimes.write().await;
+                    let now = Instant::now();
+                    let mut out = Vec::with_capacity(rts.len());
+                    for (id, rt) in rts.iter_mut() {
+                        let dt = now.duration_since(rt.last_tick).as_secs_f64().max(0.05);
+                        let curr = rt.progress.downloaded_bytes.load(Ordering::Relaxed);
+                        let total = rt.progress.total_bytes.load(Ordering::Relaxed);
+                        let delta = curr.saturating_sub(rt.last_bytes);
+                        let inst_speed = delta as f64 / dt;
+                        rt.smoothed_speed = if rt.smoothed_speed == 0.0 {
+                            inst_speed
                         } else {
-                            continue;
-                        }
-                    };
+                            rt.smoothed_speed * 0.62 + inst_speed * 0.38
+                        };
+                        rt.last_bytes = curr;
+                        rt.last_tick = now;
+                        let segs = rt.progress.snapshot_segments();
+                        out.push((id.clone(), curr, total, rt.smoothed_speed as u64, segs));
+                    }
+                    out
+                };
 
+                if !http_samples.is_empty() {
+                    let ts = now_ms();
                     let mut map = mgr.tasks.write().await;
-                    if let Some(t) = map.get_mut(&id) {
-                        t.downloaded_bytes = downloaded;
-                        if total > 0 {
-                            t.total_bytes = total;
-                        }
-                        t.download_speed = speed;
-                        t.segments = segs;
-                        t.updated_at = now_ms();
-                        t.recompute_progress();
-                        any_changed = true;
-                        if tick_count % 4 == 0 {
-                            let _ = mgr.store.upsert_task(t);
+                    for (id, downloaded, total, speed, segs) in http_samples {
+                        if let Some(t) = map.get_mut(&id) {
+                            t.downloaded_bytes = downloaded;
+                            if total > 0 {
+                                t.total_bytes = total;
+                            }
+                            t.download_speed = speed;
+                            t.segments = segs;
+                            t.updated_at = ts;
+                            t.recompute_progress();
+                            any_changed = true;
+                            if persist_this_tick {
+                                dirty_for_db.push(t.clone());
+                            }
                         }
                     }
                 }
 
-                // 2. Update active/seeding BitTorrent tasks
-                let bt_ids: Vec<String> = {
-                    let map = mgr.tasks.read().await;
-                    map.values()
-                        .filter(|t| {
-                            t.kind == TaskKind::Torrent
-                                && matches!(
-                                    t.status,
-                                    TaskStatus::Downloading
-                                        | TaskStatus::FetchingMeta
-                                        | TaskStatus::Seeding
-                                )
-                        })
-                        .map(|t| t.id.clone())
-                        .collect()
-                };
-
+                // 2. Update active/seeding BitTorrent tasks (poll RPC every 2nd tick ~= 666ms to keep aria2 snappy)
                 let mut completed_bt_ids = Vec::new();
-                for id in bt_ids {
-                    if let Some(snap) = mgr.bt_engine.get_snapshot(&id).await {
-                        let mut map = mgr.tasks.write().await;
-                        if let Some(t) = map.get_mut(&id) {
-                            if let Some(name) = snap.name {
-                                t.name = name;
-                            }
-                            t.info_hash = Some(snap.info_hash);
-                            t.total_bytes = snap.total_bytes;
-                            t.downloaded_bytes = snap.downloaded_bytes;
-                            t.uploaded_bytes = snap.uploaded_bytes;
-                            t.download_speed = snap.download_speed;
-                            t.upload_speed = snap.upload_speed;
-                            t.peers_live = snap.peers_live;
-                            t.peers_seen = snap.peers_seen;
-                            t.threads = snap.peers_live;
-                            if !snap.files.is_empty() {
-                                t.files = snap.files;
-                            }
-                            if let Some(err) = snap.error {
-                                t.error_message = Some(err);
-                                t.status = TaskStatus::Error;
-                                t.download_speed = 0;
-                                t.upload_speed = 0;
-                            } else if snap.finished {
-                                if t.completed_at.is_none() {
-                                    t.completed_at = Some(now_ms());
+                if tick_count % 2 == 0 {
+                    let bt_ids: Vec<String> = {
+                        let map = mgr.tasks.read().await;
+                        map.values()
+                            .filter(|t| {
+                                t.kind == TaskKind::Torrent
+                                    && matches!(
+                                        t.status,
+                                        TaskStatus::Downloading
+                                            | TaskStatus::FetchingMeta
+                                            | TaskStatus::Seeding
+                                    )
+                            })
+                            .map(|t| t.id.clone())
+                            .collect()
+                    };
+
+                    for id in bt_ids {
+                        if let Some(snap) = mgr.bt_engine.get_snapshot(&id).await {
+                            let mut map = mgr.tasks.write().await;
+                            if let Some(t) = map.get_mut(&id) {
+                                if let Some(name) = snap.name {
+                                    t.name = name;
                                 }
-                                if seed_after_complete {
-                                    t.status = TaskStatus::Seeding;
-                                } else {
-                                    t.status = TaskStatus::Completed;
+                                t.info_hash = Some(snap.info_hash);
+                                t.total_bytes = snap.total_bytes;
+                                t.downloaded_bytes = snap.downloaded_bytes;
+                                t.uploaded_bytes = snap.uploaded_bytes;
+                                t.download_speed = snap.download_speed;
+                                t.upload_speed = snap.upload_speed;
+                                t.peers_live = snap.peers_live;
+                                t.peers_seen = snap.peers_seen;
+                                t.threads = snap.peers_live;
+                                if !snap.files.is_empty() {
+                                    t.files = snap.files;
+                                }
+                                if let Some(err) = snap.error {
+                                    t.error_message = Some(err);
+                                    t.status = TaskStatus::Error;
                                     t.download_speed = 0;
                                     t.upload_speed = 0;
-                                    completed_bt_ids.push(id.clone());
+                                } else if snap.finished {
+                                    if t.completed_at.is_none() {
+                                        t.completed_at = Some(now_ms());
+                                    }
+                                    if seed_after_complete {
+                                        t.status = TaskStatus::Seeding;
+                                    } else {
+                                        t.status = TaskStatus::Completed;
+                                        t.download_speed = 0;
+                                        t.upload_speed = 0;
+                                        completed_bt_ids.push(id.clone());
+                                    }
+                                    t.progress = 100.0;
+                                } else if snap.initializing {
+                                    t.status = TaskStatus::FetchingMeta;
+                                } else if snap.paused {
+                                    t.status = TaskStatus::Paused;
+                                } else {
+                                    t.status = TaskStatus::Downloading;
                                 }
-                                t.progress = 100.0;
-                            } else if snap.initializing {
-                                t.status = TaskStatus::FetchingMeta;
-                            } else if snap.paused {
-                                t.status = TaskStatus::Paused;
-                            } else {
-                                t.status = TaskStatus::Downloading;
-                            }
-                            t.updated_at = now_ms();
-                            t.recompute_progress();
-                            any_changed = true;
-                            if tick_count % 4 == 0 || snap.finished {
-                                let _ = mgr.store.upsert_task(t);
+                                t.updated_at = now_ms();
+                                t.recompute_progress();
+                                any_changed = true;
+                                if persist_this_tick || snap.finished {
+                                    dirty_for_db.push(t.clone());
+                                }
                             }
                         }
                     }
+                }
+
+                // Offload SQLite writes to blocking pool so Tokio workers never stall on disk fsync
+                if !dirty_for_db.is_empty() {
+                    let store = mgr.store.clone();
+                    tokio::task::spawn_blocking(move || {
+                        for task in dirty_for_db {
+                            let _ = store.upsert_task(&task);
+                        }
+                    });
                 }
 
                 for id in completed_bt_ids {
@@ -1254,8 +1584,8 @@ impl DownloadManager {
                     mgr.schedule_queued_tasks().await;
                 }
 
-                // Always emit periodically (every 2s even when idle so DHT peer count updates live!)
-                if any_changed || tick_count % 4 == 0 {
+                // Always emit periodically (every ~2s even when idle so DHT peer count updates live!)
+                if any_changed || tick_count % 6 == 0 {
                     mgr.emit_snapshot().await;
                 }
             }
@@ -1303,7 +1633,10 @@ pub fn classify_source(raw: &str) -> Result<(TaskKind, String, String)> {
     }
 
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        let parsed = Url::parse(trimmed).with_context(|| format!("无效的 URL: {trimmed}"))?;
+        // Automatically unwrap known anti-bot confirmation links (e.g. NVIDIA DriverDownloads/confirmation.php)
+        let normalized = normalize_special_download_url(trimmed);
+        let norm_lower = normalized.to_ascii_lowercase();
+        let parsed = Url::parse(&normalized).with_context(|| format!("无效的 URL: {trimmed}"))?;
         let path_lower = parsed.path().to_ascii_lowercase();
         let file_name = parsed
             .path_segments()
@@ -1314,17 +1647,17 @@ pub fn classify_source(raw: &str) -> Result<(TaskKind, String, String)> {
             .unwrap_or_else(|| "download".to_string());
 
         if path_lower.ends_with(".torrent") {
-            return Ok((TaskKind::Torrent, trimmed.to_string(), file_name));
+            return Ok((TaskKind::Torrent, normalized, file_name));
         }
-        if path_lower.ends_with(".m3u8") || lower.contains(".m3u8?") {
+        if path_lower.ends_with(".m3u8") || norm_lower.contains(".m3u8?") {
             let video_name = if file_name.to_ascii_lowercase().ends_with(".m3u8") {
                 format!("{}.mp4", file_name.trim_end_matches(".m3u8"))
             } else {
                 format!("{file_name}.mp4")
             };
-            return Ok((TaskKind::Hls, trimmed.to_string(), video_name));
+            return Ok((TaskKind::Hls, normalized, video_name));
         }
-        return Ok((TaskKind::Http, trimmed.to_string(), file_name));
+        return Ok((TaskKind::Http, normalized, file_name));
     }
 
     Err(anyhow!(
@@ -1373,14 +1706,77 @@ fn extract_magnet_info_hash(raw: &str) -> Option<String> {
     None
 }
 
-/// Extract high-confidence downloadable links (Magnet, 40-char InfoHash, .torrent URL, thunder://)
+fn canonical_source_key(normalized_source: &str) -> String {
+    let unwrapped = normalize_special_download_url(normalized_source.trim());
+    if let Ok(mut parsed) = Url::parse(&unwrapped) {
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    unwrapped.to_ascii_lowercase()
+}
+
+fn task_matches_source(task: &DownloadTask, key: &str, info_hash: Option<&str>) -> bool {
+    if let (Some(h1), Some(h2)) = (info_hash, task.info_hash.as_deref()) {
+        if !h1.is_empty() && h1.eq_ignore_ascii_case(h2) {
+            return true;
+        }
+    }
+    canonical_source_key(&task.source).eq_ignore_ascii_case(key)
+}
+
+fn is_direct_download_http_url(url_str: &str) -> bool {
+    let Ok(parsed) = Url::parse(url_str) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_low = host.to_ascii_lowercase();
+    let path_low = parsed.path().to_ascii_lowercase();
+    let query_low = parsed.query().unwrap_or("").to_ascii_lowercase();
+
+    // Known wrapper / release asset endpoints (NVIDIA drivers, GitHub Releases, HuggingFace, signed attachment links)
+    if (host_low.ends_with(".nvidia.cn")
+        || host_low == "nvidia.cn"
+        || host_low.ends_with(".nvidia.com")
+        || host_low == "nvidia.com")
+        && path_low.contains("driverdownloads/confirmation.php")
+    {
+        return true;
+    }
+    if path_low.contains("/releases/download/") {
+        return true;
+    }
+    if query_low.contains("response-content-disposition=attachment")
+        || query_low.contains("attname=")
+    {
+        return true;
+    }
+
+    const DOWNLOAD_EXTS: &[&str] = &[
+        ".torrent", ".exe", ".msi", ".msix", ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz",
+        ".bz2", ".zst", ".iso", ".img", ".dmg", ".pkg", ".deb", ".rpm", ".appimage", ".apk",
+        ".xapk", ".ipa", ".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".webm", ".m4v", ".ts",
+        ".m3u8", ".mp3", ".flac", ".wav", ".aac", ".m4a", ".pdf", ".epub", ".bin", ".cab", ".whl",
+        ".jar", ".vsix", ".crx", ".xpi", ".nupkg",
+    ];
+    DOWNLOAD_EXTS.iter().any(|ext| path_low.ends_with(ext))
+}
+
+/// Extract high-confidence downloadable links (Magnet, 40-char InfoHash, thunder://,
+/// .torrent URL, and direct downloadable HTTP/HTTPS file/video/driver links)
 /// from arbitrary clipboard text while ignoring regular web page URLs and plain prose.
 pub fn extract_clipboard_download_links(text: &str) -> Vec<String> {
     let mut results = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
     for line in text.lines() {
-        let trimmed = line.trim().trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
+        let trimmed = line
+            .trim()
+            .trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
         if trimmed.is_empty() {
             continue;
         }
@@ -1394,26 +1790,31 @@ pub fn extract_clipboard_download_links(text: &str) -> Vec<String> {
         } else if lower.starts_with("thunder://") && trimmed.len() > 16 {
             Some(trimmed.to_string())
         } else if (lower.starts_with("http://") || lower.starts_with("https://"))
-            && Url::parse(trimmed)
-                .map(|u| u.path().to_ascii_lowercase().ends_with(".torrent"))
-                .unwrap_or(false)
+            && is_direct_download_http_url(trimmed)
         {
             Some(trimmed.to_string())
-        } else {
-            // Also scan inline magnet:? or thunder:// embedded inside a copied snippet
-            if let Some(pos) = lower.find("magnet:?xt=urn:") {
-                let token: String = trimmed[pos..]
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != '>')
-                    .collect();
-                if token.len() > 24 {
-                    Some(token)
-                } else {
-                    None
-                }
+        } else if let Some(pos) = lower.find("magnet:?xt=urn:") {
+            let token: String = trimmed[pos..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != '>')
+                .collect();
+            if token.len() > 24 {
+                Some(token)
             } else {
                 None
             }
+        } else if let Some(pos) = lower.find("thunder://") {
+            let token: String = trimmed[pos..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != '>')
+                .collect();
+            if token.len() > 16 {
+                Some(token)
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         if let Some(link) = candidate {
@@ -1425,4 +1826,3 @@ pub fn extract_clipboard_download_links(text: &str) -> Vec<String> {
 
     results
 }
-

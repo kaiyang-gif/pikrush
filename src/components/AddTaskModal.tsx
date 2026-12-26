@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CheckSquare, FileUp, FolderOpen, Link2, Magnet, Upload, X } from "lucide-react";
 import { api, fileToBase64, formatBytes, isTauriRuntime } from "../api";
-import type { EngineSettings, TorrentPreviewResponse } from "../types";
+import type {
+  AddTaskRequest,
+  DuplicateTaskMatch,
+  EngineSettings,
+  TorrentPreviewResponse,
+} from "../types";
 
 interface AddTaskModalProps {
   open: boolean;
@@ -10,6 +15,7 @@ interface AddTaskModalProps {
   settings: EngineSettings | null;
   onClose: () => void;
   onSubmitted: (msg: string) => void;
+  onDuplicatesDetected: (request: AddTaskRequest, duplicates: DuplicateTaskMatch[]) => void;
   onError: (err: string) => void;
 }
 
@@ -22,6 +28,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
   settings,
   onClose,
   onSubmitted,
+  onDuplicatesDetected,
   onError,
 }) => {
   const [tab, setTab] = useState<"links" | "torrent">(initialFile ? "torrent" : "links");
@@ -80,6 +87,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
       .filter(Boolean);
     let httpCount = 0;
     let btCount = 0;
+    let firstFileHint = "";
     for (const l of lines) {
       const low = l.toLowerCase();
       if (
@@ -95,8 +103,19 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
       ) {
         httpCount++;
       }
+      if (!firstFileHint && (low.startsWith("http://") || low.startsWith("https://"))) {
+        try {
+          const u = new URL(l);
+          const inner = u.searchParams.get("url");
+          const pathStr = inner || u.pathname;
+          const seg = decodeURIComponent(pathStr.split("/").pop() || "").trim();
+          if (seg && seg.includes(".")) firstFileHint = seg;
+        } catch {
+          // ignore invalid url preview
+        }
+      }
     }
-    return { total: lines.length, httpCount, btCount };
+    return { total: lines.length, httpCount, btCount, firstFileHint };
   }, [sourceText]);
 
   const selectedBytes = useMemo(() => {
@@ -151,8 +170,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
     });
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitForm = async () => {
     if (submitting) return;
     setSubmitting(true);
 
@@ -161,13 +179,22 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
         if (!sourceText.trim()) {
           throw new Error("请粘贴至少一个 HTTP/HTTPS、磁力链或迅雷链接");
         }
-        const created = await api.addTasks({
+        const request: AddTaskRequest = {
           source: sourceText,
           save_dir: saveDir.trim() || undefined,
           file_name: fileName.trim() || undefined,
           threads,
           start_immediately: startImmediately,
-        });
+        };
+        const dups = await api.checkDuplicates(sourceText);
+        if (dups.length > 0) {
+          setSourceText("");
+          setFileName("");
+          onClose();
+          onDuplicatesDetected(request, dups);
+          return;
+        }
+        const created = await api.addTasks(request);
         setSourceText("");
         setFileName("");
         onSubmitted(`已添加 ${created.length} 个下载任务`);
@@ -207,6 +234,11 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitForm();
   };
 
   return (
@@ -250,7 +282,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
             {tab === "links" ? (
               <div className="field-group">
                 <label className="field-label" htmlFor="input-download-links">
-                  <span>下载链接（支持每行一个批量添加）</span>
+                  <span>下载链接（每行一条 · Ctrl+Enter 立即下载）</span>
                   {detectedStats.total > 0 && (
                     <span className="mono" style={{ color: "var(--accent)", fontSize: 11.5 }}>
                       识别到 {detectedStats.httpCount} 条 HTTP · {detectedStats.btCount} 条 BT/磁力
@@ -265,8 +297,22 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                   }
                   value={sourceText}
                   onChange={(e) => setSourceText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void submitForm();
+                    }
+                  }}
                   autoFocus
                 />
+                {detectedStats.firstFileHint && (
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
+                    极速识别目标文件：{" "}
+                    <span className="mono" style={{ color: "var(--accent-text)" }}>
+                      {detectedStats.firstFileHint}
+                    </span>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="field-group">

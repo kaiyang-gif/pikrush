@@ -1,20 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Upload } from "lucide-react";
-import { api } from "./api";
+import { Download, Sparkles, Upload, X } from "lucide-react";
+import { api, formatBytes, formatSpeed, isTauriRuntime } from "./api";
 import { AddTaskModal } from "./components/AddTaskModal";
 import { ClipboardDetectModal } from "./components/ClipboardDetectModal";
+import { DuplicateTaskModal } from "./components/DuplicateTaskModal";
 import { HeaderBar } from "./components/HeaderBar";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { TaskDetailDrawer } from "./components/TaskDetailDrawer";
 import { TaskList } from "./components/TaskList";
 import type {
+  AddTaskRequest,
   ClipboardDetectedPayload,
   DownloadTask,
+  DuplicatePolicy,
+  DuplicatePromptPayload,
   EngineSettings,
   EngineSnapshot,
   GlobalStats,
   NavFilter,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from "./types";
 
 const EMPTY_STATS: GlobalStats = {
@@ -32,6 +38,32 @@ const EMPTY_STATS: GlobalStats = {
   cf_worker_active: false,
 };
 
+function extractPasteLinks(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim().replace(/^[<"']+|[>"']+$/g, "");
+    if (!line) continue;
+    const low = line.toLowerCase();
+    let link: string | null = null;
+    if (
+      low.startsWith("http://") ||
+      low.startsWith("https://") ||
+      low.startsWith("magnet:?xt=urn:") ||
+      low.startsWith("thunder://")
+    ) {
+      link = line;
+    } else if (/^[0-9a-f]{40}$/i.test(line)) {
+      link = `magnet:?xt=urn:btih:${low}`;
+    }
+    if (link && !seen.has(link)) {
+      seen.add(link);
+      out.push(link);
+    }
+  }
+  return out;
+}
+
 export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<EngineSnapshot>({
     tasks: [],
@@ -45,6 +77,7 @@ export const App: React.FC = () => {
   const [droppedTorrent, setDroppedTorrent] = useState<File | null>(null);
   const [prefillSource, setPrefillSource] = useState<string | undefined>(undefined);
   const [clipboardPayload, setClipboardPayload] = useState<ClipboardDetectedPayload | null>(null);
+  const [duplicatePrompt, setDuplicatePrompt] = useState<DuplicatePromptPayload | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(28).fill(0));
   const [theme, setTheme] = useState<"light" | "dark">(() => {
@@ -53,6 +86,12 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const [deleteDialogTask, setDeleteDialogTask] = useState<DownloadTask | null>(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
+
+  // Online hot-update state
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
 
   const showToast = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
@@ -69,9 +108,57 @@ export const App: React.FC = () => {
     localStorage.setItem("pikrush-theme-v3", theme);
   }, [theme]);
 
-  // Initial load + live subscription + clipboard link watcher
+  const handleCheckUpdates = useCallback(
+    async (silent = false) => {
+      setCheckingUpdate(true);
+      try {
+        const res = await api.checkForUpdates();
+        setUpdateInfo(res);
+        if (res.has_update) {
+          setUpdateDismissed(false);
+          if (!silent) {
+            showToast(`发现新版本 v${res.latest_version}，可一键在线升级`);
+          }
+        } else if (!silent) {
+          showToast(`当前已是最新版本 v${res.current_version}`);
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!updateInfo?.download_url || !updateInfo.asset_name) {
+      showToast("未找到当前系统对应的安装包，请打开 GitHub Releases 下载", true);
+      return;
+    }
+    try {
+      setUpdateProgress({
+        stage: "downloading",
+        downloaded_bytes: 0,
+        total_bytes: updateInfo.asset_size,
+        progress: 0,
+        speed_bps: 0,
+        message: "正在连接高速下载更新包...",
+      });
+      await api.installOnlineUpdate(updateInfo.download_url, updateInfo.asset_name);
+    } catch (err) {
+      setUpdateProgress(null);
+      showToast(`在线升级失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  }, [updateInfo, showToast]);
+
+  // Initial load + live subscription + clipboard/duplicate watcher + update listener
   useEffect(() => {
     let mounted = true;
+    let updateTimer: ReturnType<typeof setTimeout> | null = null;
+
     api
       .getSnapshot()
       .then((snap) => {
@@ -82,7 +169,13 @@ export const App: React.FC = () => {
     api
       .getSettings()
       .then((s) => {
-        if (mounted) setSettings(s);
+        if (!mounted) return;
+        setSettings(s);
+        if (s.auto_check_updates !== false && isTauriRuntime()) {
+          updateTimer = setTimeout(() => {
+            if (mounted) void handleCheckUpdates(true);
+          }, 3000);
+        }
       })
       .catch(() => {});
 
@@ -93,18 +186,55 @@ export const App: React.FC = () => {
     });
 
     const unsubClipboard = api.subscribeClipboardDetected((payload) => {
+      if (!mounted || !payload.links.length) return;
+      const joined = payload.links.join("\n");
+      void (async () => {
+        try {
+          const dups = await api.checkDuplicates(joined);
+          if (!mounted) return;
+          if (dups.length > 0) {
+            setDuplicatePrompt({
+              request: {
+                source: joined,
+                start_immediately: true,
+              },
+              duplicates: dups,
+            });
+            return;
+          }
+        } catch {
+          // fall back to clipboard modal
+        }
+        if (mounted) setClipboardPayload(payload);
+      })();
+    });
+
+    const unsubDuplicate = api.subscribeDuplicateDetected((payload) => {
       if (!mounted) return;
-      setClipboardPayload(payload);
+      setClipboardPayload(null);
+      setAddModalOpen(false);
+      setDuplicatePrompt(payload);
+    });
+
+    const unsubUpdate = api.subscribeUpdateProgress((evt) => {
+      if (!mounted) return;
+      setUpdateProgress(evt);
+      if (evt.stage === "error") {
+        showToast(evt.message, true);
+      }
     });
 
     return () => {
       mounted = false;
+      if (updateTimer) clearTimeout(updateTimer);
       unsub();
       unsubClipboard();
+      unsubDuplicate();
+      unsubUpdate();
     };
-  }, [showToast]);
+  }, [showToast, handleCheckUpdates]);
 
-  // Global keyboard shortcut: Ctrl/Cmd + N -> New download
+  // Global keyboard shortcuts (Ctrl/Cmd + N -> New download, Esc -> Close modals) + instant global Ctrl+V paste
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
@@ -116,11 +246,58 @@ export const App: React.FC = () => {
         setAddModalOpen(false);
         setDeleteDialogTask(null);
         setClipboardPayload(null);
+        setDuplicatePrompt(null);
       }
     };
+
+    const onGlobalPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (addModalOpen || clipboardPayload || duplicatePrompt) {
+        return;
+      }
+      const raw = e.clipboardData?.getData("text")?.trim();
+      if (!raw) return;
+      const links = extractPasteLinks(raw);
+      if (links.length === 0) return;
+
+      e.preventDefault();
+      const joined = links.join("\n");
+      void (async () => {
+        try {
+          const dups = await api.checkDuplicates(joined);
+          if (dups.length > 0) {
+            setDuplicatePrompt({
+              request: {
+                source: joined,
+                save_dir: settings?.download_dir || undefined,
+                start_immediately: true,
+              },
+              duplicates: dups,
+            });
+          } else {
+            setClipboardPayload({ links, raw });
+          }
+        } catch {
+          setClipboardPayload({ links, raw });
+        }
+      })();
+    };
+
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+    window.addEventListener("paste", onGlobalPaste);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("paste", onGlobalPaste);
+    };
+  }, [addModalOpen, clipboardPayload, duplicatePrompt, settings]);
 
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -146,6 +323,53 @@ export const App: React.FC = () => {
     () => snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null,
     [snapshot.tasks, selectedTaskId]
   );
+
+  // Stable callbacks keep memoized TaskCardRow from re-rendering unnecessarily on 333ms ticks
+  const handleSelectTask = useCallback((id: string) => {
+    setSelectedTaskId((prev) => (prev === id ? null : id));
+  }, []);
+  const handlePauseTask = useCallback(
+    (id: string) => {
+      api.pauseTask(id).catch((e) => showToast(String(e), true));
+    },
+    [showToast]
+  );
+  const handleResumeTask = useCallback(
+    (id: string) => {
+      api.resumeTask(id).catch((e) => showToast(String(e), true));
+    },
+    [showToast]
+  );
+  const handleRetryTask = useCallback(
+    (id: string) => {
+      api.retryTask(id).catch((e) => showToast(String(e), true));
+    },
+    [showToast]
+  );
+  const handleAskDelete = useCallback((task: DownloadTask) => {
+    setDeleteDialogTask(task);
+    setDeleteLocalFiles(false);
+  }, []);
+  const handleCopySource = useCallback(
+    (src: string) => {
+      navigator.clipboard
+        ?.writeText(src)
+        .then(() => showToast("已复制链接到剪贴板"))
+        .catch(() => showToast("复制失败", true));
+    },
+    [showToast]
+  );
+  const handleRevealFile = useCallback(
+    (path: string) => {
+      api.revealInFolder(path).catch((e) => showToast(String(e), true));
+    },
+    [showToast]
+  );
+  const handleOpenNewTask = useCallback(() => {
+    setDroppedTorrent(null);
+    setPrefillSource(undefined);
+    setAddModalOpen(true);
+  }, []);
 
   const handleQuickSpeedLimit = async (bps: number) => {
     if (!settings) return;
@@ -187,17 +411,51 @@ export const App: React.FC = () => {
 
   const handleClipboardDownloadNow = async (source: string, saveDir?: string) => {
     try {
-      const created = await api.addTasks({
+      const request: AddTaskRequest = {
         source,
         save_dir: saveDir,
         start_immediately: true,
-      });
+      };
+      const dups = await api.checkDuplicates(source);
+      if (dups.length > 0) {
+        setDuplicatePrompt({ request, duplicates: dups });
+        return;
+      }
+      const created = await api.addTasks(request);
       showToast(`已从剪贴板开始 ${created.length} 个高速下载任务`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
       throw err;
     }
   };
+
+  const handleResolveDuplicate = async (policy: DuplicatePolicy) => {
+    if (!duplicatePrompt) return;
+    try {
+      const created = await api.addTasks({
+        ...duplicatePrompt.request,
+        duplicate_policy: policy,
+      });
+      if (policy === "skip") {
+        showToast(
+          created.length > 0
+            ? `已跳过重复链接，并添加其余 ${created.length} 个新任务`
+            : "已跳过重复的下载链接"
+        );
+      } else if (policy === "overwrite") {
+        showToast(`已覆盖旧记录并重新开始 ${created.length} 个高速下载任务`);
+      } else if (policy === "resume_existing") {
+        showToast("已从断点继续下载原有任务");
+      } else {
+        showToast(`已另存为新副本并开始 ${created.length} 个下载任务`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+      throw err;
+    }
+  };
+
+  const showUpdateBanner = Boolean(updateInfo?.has_update && !updateDismissed);
 
   return (
     <div
@@ -228,7 +486,7 @@ export const App: React.FC = () => {
           <div className="drop-overlay-card">
             <Upload size={34} color="var(--accent)" />
             <h3>松开即可解析 .torrent 种子并勾选文件</h3>
-            <p>PikRush 将通过 Mainline DHT 自动寻源并高速下载</p>
+            <p>PikRush 将通过加密 aria2 + DHT 自动寻源并高速下载</p>
           </div>
         </div>
       )}
@@ -236,11 +494,7 @@ export const App: React.FC = () => {
       <Sidebar
         activeNav={activeNav}
         onSelectNav={setActiveNav}
-        onOpenNewTask={() => {
-          setDroppedTorrent(null);
-          setPrefillSource(undefined);
-          setAddModalOpen(true);
-        }}
+        onOpenNewTask={handleOpenNewTask}
         stats={snapshot.stats}
         totalTasks={snapshot.tasks.length}
         speedHistory={speedHistory}
@@ -266,6 +520,60 @@ export const App: React.FC = () => {
           visibleCount={filteredTasks.length}
         />
 
+        {showUpdateBanner && updateInfo && (
+          <div className="update-banner">
+            <div className="update-banner-left">
+              <Sparkles size={15} color="var(--accent-bright)" />
+              <span className="update-banner-pill">v{updateInfo.latest_version}</span>
+              <span>
+                {updateProgress ? (
+                  <>
+                    {updateProgress.message}
+                    {updateProgress.speed_bps > 0
+                      ? ` · ${formatSpeed(updateProgress.speed_bps)}`
+                      : ""}
+                  </>
+                ) : (
+                  <>
+                    发现 PikRush 新版本{" "}
+                    {updateInfo.asset_size > 0
+                      ? `（${formatBytes(updateInfo.asset_size)}）`
+                      : ""}
+                    ，支持一键高速在线升级
+                  </>
+                )}
+              </span>
+            </div>
+            <div className="update-banner-actions">
+              {updateInfo.download_url && isTauriRuntime() && (
+                <button
+                  type="button"
+                  className="primary-btn"
+                  style={{ height: 28, padding: "0 12px", fontSize: 12 }}
+                  disabled={Boolean(updateProgress && updateProgress.stage === "downloading")}
+                  onClick={() => void handleInstallUpdate()}
+                >
+                  <Download size={13} />
+                  <span>
+                    {updateProgress?.stage === "downloading"
+                      ? `${updateProgress.progress.toFixed(0)}%`
+                      : "立即在线升级"}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 26, height: 26 }}
+                title="稍后提醒"
+                onClick={() => setUpdateDismissed(true)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="workspace-body">
           {activeNav === "settings" ? (
             <SettingsView
@@ -275,36 +583,25 @@ export const App: React.FC = () => {
                 showToast("设置已保存并生效");
               }}
               onError={(m) => showToast(m, true)}
+              updateInfo={updateInfo}
+              updateProgress={updateProgress}
+              checkingUpdate={checkingUpdate}
+              onCheckUpdates={() => void handleCheckUpdates(false)}
+              onInstallUpdate={() => void handleInstallUpdate()}
             />
           ) : (
             <>
               <TaskList
                 tasks={filteredTasks}
                 selectedTaskId={selectedTaskId}
-                onSelectTask={(id) =>
-                  setSelectedTaskId((prev) => (prev === id ? null : id))
-                }
-                onPause={(id) => api.pauseTask(id).catch((e) => showToast(String(e), true))}
-                onResume={(id) => api.resumeTask(id).catch((e) => showToast(String(e), true))}
-                onRetry={(id) => api.retryTask(id).catch((e) => showToast(String(e), true))}
-                onDelete={(task) => {
-                  setDeleteDialogTask(task);
-                  setDeleteLocalFiles(false);
-                }}
-                onCopySource={(src) => {
-                  navigator.clipboard
-                    ?.writeText(src)
-                    .then(() => showToast("已复制链接到剪贴板"))
-                    .catch(() => showToast("复制失败", true));
-                }}
-                onRevealFile={(path) =>
-                  api.revealInFolder(path).catch((e) => showToast(String(e), true))
-                }
-                onOpenNewTask={() => {
-                  setDroppedTorrent(null);
-                  setPrefillSource(undefined);
-                  setAddModalOpen(true);
-                }}
+                onSelectTask={handleSelectTask}
+                onPause={handlePauseTask}
+                onResume={handleResumeTask}
+                onRetry={handleRetryTask}
+                onDelete={handleAskDelete}
+                onCopySource={handleCopySource}
+                onRevealFile={handleRevealFile}
+                onOpenNewTask={handleOpenNewTask}
               />
 
               <TaskDetailDrawer
@@ -328,6 +625,9 @@ export const App: React.FC = () => {
           setPrefillSource(undefined);
         }}
         onSubmitted={(msg) => showToast(msg)}
+        onDuplicatesDetected={(request, duplicates) =>
+          setDuplicatePrompt({ request, duplicates })
+        }
         onError={(err) => showToast(err, true)}
       />
 
@@ -341,6 +641,12 @@ export const App: React.FC = () => {
           setPrefillSource(source);
           setAddModalOpen(true);
         }}
+      />
+
+      <DuplicateTaskModal
+        payload={duplicatePrompt}
+        onClose={() => setDuplicatePrompt(null)}
+        onResolve={handleResolveDuplicate}
       />
 
       {deleteDialogTask && (
@@ -374,7 +680,12 @@ export const App: React.FC = () => {
               </button>
               <button
                 className="primary-btn"
-                style={{ background: "var(--danger)", color: "#ffffff", borderColor: "transparent", boxShadow: "none" }}
+                style={{
+                  background: "var(--danger)",
+                  color: "#ffffff",
+                  borderColor: "transparent",
+                  boxShadow: "none",
+                }}
                 onClick={handleConfirmDelete}
               >
                 确认删除

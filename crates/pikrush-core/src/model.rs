@@ -75,6 +75,9 @@ pub struct DownloadTask {
     pub source: String,
     pub save_dir: String,
     pub file_path: Option<String>,
+    /// Exact path of active temporary `.pikrush.part` cache file (supports custom cache_dir & bulletproof resume).
+    #[serde(default)]
+    pub temp_path: Option<String>,
     pub status: TaskStatus,
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
@@ -130,17 +133,33 @@ fn default_true() -> bool {
     true
 }
 
+fn default_disk_cache_mb() -> u32 {
+    64
+}
+
 fn default_cf_mode() -> String {
     "domains".to_string()
 }
 
 fn default_cf_domains() -> String {
-    "github.com, raw.githubusercontent.com, objects.githubusercontent.com, release-assets.githubusercontent.com, codeload.github.com, huggingface.co, download.nvidia.com, us.download.nvidia.com, archive.org, sourceforge.net".to_string()
+    "github.com, raw.githubusercontent.com, objects.githubusercontent.com, release-assets.githubusercontent.com, codeload.github.com, huggingface.co, archive.org, sourceforge.net".to_string()
+}
+
+fn default_update_repo() -> String {
+    "kaiyang-gif/pikrush".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     pub download_dir: String,
+    /// Optional custom directory for temporary `.pikrush.part` / HLS / DASH cache files.
+    /// When empty, temporary cache files are placed next to target files in `download_dir`.
+    #[serde(default)]
+    pub cache_dir: String,
+    /// Total in-memory disk write cache budget in MiB (8..=512, default 64 MiB).
+    /// Distributed across HTTP segment workers and passed to aria2c `--disk-cache`.
+    #[serde(default = "default_disk_cache_mb")]
+    pub disk_cache_mb: u32,
     pub max_concurrent_downloads: u32,
     pub http_threads: u32,
     /// 0 means unlimited bandwidth (default).
@@ -153,7 +172,7 @@ pub struct EngineSettings {
     pub enable_upnp: bool,
     pub seed_after_complete: bool,
     pub user_agent: String,
-    /// Monitor system clipboard for magnet / torrent / thunder links.
+    /// Monitor system clipboard for magnet / torrent / thunder / direct download links.
     #[serde(default = "default_true")]
     pub clipboard_monitor: bool,
     /// Bring window to front and open quick-add popup when clipboard link is detected.
@@ -186,6 +205,12 @@ pub struct EngineSettings {
     /// Comma-separated hostnames accelerated via Cloudflare Worker when mode == "domains".
     #[serde(default = "default_cf_domains")]
     pub cf_worker_domains: String,
+    /// Automatically check GitHub Releases for new PikRush versions on startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// GitHub repo in "owner/repo" format for 1-click online updates.
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
 }
 
 impl Default for EngineSettings {
@@ -199,6 +224,8 @@ impl Default for EngineSettings {
 
         Self {
             download_dir,
+            cache_dir: String::new(),
+            disk_cache_mb: default_disk_cache_mb(),
             max_concurrent_downloads: 5,
             http_threads: 16,
             max_download_speed_bps: 0, // Unlimited by default
@@ -219,8 +246,56 @@ impl Default for EngineSettings {
             cf_worker_token: String::new(),
             cf_worker_mode: default_cf_mode(),
             cf_worker_domains: default_cf_domains(),
+            auto_check_updates: true,
+            update_repo: default_update_repo(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicatePolicy {
+    Overwrite,
+    Skip,
+    Rename,
+    ResumeExisting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateTaskMatch {
+    pub input_source: String,
+    pub normalized_source: String,
+    pub existing_task_id: String,
+    pub existing_name: String,
+    pub existing_status: TaskStatus,
+    pub existing_progress: f64,
+    pub existing_total_bytes: u64,
+    pub existing_downloaded_bytes: u64,
+    pub existing_file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_name: String,
+    pub release_notes: String,
+    pub release_url: String,
+    pub asset_name: Option<String>,
+    pub download_url: Option<String>,
+    pub asset_size: u64,
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProgressEvent {
+    pub stage: String, // "downloading" | "launching" | "error"
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub progress: f64,
+    pub speed_bps: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +312,9 @@ pub struct AddTaskRequest {
     /// Optional separate audio URL for DASH (e.g. Bilibili / YouTube) highest-quality video+audio merging.
     #[serde(default)]
     pub audio_url: Option<String>,
+    /// How to handle links that duplicate an existing task (None defaults to Rename for API compat).
+    #[serde(default)]
+    pub duplicate_policy: Option<DuplicatePolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

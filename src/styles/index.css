@@ -1543,3 +1543,85 @@ body,
     min-width: 210px;
   }
 }
+
+/* Online Hot-Update Banner */
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 22px;
+  background: linear-gradient(90deg, rgba(212, 175, 55, 0.14) 0%, rgba(20, 18, 13, 0.94) 65%);
+  border-bottom: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.update-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.update-banner-pill {
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--gold-gradient);
+  color: var(--accent-on-solid);
+  flex-shrink: 0;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Duplicate Link Modal */
+.dup-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dup-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dup-item-name {
+  font-size: 13px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dup-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--accent-text);
+}
+
+.dup-modal-footer {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dup-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+

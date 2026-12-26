@@ -1,5 +1,7 @@
 let currentTab = null;
-let mediaItems = [];
+let focusedMedia = [];
+let otherMedia = [];
+let showOthers = false;
 let fileLinks = [];
 
 function showToast(text) {
@@ -25,7 +27,7 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
-function sendTask(item, btnEl) {
+function sendTask(item, btnEl, isMediaStream = false) {
   if (btnEl) {
     btnEl.disabled = true;
     btnEl.textContent = "发送中...";
@@ -39,6 +41,7 @@ function sendTask(item, btnEl) {
       ext: item.type === "webm" ? "webm" : item.type ? "mp4" : undefined,
       referer: item.referer || currentTab?.url || "",
       origin: item.origin || "",
+      isMediaStream,
       focusWindow: true,
     },
     (resp) => {
@@ -57,28 +60,30 @@ function sendTask(item, btnEl) {
 }
 
 function renderMedia() {
-  document.getElementById("count-media").textContent = String(mediaItems.length);
+  document.getElementById("count-media").textContent = String(focusedMedia.length);
   const heroBox = document.getElementById("hero-best-box");
   const container = document.getElementById("media-list");
 
-  if (mediaItems.length === 0) {
+  if (focusedMedia.length === 0 && otherMedia.length === 0) {
     heroBox.style.display = "none";
-    container.innerHTML = `<div class="empty">当前页面暂未嗅探到视频流。<br/>请先点击播放网页视频，PikRush 会自动识别最高画质（MP4 / HLS / 抖音 / B站）。</div>`;
+    container.innerHTML = `<div class="empty">当前页面暂未嗅探到视频流。<br/>请先点击播放您要下载的视频，PikRush 将自动锁定该视频的最高画质。</div>`;
     return;
   }
 
-  const best = mediaItems[0];
+  const primaryList = focusedMedia.length > 0 ? focusedMedia : otherMedia;
+  const best = primaryList[0];
   heroBox.style.display = "flex";
-  document.getElementById("hero-badge").textContent = `★ ${best.badge || "最高画质"}`;
+  document.getElementById("hero-badge").textContent = `🎯 当前视频 · ${best.badge || "最高画质"}`;
   document.getElementById("hero-title").textContent = best.title || currentTab?.title || best.url;
 
-  container.innerHTML = mediaItems
-    .map(
-      (item, idx) => `
+  const lookup = new Map();
+  const buildCard = (item, key, isTop) => {
+    lookup.set(key, item);
+    return `
     <div class="card">
       <div class="card-main">
         <div class="card-tags">
-          <span class="gold-badge">${idx === 0 ? "★ " : ""}${escapeHtml(item.badge || "视频")}</span>
+          <span class="gold-badge">${isTop ? "★ 最高 · " : ""}${escapeHtml(item.badge || "视频")}</span>
           ${item.size > 0 ? `<span class="card-size">${formatBytes(item.size)}</span>` : ""}
           ${item.audioUrl ? `<span class="card-size">音画合并</span>` : ""}
         </div>
@@ -86,29 +91,57 @@ function renderMedia() {
         <div class="card-url" title="${escapeHtml(item.url)}">${escapeHtml(item.url)}</div>
       </div>
       <div class="card-actions">
-        <button class="mini-ghost btn-copy" data-idx="${idx}">复制</button>
-        <button class="mini-gold btn-dl" data-idx="${idx}">下载</button>
+        <button class="mini-ghost btn-copy" data-key="${key}">复制</button>
+        <button class="mini-gold btn-dl" data-key="${key}">下载</button>
       </div>
-    </div>`
-    )
+    </div>`;
+  };
+
+  let html = primaryList
+    .slice(0, 10)
+    .map((item, idx) => buildCard(item, `f_${idx}`, idx === 0))
     .join("");
+
+  if (focusedMedia.length > 0 && otherMedia.length > 0) {
+    html += `<button id="btn-toggle-others" class="mini-ghost" style="width:100%;margin-top:8px;padding:7px;">${
+      showOthers
+        ? "收起页面其他预加载视频 ▲"
+        : `查看页面其他预加载视频 (${otherMedia.length}) ▾`
+    }</button>`;
+    if (showOthers) {
+      html += otherMedia
+        .slice(0, 12)
+        .map((item, idx) => buildCard(item, `o_${idx}`, false))
+        .join("");
+    }
+  }
+
+  container.innerHTML = html;
 
   container.querySelectorAll(".btn-dl").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const idx = parseInt(btn.getAttribute("data-idx") || "0", 10);
-      if (mediaItems[idx]) sendTask(mediaItems[idx], btn);
+      const target = lookup.get(btn.getAttribute("data-key"));
+      if (target) sendTask(target, btn, true);
     });
   });
 
   container.querySelectorAll(".btn-copy").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const idx = parseInt(btn.getAttribute("data-idx") || "0", 10);
-      if (mediaItems[idx]) {
-        await navigator.clipboard.writeText(mediaItems[idx].url);
+      const target = lookup.get(btn.getAttribute("data-key"));
+      if (target) {
+        await navigator.clipboard.writeText(target.url);
         showToast("已复制视频真实地址");
       }
     });
   });
+
+  const toggleBtn = document.getElementById("btn-toggle-others");
+  if (toggleBtn) {
+    toggleBtn.addEventListener("click", () => {
+      showOthers = !showOthers;
+      renderMedia();
+    });
+  }
 }
 
 function renderFiles() {
@@ -141,13 +174,12 @@ function renderFiles() {
   container.querySelectorAll(".btn-file-dl").forEach((btn) => {
     btn.addEventListener("click", () => {
       const idx = parseInt(btn.getAttribute("data-idx") || "0", 10);
-      if (fileLinks[idx]) sendTask(fileLinks[idx], btn);
+      if (fileLinks[idx]) sendTask(fileLinks[idx], btn, false);
     });
   });
 }
 
 async function init() {
-  // Tabs
   document.querySelectorAll(".tab").forEach((tabBtn) => {
     tabBtn.addEventListener("click", () => {
       document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
@@ -157,7 +189,6 @@ async function init() {
     });
   });
 
-  // Check PikRush desktop bridge
   chrome.runtime.sendMessage({ type: "CHECK_BRIDGE" }, (res) => {
     const pill = document.getElementById("bridge-pill");
     const txt = document.getElementById("bridge-text");
@@ -171,7 +202,6 @@ async function init() {
     }
   });
 
-  // Load settings
   chrome.runtime.sendMessage({ type: "GET_SETTINGS" }, (s) => {
     if (!s) return;
     document.getElementById("opt-auto-intercept").checked = !!s.autoInterceptDownloads;
@@ -195,17 +225,27 @@ async function init() {
   });
 
   document.getElementById("btn-dl-highest").addEventListener("click", (e) => {
-    if (mediaItems[0]) sendTask(mediaItems[0], e.currentTarget);
+    const best = focusedMedia[0] || otherMedia[0];
+    if (best) sendTask(best, e.currentTarget, true);
   });
 
-  // Query active tab media & file links
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   currentTab = tab || null;
 
   if (tab?.id) {
-    chrome.runtime.sendMessage({ type: "GET_TAB_MEDIA", tabId: tab.id }, (resp) => {
-      mediaItems = resp?.ok && Array.isArray(resp.items) ? resp.items : [];
-      renderMedia();
+    // Ask content script for active-video-isolated streams first; fallback to raw tab list
+    chrome.tabs.sendMessage(tab.id, { type: "GET_ACTIVE_VIDEO_MEDIA" }, (resp) => {
+      if (!chrome.runtime.lastError && resp?.ok) {
+        focusedMedia = Array.isArray(resp.focused) ? resp.focused : [];
+        otherMedia = Array.isArray(resp.others) ? resp.others : [];
+        renderMedia();
+      } else {
+        chrome.runtime.sendMessage({ type: "GET_TAB_MEDIA", tabId: tab.id }, (fallback) => {
+          focusedMedia = fallback?.ok && Array.isArray(fallback.items) ? fallback.items : [];
+          otherMedia = [];
+          renderMedia();
+        });
+      }
     });
 
     chrome.tabs.sendMessage(tab.id, { type: "SCAN_PAGE_LINKS" }, (resp) => {

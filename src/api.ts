@@ -3,10 +3,14 @@ import type {
   AddTorrentBytesRequest,
   ClipboardDetectedPayload,
   DownloadTask,
+  DuplicatePromptPayload,
+  DuplicateTaskMatch,
   EngineSettings,
   EngineSnapshot,
   TorrentPreviewRequest,
   TorrentPreviewResponse,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from "./types";
 
 declare global {
@@ -50,6 +54,16 @@ export const api = {
       return tauriInvoke<EngineSnapshot>("get_snapshot");
     }
     return httpJson<EngineSnapshot>("/api/snapshot");
+  },
+
+  async checkDuplicates(source: string): Promise<DuplicateTaskMatch[]> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DuplicateTaskMatch[]>("check_duplicates", { source });
+    }
+    return httpJson<DuplicateTaskMatch[]>("/api/tasks/check-duplicates", {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    });
   },
 
   async addTasks(request: AddTaskRequest): Promise<DownloadTask[]> {
@@ -163,7 +177,7 @@ export const api = {
     });
   },
 
-  async pickDirectory(defaultPath?: string): Promise<string | null> {
+  async pickDirectory(defaultPath?: string, title = "选择下载保存目录"): Promise<string | null> {
     if (!isTauriRuntime()) {
       return null;
     }
@@ -172,7 +186,7 @@ export const api = {
       directory: true,
       multiple: false,
       defaultPath,
-      title: "选择下载保存目录",
+      title,
     });
     return typeof selected === "string" ? selected : null;
   },
@@ -187,6 +201,40 @@ export const api = {
     if (isTauriRuntime()) {
       await tauriInvoke("reveal_in_folder", { path });
     }
+  },
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<UpdateCheckResult>("check_for_updates");
+    }
+    return httpJson<UpdateCheckResult>("/api/update/check");
+  },
+
+  async installOnlineUpdate(downloadUrl: string, assetName: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("install_online_update", {
+        downloadUrl,
+        assetName,
+      });
+    }
+  },
+
+  subscribeUpdateProgress(onProgress: (evt: UpdateProgressEvent) => void): () => void {
+    if (!isTauriRuntime()) return () => {};
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen<UpdateProgressEvent>("update-progress", (event) => {
+        if (!cancelled) onProgress(event.payload);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
   },
 
   subscribeSnapshots(onSnapshot: (snap: EngineSnapshot) => void): () => void {
@@ -253,6 +301,33 @@ export const api = {
     let cancelled = false;
     import("@tauri-apps/api/event").then(({ listen }) => {
       listen<ClipboardDetectedPayload>("clipboard-link-detected", (event) => {
+        if (!cancelled) {
+          onDetected(event.payload);
+        }
+      }).then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  },
+
+  subscribeDuplicateDetected(
+    onDetected: (payload: DuplicatePromptPayload) => void
+  ): () => void {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen<DuplicatePromptPayload>("duplicate-link-detected", (event) => {
         if (!cancelled) {
           onDetected(event.payload);
         }

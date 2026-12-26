@@ -5,8 +5,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use pikrush_core::{
     extract_clipboard_download_links, AddTaskRequest, AddTorrentBytesRequest, DownloadManager,
-    DownloadTask, EngineSettings, EngineSnapshot, TorrentPreviewRequest, TorrentPreviewResponse,
-    UpdateTorrentFilesRequest,
+    DownloadTask, DuplicateTaskMatch, EngineSettings, EngineSnapshot, TorrentPreviewRequest,
+    TorrentPreviewResponse, UpdateTorrentFilesRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -38,6 +38,12 @@ struct ClipboardDetectedPayload {
     raw: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct DuplicatePromptPayload {
+    request: AddTaskRequest,
+    duplicates: Vec<DuplicateTaskMatch>,
+}
+
 #[derive(Debug, Deserialize)]
 struct BridgeAddTaskRequest {
     #[serde(flatten)]
@@ -49,6 +55,14 @@ struct BridgeAddTaskRequest {
 #[tauri::command]
 async fn get_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     Ok(state.manager.snapshot().await)
+}
+
+#[tauri::command]
+async fn check_duplicates(
+    state: State<'_, AppState>,
+    source: String,
+) -> Result<Vec<DuplicateTaskMatch>, String> {
+    Ok(state.manager.find_duplicates(&source).await)
 }
 
 #[tauri::command]
@@ -183,6 +197,76 @@ async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn check_for_updates(
+    state: State<'_, AppState>,
+) -> Result<pikrush_core::UpdateCheckResult, String> {
+    let settings = state.manager.get_settings().await;
+    pikrush_core::updater::check_for_updates(
+        &state.manager.http_client(),
+        &settings,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_online_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    let settings = state.manager.get_settings().await;
+    let app_for_prog = app.clone();
+    let installer_path = pikrush_core::updater::download_update_installer(
+        state.manager.http_client(),
+        &download_url,
+        &asset_name,
+        &settings,
+        move |evt| {
+            let _ = app_for_prog.emit("update-progress", &evt);
+        },
+    )
+    .await
+    .map_err(|e| {
+        let _ = app.emit(
+            "update-progress",
+            &pikrush_core::UpdateProgressEvent {
+                stage: "error".to_string(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                progress: 0.0,
+                speed_bps: 0,
+                message: format!("更新下载失败: {e}"),
+            },
+        );
+        e.to_string()
+    })?;
+
+    // Shut down aria2c & active handles cleanly so Windows NSIS installer can replace files without locks
+    state.manager.shutdown().await;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new(&installer_path)
+            .spawn()
+            .map_err(|e| format!("无法启动安装程序: {e}"))?;
+        app.exit(0);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let _ = app
+            .opener()
+            .open_path(installer_path.to_string_lossy().to_string(), None::<&str>);
+    }
+
+    Ok(())
+}
+
 fn show_and_focus_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -281,6 +365,28 @@ async fn bridge_add_task(
     AxumState(state): AxumState<BridgeState>,
     Json(req): Json<BridgeAddTaskRequest>,
 ) -> impl IntoResponse {
+    if req.task.duplicate_policy.is_none() {
+        let duplicates = state.manager.find_duplicates(&req.task.source).await;
+        if !duplicates.is_empty() {
+            show_and_focus_main(&state.app);
+            let payload = DuplicatePromptPayload {
+                request: req.task,
+                duplicates: duplicates.clone(),
+            };
+            let _ = state.app.emit("duplicate-link-detected", &payload);
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "duplicate_prompt": true,
+                    "duplicates": duplicates,
+                    "tasks": []
+                })),
+            )
+                .into_response();
+        }
+    }
+
     match state.manager.add_tasks(req.task).await {
         Ok(tasks) => {
             if req.focus_window {
@@ -387,7 +493,7 @@ fn setup_system_tray(app: &tauri::App, manager: Arc<DownloadManager>) -> tauri::
 fn spawn_clipboard_watcher(app_handle: AppHandle, manager: Arc<DownloadManager>) {
     tauri::async_runtime::spawn(async move {
         let mut last_seen = app_handle.clipboard().read_text().unwrap_or_default();
-        let mut interval = tokio::time::interval(Duration::from_millis(850));
+        let mut interval = tokio::time::interval(Duration::from_millis(200));
 
         loop {
             interval.tick().await;
@@ -515,6 +621,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            check_duplicates,
             add_tasks,
             preview_torrent_bytes,
             add_torrent_bytes,
@@ -530,6 +637,8 @@ pub fn run() {
             update_settings,
             open_path,
             reveal_in_folder,
+            check_for_updates,
+            install_online_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PikRush Tauri application");

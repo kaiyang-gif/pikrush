@@ -1,6 +1,6 @@
 use crate::http_engine::{
-    apply_custom_headers, ensure_unique_file_path, resolve_accelerated_url, HttpRunOutcome,
-    LiveSegmentProgress,
+    apply_custom_headers, ensure_unique_file_path, finalize_temp_file, resolve_accelerated_url,
+    HttpRunOutcome, LiveSegmentProgress,
 };
 use crate::model::EngineSettings;
 use crate::ratelimit::RateLimiter;
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{watch, Semaphore};
 use tracing::{info, warn};
 use url::Url;
@@ -200,7 +200,12 @@ pub async fn run_hls_download(
     all_urls.extend(playlist.segment_urls);
 
     let total_segs = all_urls.len();
-    let temp_dir = save_dir.join(format!(
+    let cache_root = if !settings.cache_dir.trim().is_empty() {
+        PathBuf::from(settings.cache_dir.trim())
+    } else {
+        save_dir.clone()
+    };
+    let temp_dir = cache_root.join(format!(
         ".pikrush_hls_{}",
         uuid::Uuid::new_v4().simple()
     ));
@@ -316,15 +321,16 @@ pub async fn run_hls_download(
         return Err(err);
     }
 
-    // Stitch downloaded segments in exact order
+    // Stitch downloaded segments in exact order using a 1 MiB write buffer inside temp_dir
     let stem = base_name
         .trim_end_matches(".m3u8")
         .trim_end_matches(".mp4")
         .trim_end_matches(".ts");
     let raw_ext = if playlist.is_fmp4 { "mp4" } else { "ts" };
-    let stitched_path = ensure_unique_file_path(&save_dir, &format!("{stem}.{raw_ext}"));
+    let staged_stitched = temp_dir.join(format!("stitched.{raw_ext}"));
 
-    let mut out = tokio::fs::File::create(&stitched_path).await?;
+    let out_file = tokio::fs::File::create(&staged_stitched).await?;
+    let mut out = BufWriter::with_capacity(1024 * 1024, out_file);
     let mut total_written = 0u64;
     for idx in 0..total_segs {
         let seg_path = temp_dir.join(format!("{idx:06}.seg"));
@@ -334,6 +340,9 @@ pub async fn run_hls_download(
     }
     out.flush().await?;
     drop(out);
+
+    let stitched_path = ensure_unique_file_path(&save_dir, &format!("{stem}.{raw_ext}"));
+    finalize_temp_file(&staged_stitched, &stitched_path).await?;
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 
     // If it's a .ts stream and `ffmpeg` is available on the user's machine, remux losslessly to .mp4

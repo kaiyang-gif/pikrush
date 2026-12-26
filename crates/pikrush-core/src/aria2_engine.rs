@@ -121,7 +121,7 @@ impl Aria2BtEngine {
             .arg("--allow-overwrite=true")
             .arg("--auto-file-renaming=false")
             .arg("--file-allocation=none")
-            .arg("--disk-cache=64M")
+            .arg(format!("--disk-cache={}M", settings.disk_cache_mb.clamp(8, 512)))
             .arg("--follow-torrent=true")
             .arg("--bt-save-metadata=true")
             .arg("--bt-load-saved-metadata=true")
@@ -147,7 +147,7 @@ impl Aria2BtEngine {
                 settings.max_upload_speed_bps
             ))
             .arg(format!("--save-session={}", session_file.display()))
-            .arg("--save-session-interval=30")
+            .arg("--save-session-interval=15")
             .arg("--quiet=true");
 
         if session_file.exists() {
@@ -221,14 +221,14 @@ impl Aria2BtEngine {
             shutdown_flag: AtomicBool::new(false),
         };
 
-        // Wait up to 4 seconds for aria2c JSON-RPC to become ready
+        // Wait up to 4 seconds for aria2c JSON-RPC to become ready (fast 30ms poll for snappy startup)
         let mut ready = false;
-        for _ in 0..40 {
+        for _ in 0..130 {
             if engine.rpc_call("aria2.getVersion", vec![]).await.is_ok() {
                 ready = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
         if !ready {
             engine.stop().await;

@@ -1,7 +1,7 @@
-// PikRush Background Service Worker (MV3)
-// - Network-level video/HLS/DASH media sniffer (highest-res ranking)
-// - Automatic file download interception to PikRush desktop (127.0.0.1:16889)
-// - Automatic Cookie/Referer/UA header forwarding to eliminate 403 Forbidden
+// PikRush Background Service Worker v0.6.0 (MV3)
+// - Active-video-aware media sniffer (preserves videoId / descText / durationSec / pageUrl)
+// - Smart cross-origin header hygiene (prevents leaking page Cookies/Origin onto CDN downloads like NVIDIA -> zero 403!)
+// - Automatic NVIDIA confirmation.php unwrapping + browser download interception to PikRush (127.0.0.1:16889)
 
 const DEFAULT_SETTINGS = {
   bridgeUrl: "http://127.0.0.1:16889",
@@ -21,11 +21,8 @@ const FILE_EXT_INTERCEPT = new Set([
 const MEDIA_URL_RE = /\.(m3u8|mp4|webm|flv|mpd|mov|mkv|m4v)(\?|$|#)/i;
 const IGNORE_URL_RE = /\.(ts|m4s|jpg|jpeg|png|gif|webp|svg|css|js|woff2?|ico|vtt|srt)(\?|$)/i;
 
-// Per-tab sniffed media: Map<tabId, Map<dedupeKey, MediaItem>>
 const tabMedia = new Map();
-// Recent request headers cache: Map<requestId, { referer, origin, userAgent }>
 const reqHeadersCache = new Map();
-// Track URLs recently forwarded to avoid re-intercept loops
 const bypassedUrls = new Set();
 
 async function getSettings() {
@@ -36,7 +33,6 @@ async function getSettings() {
 async function saveSettings(next) {
   const merged = { ...(await getSettings()), ...next };
   await chrome.storage.local.set({ pikrushSettings: merged });
-  // Notify tabs about floating bar toggle
   const tabs = await chrome.tabs.query({});
   for (const t of tabs) {
     if (t.id) {
@@ -53,26 +49,47 @@ function getTabStore(tabId) {
   return tabMedia.get(tabId);
 }
 
-function normalizeKey(url) {
+function normalizeSpecialUrl(raw) {
   try {
-    const u = new URL(url);
-    // Keep path + differentiating query params (e.g. Douyin video_id / Bilibili id), drop volatile range params
-    u.searchParams.delete("range");
-    u.searchParams.delete("rbuf");
-    return u.origin + u.pathname + (u.search ? u.search.slice(0, 120) : "");
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase();
+    if (
+      (host.endsWith(".nvidia.cn") || host.endsWith(".nvidia.com")) &&
+      u.pathname.toLowerCase().includes("driverdownloads/confirmation.php")
+    ) {
+      const inner = u.searchParams.get("url");
+      if (inner) {
+        if (/^https?:\/\//i.test(inner)) return inner;
+        const p = inner.startsWith("/") ? inner : `/${inner}`;
+        const cdn = host.endsWith(".nvidia.cn") ? "cn.download.nvidia.com" : "us.download.nvidia.com";
+        return `https://${cdn}${p}`;
+      }
+    }
   } catch {
-    return url.slice(0, 180);
+    // ignore
+  }
+  return raw;
+}
+
+function sameRootSite(urlA, urlB) {
+  try {
+    const a = new URL(urlA).hostname.toLowerCase().split(".").slice(-2).join(".");
+    const b = new URL(urlB).hostname.toLowerCase().split(".").slice(-2).join(".");
+    return a && b && a === b;
+  } catch {
+    return false;
   }
 }
 
-function qualityScore(item) {
-  const pixels = (item.width || 0) * (item.height || 0);
-  const height = item.height || guessHeightFromLabel(item.qualityLabel) || guessHeightFromUrl(item.url);
-  const bitrate = item.bitrate || 0;
-  const size = item.size || 0;
-  const isMasterHls = item.type === "hls" ? 1 : 0;
-  // Prefer highest explicit pixel height, then bitrate, then content-length, then HLS
-  return height * 1e11 + pixels * 1e3 + bitrate * 10 + Math.min(size, 1e10) / 100 + isMasterHls * 5e10;
+function normalizeKey(url, videoId) {
+  try {
+    const u = new URL(url);
+    u.searchParams.delete("range");
+    u.searchParams.delete("rbuf");
+    return `${videoId || ""}|${u.origin}${u.pathname}${u.search ? u.search.slice(0, 120) : ""}`;
+  } catch {
+    return `${videoId || ""}|${url.slice(0, 180)}`;
+  }
 }
 
 function guessHeightFromLabel(label) {
@@ -91,6 +108,15 @@ function guessHeightFromLabel(label) {
 function guessHeightFromUrl(url) {
   const m = String(url).match(/(2160|1440|1080|720|540|480|360)p/i);
   return m ? parseInt(m[1], 10) : 0;
+}
+
+function qualityScore(item) {
+  const pixels = (item.width || 0) * (item.height || 0);
+  const height = item.height || guessHeightFromLabel(item.qualityLabel) || guessHeightFromUrl(item.url);
+  const bitrate = item.bitrate || 0;
+  const size = item.size || 0;
+  const isMasterHls = item.type === "hls" ? 1 : 0;
+  return height * 1e11 + pixels * 1e3 + bitrate * 10 + Math.min(size, 1e10) / 100 + isMasterHls * 5e10;
 }
 
 function formatQualityBadge(item) {
@@ -124,12 +150,17 @@ function addMediaItem(tabId, item) {
   if (!/^https?:\/\//i.test(item.url)) return;
 
   const store = getTabStore(tabId);
-  const key = normalizeKey(item.url);
+  const key = normalizeKey(item.url, item.videoId);
   const existing = store.get(key);
 
   const merged = {
     url: item.url,
     audioUrl: item.audioUrl || existing?.audioUrl || null,
+    videoId: item.videoId || existing?.videoId || "",
+    descText: item.descText || existing?.descText || "",
+    durationSec: item.durationSec || existing?.durationSec || 0,
+    isDetail: Boolean(item.isDetail || existing?.isDetail),
+    pageUrl: item.pageUrl || existing?.pageUrl || "",
     title: item.title || existing?.title || "",
     type: item.type || existing?.type || "mp4",
     width: Math.max(item.width || 0, existing?.width || 0),
@@ -148,11 +179,10 @@ function addMediaItem(tabId, item) {
 
   store.set(key, merged);
 
-  // Cap per tab at 60 highest-score entries
-  if (store.size > 60) {
-    const sorted = Array.from(store.entries()).sort((a, b) => b[1].score - a[1].score);
+  if (store.size > 100) {
+    const sorted = Array.from(store.entries()).sort((a, b) => b[1].timestamp - a[1].timestamp);
     store.clear();
-    for (const [k, v] of sorted.slice(0, 50)) {
+    for (const [k, v] of sorted.slice(0, 75)) {
       store.set(k, v);
     }
   }
@@ -171,13 +201,14 @@ function getSortedTabMedia(tabId) {
 }
 
 function updateTabBadge(tabId) {
-  const count = tabMedia.get(tabId)?.size || 0;
+  const store = tabMedia.get(tabId);
+  const count = store ? store.size : 0;
   chrome.action.setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : "" }).catch(() => {});
   chrome.action.setBadgeBackgroundColor({ tabId, color: "#D4AF37" }).catch(() => {});
   chrome.action.setBadgeTextColor?.({ tabId, color: "#110E05" }).catch?.(() => {});
 }
 
-let notifyTimers = new Map();
+const notifyTimers = new Map();
 function notifyTabMedia(tabId) {
   if (notifyTimers.has(tabId)) return;
   notifyTimers.set(
@@ -186,12 +217,11 @@ function notifyTabMedia(tabId) {
       notifyTimers.delete(tabId);
       const list = getSortedTabMedia(tabId);
       chrome.tabs.sendMessage(tabId, { type: "TAB_MEDIA_UPDATED", items: list }).catch(() => {});
-    }, 300)
+    }, 220)
   );
 }
 
-// Parse HLS Master playlist to extract exact highest resolution variant!
-async function inspectHlsMaster(tabId, m3u8Url, headers) {
+async function inspectHlsMaster(tabId, m3u8Url, headers, pageUrl) {
   try {
     const resp = await fetch(m3u8Url, {
       credentials: "include",
@@ -226,20 +256,20 @@ async function inspectHlsMaster(tabId, m3u8Url, headers) {
             referer: headers.referer,
             origin: headers.origin,
             userAgent: headers.userAgent,
+            pageUrl: pageUrl || headers.referer || "",
             sourceTag: "hls-variant",
           });
         } catch {
-          // ignore invalid relative URL
+          // ignore
         }
         break;
       }
     }
   } catch {
-    // CORS or network error; keep master m3u8 url which PikRush Rust engine also auto-selects highest res for
+    // keep master m3u8 fallback
   }
 }
 
-// Capture outgoing request headers so we know exact Referer/Origin/UA for each media request
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (details.tabId < 0) return;
@@ -260,7 +290,6 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
   ["requestHeaders", "extraHeaders"]
 );
 
-// Sniff video / HLS / media responses across all tabs
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
@@ -287,19 +316,12 @@ chrome.webRequest.onHeadersReceived.addListener(
     }
 
     const totalSize = Math.max(contentLength, contentRangeTotal);
-    const isHls =
-      contentType.includes("mpegurl") ||
-      /\.m3u8(\?|$|#)/i.test(url);
-    const isVideoMime =
-      contentType.startsWith("video/") && !contentType.includes("mp2t");
+    const isHls = contentType.includes("mpegurl") || /\.m3u8(\?|$|#)/i.test(url);
+    const isVideoMime = contentType.startsWith("video/") && !contentType.includes("mp2t");
     const isMediaUrl = MEDIA_URL_RE.test(url) && !IGNORE_URL_RE.test(url);
 
     if (!isHls && !isVideoMime && !isMediaUrl) return;
-
-    // Ignore tiny non-HLS clips (< 150 KB, usually ad trackers or thumbnails)
     if (!isHls && totalSize > 0 && totalSize < 150 * 1024) return;
-
-    // Skip single chunk range requests of raw .m4s segments unless from known player hook
     if (!isHls && /\.m4s(\?|$)/i.test(url)) return;
 
     const type = isHls ? "hls" : url.toLowerCase().includes(".webm") ? "webm" : "mp4";
@@ -310,18 +332,18 @@ chrome.webRequest.onHeadersReceived.addListener(
       referer: reqHdrs.referer || details.initiator || "",
       origin: reqHdrs.origin || "",
       userAgent: reqHdrs.userAgent || "",
+      pageUrl: reqHdrs.referer || "",
       sourceTag: "network",
     });
 
     if (isHls) {
-      inspectHlsMaster(details.tabId, url, reqHdrs);
+      inspectHlsMaster(details.tabId, url, reqHdrs, reqHdrs.referer || "");
     }
   },
   { urls: ["http://*/*", "https://*/*"] },
   ["responseHeaders"]
 );
 
-// Clean up tab cache on navigation / close
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMedia.delete(tabId);
 });
@@ -333,11 +355,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
-// Build Cookie header for a URL using chrome.cookies so authenticated/Douyin/Bilibili downloads never 403
-async function getCookieHeaderForUrl(targetUrl, refererUrl) {
+// Only read cookies actually matching the target URL (never leak unrelated site cookies onto CDNs!)
+async function getCookieHeaderForUrl(targetUrl, refererUrl, isMediaStream) {
   const cookieMap = new Map();
   const urlsToCheck = [targetUrl];
-  if (refererUrl && /^https?:\/\//i.test(refererUrl)) {
+  // Only include referer cookies for same-site or protected video streams (e.g., Bilibili/Douyin CDN)
+  if (isMediaStream && refererUrl && /^https?:\/\//i.test(refererUrl)) {
+    urlsToCheck.push(refererUrl);
+  } else if (refererUrl && sameRootSite(targetUrl, refererUrl)) {
     urlsToCheck.push(refererUrl);
   }
   for (const u of urlsToCheck) {
@@ -372,23 +397,40 @@ async function pingBridge(bridgeUrl) {
   }
 }
 
-async function sendToPikRush({ url, audioUrl, fileName, referer, origin, userAgent, focusWindow }) {
+async function sendToPikRush({
+  url,
+  audioUrl,
+  fileName,
+  referer,
+  origin,
+  userAgent,
+  isMediaStream,
+  focusWindow,
+}) {
   const settings = await getSettings();
   const bridge = settings.bridgeUrl.replace(/\/$/, "");
+  const cleanUrl = normalizeSpecialUrl(url);
 
   const headers = {};
-  if (referer) headers["Referer"] = referer;
-  if (origin) headers["Origin"] = origin;
   if (userAgent) headers["User-Agent"] = userAgent;
   else headers["User-Agent"] = navigator.userAgent;
 
-  if (/^https?:\/\//i.test(url)) {
-    const cookie = await getCookieHeaderForUrl(url, referer);
+  // Header hygiene: send Referer/Origin/Cookie for video streams or same-site links,
+  // avoid sending cross-origin Origin/Cookie onto public CDN binaries like NVIDIA Akamai!
+  if (isMediaStream) {
+    if (referer) headers["Referer"] = referer;
+    if (origin) headers["Origin"] = origin;
+  } else if (referer && sameRootSite(cleanUrl, referer)) {
+    headers["Referer"] = referer;
+  }
+
+  if (/^https?:\/\//i.test(cleanUrl)) {
+    const cookie = await getCookieHeaderForUrl(cleanUrl, referer, Boolean(isMediaStream));
     if (cookie) headers["Cookie"] = cookie;
   }
 
   const payload = {
-    source: url,
+    source: cleanUrl,
     file_name: fileName || undefined,
     start_immediately: true,
     headers: Object.keys(headers).length > 0 ? headers : undefined,
@@ -409,7 +451,6 @@ async function sendToPikRush({ url, audioUrl, fileName, referer, origin, userAge
   return resp.json();
 }
 
-// Auto-intercept browser file downloads and hand off to PikRush 16-thread desktop engine!
 chrome.downloads.onCreated.addListener(async (downloadItem) => {
   try {
     const url = downloadItem.finalUrl || downloadItem.url;
@@ -422,7 +463,6 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
     const settings = await getSettings();
     if (!settings.autoInterceptDownloads) return;
 
-    // Determine whether this download qualifies for interception
     const minBytes = (settings.minInterceptSizeMB || 3) * 1024 * 1024;
     const extMatch = (downloadItem.filename || url).match(/\.([a-z0-9]{2,8})(?:\?|$)/i);
     const ext = extMatch ? extMatch[1].toLowerCase() : "";
@@ -432,9 +472,8 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
     if (!qualifiesBySize && !qualifiesByExt) return;
 
     const status = await pingBridge(settings.bridgeUrl);
-    if (!status.online) return; // PikRush desktop is not running -> let Chrome download normally
+    if (!status.online) return;
 
-    // Cancel Chrome's download and send to PikRush with full Referer + Cookie + UA!
     await chrome.downloads.cancel(downloadItem.id);
     chrome.downloads.erase({ id: downloadItem.id }).catch(() => {});
 
@@ -448,6 +487,7 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
       url,
       fileName: fileName || undefined,
       referer: downloadItem.referrer || "",
+      isMediaStream: false,
       focusWindow: true,
     });
   } catch (err) {
@@ -455,7 +495,6 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
   }
 });
 
-// Right-click Context Menu
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -474,6 +513,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     await sendToPikRush({
       url: targetUrl,
       referer: info.pageUrl || tab?.url || "",
+      isMediaStream: info.mediaType === "video" || info.mediaType === "audio",
       focusWindow: true,
     });
   } catch (err) {
@@ -481,7 +521,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-// Message bus for content scripts & popup
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
@@ -496,6 +535,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
         sendResponse({ ok: true, count: tabId ? tabMedia.get(tabId)?.size || 0 : 0 });
+        return;
+      }
+
+      if (msg.type === "PAGE_ROUTE_CHANGED") {
+        const tabId = sender.tab?.id;
+        if (tabId && tabMedia.has(tabId)) {
+          // Prune stale un-tagged network streams from old route while keeping structured feed catalog (videoId)
+          const store = tabMedia.get(tabId);
+          for (const [k, v] of store.entries()) {
+            if (!v.videoId && v.pageUrl && v.pageUrl !== msg.url) {
+              store.delete(k);
+            }
+          }
+          updateTabBadge(tabId);
+        }
+        sendResponse({ ok: true });
         return;
       }
 
@@ -516,6 +571,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           referer: msg.referer || sender.tab?.url || "",
           origin: msg.origin || "",
           userAgent: msg.userAgent || "",
+          isMediaStream: Boolean(msg.isMediaStream),
           focusWindow: msg.focusWindow,
         });
         sendResponse({ ok: true, result });

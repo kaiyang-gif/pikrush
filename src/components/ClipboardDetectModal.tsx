@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { ClipboardCheck, FolderOpen, Magnet, SlidersHorizontal, X, Zap } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { ClipboardCheck, FolderOpen, Link2, Magnet, SlidersHorizontal, X, Zap } from "lucide-react";
 import { api, isTauriRuntime } from "../api";
 import type { ClipboardDetectedPayload, EngineSettings } from "../types";
 
@@ -11,12 +11,14 @@ interface ClipboardDetectModalProps {
   onOpenAdvanced: (source: string) => void;
 }
 
-function detectBadge(link: string): string {
+function detectBadge(link: string): { label: string; isBt: boolean } {
   const low = link.toLowerCase();
-  if (low.startsWith("magnet:?")) return "Magnet 磁力";
-  if (low.startsWith("thunder://")) return "迅雷链接";
-  if (low.endsWith(".torrent")) return "BT 种子";
-  return "下载链接";
+  if (low.startsWith("magnet:?")) return { label: "Magnet 磁力", isBt: true };
+  if (low.startsWith("thunder://")) return { label: "迅雷链接", isBt: false };
+  if (low.endsWith(".torrent")) return { label: "BT 种子", isBt: true };
+  if (low.includes(".m3u8")) return { label: "HLS 高清视频", isBt: false };
+  if (low.includes("nvidia.")) return { label: "NVIDIA 驱动", isBt: false };
+  return { label: "HTTP 直链", isBt: false };
 }
 
 export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
@@ -29,18 +31,16 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
   const [saveDir, setSaveDir] = useState(settings?.download_dir || "");
   const [submitting, setSubmitting] = useState(false);
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (payload) {
       setSaveDir(settings?.download_dir || "");
     }
   }, [payload, settings]);
 
-  if (!payload || payload.links.length === 0) return null;
-
-  const joined = payload.links.join("\n");
+  const joined = payload ? payload.links.join("\n") : "";
 
   const handleQuickDownload = async () => {
-    if (submitting) return;
+    if (!joined || submitting) return;
     setSubmitting(true);
     try {
       await onDownloadNow(joined, saveDir.trim() || undefined);
@@ -49,6 +49,23 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
       setSubmitting(false);
     }
   };
+
+  useEffect(() => {
+    if (!payload || payload.links.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Enter" && !e.shiftKey && !submitting) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== "BUTTON") {
+          e.preventDefault();
+          void handleQuickDownload();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [payload, joined, saveDir, submitting]);
+
+  if (!payload || payload.links.length === 0) return null;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -70,7 +87,7 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
                 检测到剪贴板中的下载链接
               </h2>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                已自动识别 {payload.links.length} 条链接，免手动配置 Tracker
+                已极速识别 {payload.links.length} 条链接 · 按 Enter 回车立即全速下载
               </div>
             </div>
           </div>
@@ -81,15 +98,22 @@ export const ClipboardDetectModal: React.FC<ClipboardDetectModalProps> = ({
 
         <div className="modal-body">
           <div className="clipboard-link-list">
-            {payload.links.map((link, idx) => (
-              <div key={idx} className="clipboard-link-item">
-                <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
-                  <Magnet size={13} color="var(--success)" />
-                  <span className="kind-tag">{detectBadge(link)}</span>
+            {payload.links.map((link, idx) => {
+              const badge = detectBadge(link);
+              return (
+                <div key={idx} className="clipboard-link-item">
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                    {badge.isBt ? (
+                      <Magnet size={13} color="var(--success)" />
+                    ) : (
+                      <Link2 size={13} color="var(--accent)" />
+                    )}
+                    <span className="kind-tag">{badge.label}</span>
+                  </div>
+                  <div className="clipboard-link-text mono">{link}</div>
                 </div>
-                <div className="clipboard-link-text mono">{link}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div className="field-group">

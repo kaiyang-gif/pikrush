@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         PikRush 黑金视频嗅探与高速下载助手（免开发者模式）
 // @namespace    https://github.com/kaiyang-gif/pikrush
-// @version      0.5.0
-// @description  无需开启浏览器开发者模式！自动嗅探网页最高分辨率视频（抖音无水印原画 / B站 4K DASH 音画合并 / HLS m3u8 / MP4）并接管磁力与文件链接至 PikRush 黑金桌面客户端高速下载。
+// @version      0.6.0
+// @description  无需开启浏览器开发者模式！精准锁定当前正在播放/点开的视频最高画质（彻底过滤推荐流杂音），支持抖音无水印原画、B站 4K DASH 音画合并、HLS m3u8、MP4，并自动接管磁力与文件链接至 PikRush 客户端。
 // @author       PikRush
 // @match        *://*/*
+// @updateURL    https://raw.githubusercontent.com/kaiyang-gif/pikrush/main/userscript/pikrush-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/kaiyang-gif/pikrush/main/userscript/pikrush-helper.user.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -29,19 +31,54 @@
   let showFloatingBar = GM_getValue("showFloatingBar", true);
   let interceptLinks = GM_getValue("interceptLinks", true);
 
-  // Per-page sniffed media map sorted by highest resolution
   const mediaMap = new Map();
   let sortedMedia = [];
   let dismissedVideos = new WeakSet();
   let activeVideo = null;
+  let lastInteractedVideo = null;
+  let lastInteractedAt = 0;
+  let lastHref = location.href;
   let dropdownOpen = false;
+  let showOtherVideos = false;
   let hostEl = null;
   let shadow = null;
   let toastHost = null;
 
   // ---------------------------------------------------------------------------
-  // 1. Bridge Communication via GM_xmlhttpRequest (no CORS / PNA issues)
+  // 1. Bridge Communication & Header Hygiene (prevents cross-origin CDN 403!)
   // ---------------------------------------------------------------------------
+  function sameRootSite(urlA, urlB) {
+    try {
+      const a = new URL(urlA).hostname.toLowerCase().split(".").slice(-2).join(".");
+      const b = new URL(urlB).hostname.toLowerCase().split(".").slice(-2).join(".");
+      return a && b && a === b;
+    } catch {
+      return false;
+    }
+  }
+
+  function normalizeSpecialUrl(raw) {
+    try {
+      const u = new URL(raw);
+      const host = u.hostname.toLowerCase();
+      if (
+        (host.endsWith(".nvidia.cn") || host.endsWith(".nvidia.com")) &&
+        u.pathname.toLowerCase().includes("driverdownloads/confirmation.php")
+      ) {
+        const inner = u.searchParams.get("url");
+        if (inner) {
+          if (/^https?:\/\//i.test(inner)) return inner;
+          const p = inner.startsWith("/") ? inner : `/${inner}`;
+          const cdn = host.endsWith(".nvidia.cn") ? "cn.download.nvidia.com" : "us.download.nvidia.com";
+          return `https://${cdn}${p}`;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return raw;
+  }
+
   function bridgeRequest(method, path, body) {
     return new Promise((resolve) => {
       try {
@@ -85,18 +122,34 @@
     return name;
   }
 
-  async function sendToPikRush({ url, audioUrl, fileName, ext, referer, origin, focusWindow = false }) {
+  async function sendToPikRush({
+    url,
+    audioUrl,
+    fileName,
+    ext,
+    referer,
+    origin,
+    isMediaStream = false,
+    focusWindow = false,
+  }) {
+    const cleanUrl = normalizeSpecialUrl(url);
     const headers = {
       "User-Agent": navigator.userAgent,
-      Referer: referer || location.href,
-      Origin: origin || location.origin,
     };
-    if (document.cookie) {
-      headers.Cookie = document.cookie;
+
+    // Only attach Referer / Origin / Cookie for video streams or same-site links;
+    // never leak page cookies/Origin onto third-party CDNs like NVIDIA Akamai!
+    if (isMediaStream) {
+      headers.Referer = referer || location.href;
+      headers.Origin = origin || location.origin;
+      if (document.cookie) headers.Cookie = document.cookie;
+    } else if (/^https?:\/\//i.test(cleanUrl) && sameRootSite(cleanUrl, location.href)) {
+      headers.Referer = referer || location.href;
+      if (document.cookie) headers.Cookie = document.cookie;
     }
 
     const payload = {
-      source: url,
+      source: cleanUrl,
       file_name: fileName ? sanitizeFileName(fileName, ext) : undefined,
       start_immediately: true,
       headers,
@@ -139,15 +192,29 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 3. Highest-Resolution Media Sniffer (Douyin / Bilibili / HLS / MP4)
+  // 3. Tagged Highest-Resolution Media Sniffer + Active-Video Isolation
   // ---------------------------------------------------------------------------
   function cleanTitle(raw) {
     return String(raw || document.title || "")
-      .replace(/\s*[-|_·]\s*(抖音|哔哩哔哩|bilibili|YouTube).*$/i, "")
+      .replace(/\s*[-|_·]\s*(抖音|哔哩哔哩|bilibili|YouTube|小红书).*$/i, "")
       .replace(/[\\/:*?"<>|\r\n\t]+/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 80);
+  }
+
+  function normalizeText(str) {
+    return String(str || "")
+      .replace(/[#@\s\p{P}]+/gu, "")
+      .toLowerCase();
+  }
+
+  function extractBilibiliVideoId() {
+    const bv = location.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i)?.[1];
+    const p = new URLSearchParams(location.search).get("p") || "1";
+    if (bv) return `${bv.toUpperCase()}_p${p}`;
+    const ep = location.pathname.match(/\/bangumi\/play\/(ep\d+|ss\d+)/i)?.[1];
+    return ep ? ep.toLowerCase() : "";
   }
 
   function scoreMedia(item) {
@@ -171,7 +238,7 @@
     if (item.height >= 2160) return "4K";
     if (item.height >= 1440) return "2K";
     if (item.height > 0) return `${item.height}P`;
-    if (item.type === "hls") return "HLS 自动最高画质";
+    if (item.type === "hls") return "HLS 最高画质";
     if (item.type === "dash") return "DASH 高清";
     return "MP4 视频";
   }
@@ -181,22 +248,23 @@
     for (const raw of items) {
       if (!raw || !raw.url || !/^https?:\/\//i.test(raw.url)) continue;
       if (/\.(ts|m4s|jpg|jpeg|png|webp|gif|svg|css|js|woff2?)(\?|$)/i.test(raw.url)) continue;
-      const key = `${raw.url}|${raw.height || 0}|${raw.audioUrl || ""}`;
+      const key = `${raw.videoId || ""}|${raw.url}|${raw.height || 0}|${raw.audioUrl || ""}`;
       const existing = mediaMap.get(key);
       const entry = {
         ...raw,
         badge: buildBadge(raw),
         score: scoreMedia(raw),
+        timestamp: Date.now(),
       };
-      if (!existing || entry.score > existing.score) {
+      if (!existing || entry.score > existing.score || (entry.isDetail && !existing.isDetail)) {
         mediaMap.set(key, entry);
         changed = true;
       }
     }
-    if (mediaMap.size > 150) {
+    if (mediaMap.size > 160) {
       const top = Array.from(mediaMap.entries())
-        .sort((a, b) => b[1].score - a[1].score)
-        .slice(0, 80);
+        .sort((a, b) => b[1].timestamp - a[1].timestamp)
+        .slice(0, 100);
       mediaMap.clear();
       for (const [k, v] of top) mediaMap.set(k, v);
     }
@@ -206,17 +274,21 @@
     }
   }
 
-  function scanDouyinObject(obj, depth = 0) {
+  function scanDouyinObject(obj, depth = 0, isDetailCtx = false) {
     if (!obj || typeof obj !== "object" || depth > 7) return;
     if (Array.isArray(obj)) {
       for (let i = 0; i < Math.min(obj.length, 40); i++) {
-        scanDouyinObject(obj[i], depth + 1);
+        scanDouyinObject(obj[i], depth + 1, isDetailCtx);
       }
       return;
     }
 
     if (obj.video && (Array.isArray(obj.video.bit_rate) || obj.video.play_addr)) {
-      const title = cleanTitle(obj.desc || obj.preview_title || document.title);
+      const awemeId = String(obj.aweme_id || obj.awemeId || obj.group_id || "").trim();
+      const rawDesc = String(obj.desc || obj.preview_title || "").trim();
+      const title = cleanTitle(rawDesc || document.title);
+      const rawDur = Number(obj.video.duration || obj.duration || 0);
+      const durationSec = rawDur > 1000 ? Math.round(rawDur / 1000) : Math.round(rawDur);
       const found = [];
 
       if (Array.isArray(obj.video.bit_rate)) {
@@ -240,6 +312,10 @@
 
           found.push({
             url,
+            videoId: awemeId,
+            descText: rawDesc.slice(0, 120),
+            durationSec,
+            isDetail: isDetailCtx,
             title,
             type: "mp4",
             width,
@@ -249,6 +325,7 @@
             qualityLabel: label,
             referer: location.href,
             origin: location.origin,
+            pageUrl: location.href,
             sourceTag: "douyin-hd",
           });
         }
@@ -259,6 +336,10 @@
         if (url) {
           found.push({
             url,
+            videoId: awemeId,
+            descText: rawDesc.slice(0, 120),
+            durationSec,
+            isDetail: isDetailCtx,
             title,
             type: "mp4",
             width: obj.video.width || 0,
@@ -267,6 +348,7 @@
             qualityLabel: obj.video.height ? `${obj.video.height}P` : "原画",
             referer: location.href,
             origin: location.origin,
+            pageUrl: location.href,
             sourceTag: "douyin-hd",
           });
         }
@@ -277,14 +359,10 @@
     }
 
     for (const k of Object.keys(obj)) {
-      if (
-        k === "aweme_list" ||
-        k === "aweme_detail" ||
-        k === "data" ||
-        k === "item_list" ||
-        k === "aweme"
-      ) {
-        scanDouyinObject(obj[k], depth + 1);
+      if (k === "aweme_detail" || k === "aweme") {
+        scanDouyinObject(obj[k], depth + 1, true);
+      } else if (k === "aweme_list" || k === "data" || k === "item_list" || k === "cards") {
+        scanDouyinObject(obj[k], depth + 1, isDetailCtx);
       }
     }
   }
@@ -302,6 +380,8 @@
         bestAudio?.baseUrl || bestAudio?.base_url || bestAudio?.backupUrl?.[0] || null;
 
       const title = cleanTitle(document.title);
+      const videoId = extractBilibiliVideoId();
+      const durationSec = Number(dash.duration || 0);
       const items = [];
       for (const v of dash.video) {
         const url = v.baseUrl || v.base_url || v.backupUrl?.[0];
@@ -318,6 +398,10 @@
         items.push({
           url,
           audioUrl,
+          videoId,
+          descText: title,
+          durationSec,
+          isDetail: true,
           title,
           type: "dash",
           width: w,
@@ -326,6 +410,7 @@
           qualityLabel: label,
           referer: location.href,
           origin: location.origin,
+          pageUrl: location.href,
           sourceTag: "bilibili-dash",
         });
       }
@@ -335,7 +420,7 @@
     }
   }
 
-  function inspectJsonPayload(text) {
+  function inspectJsonPayload(text, reqUrl = "") {
     if (!text || text.length < 40 || text.length > 6_000_000) return;
     if (
       !text.includes("bit_rate") &&
@@ -345,20 +430,22 @@
     ) {
       return;
     }
+    const isDetailReq = /aweme\/detail|playurl/i.test(reqUrl);
     try {
       const json = JSON.parse(text);
-      scanDouyinObject(json);
+      scanDouyinObject(json, 0, isDetailReq);
       scanBilibiliPlayInfo(json);
     } catch {
       const m3u8s = text.match(/https?:\/\/[^\s"'\\<>]+\.m3u8(?:\?[^\s"'\\<>]*)?/gi);
       if (m3u8s) {
         addSniffedMedia(
-          m3u8s.slice(0, 6).map((u) => ({
+          m3u8s.slice(0, 4).map((u) => ({
             url: u.replace(/\\\//g, "/"),
             title: cleanTitle(document.title),
             type: "hls",
             referer: location.href,
             origin: location.origin,
+            pageUrl: location.href,
             sourceTag: "page-json",
           }))
         );
@@ -366,7 +453,6 @@
     }
   }
 
-  // Hook page fetch()
   const origFetch = win.fetch;
   if (typeof origFetch === "function") {
     win.fetch = async function (...args) {
@@ -379,6 +465,7 @@
             type: "hls",
             referer: location.href,
             origin: location.origin,
+            pageUrl: location.href,
             sourceTag: "fetch-hls",
           },
         ]);
@@ -394,6 +481,7 @@
               type: "hls",
               referer: location.href,
               origin: location.origin,
+              pageUrl: location.href,
               sourceTag: "fetch-hls",
             },
           ]);
@@ -401,7 +489,7 @@
           res
             .clone()
             .text()
-            .then(inspectJsonPayload)
+            .then((txt) => inspectJsonPayload(txt, reqUrl))
             .catch(() => {});
         }
       } catch {
@@ -411,7 +499,6 @@
     };
   }
 
-  // Hook page XMLHttpRequest
   const origOpen = win.XMLHttpRequest?.prototype?.open;
   const origSend = win.XMLHttpRequest?.prototype?.send;
   if (origOpen && origSend) {
@@ -425,6 +512,7 @@
             type: "hls",
             referer: location.href,
             origin: location.origin,
+            pageUrl: location.href,
             sourceTag: "xhr-hls",
           },
         ]);
@@ -435,7 +523,7 @@
       this.addEventListener("load", function () {
         try {
           if (this.responseType === "" || this.responseType === "text") {
-            inspectJsonPayload(this.responseText);
+            inspectJsonPayload(this.responseText, this.__pikrushUrl || "");
           }
         } catch {
           // ignore
@@ -445,6 +533,39 @@
     };
   }
 
+  function handleRouteChange() {
+    if (location.href === lastHref) return;
+    lastHref = location.href;
+    dismissedVideos = new WeakSet();
+    dropdownOpen = false;
+    showOtherVideos = false;
+    for (const [k, v] of mediaMap.entries()) {
+      if (!v.videoId && v.pageUrl && v.pageUrl !== location.href) {
+        mediaMap.delete(k);
+      }
+    }
+    sortedMedia = Array.from(mediaMap.values()).sort((a, b) => b.score - a.score);
+    setTimeout(refreshFloatingUI, 250);
+  }
+
+  const origPush = win.history?.pushState;
+  const origReplace = win.history?.replaceState;
+  if (typeof origPush === "function") {
+    win.history.pushState = function (...args) {
+      const r = origPush.apply(this, args);
+      handleRouteChange();
+      return r;
+    };
+  }
+  if (typeof origReplace === "function") {
+    win.history.replaceState = function (...args) {
+      const r = origReplace.apply(this, args);
+      handleRouteChange();
+      return r;
+    };
+  }
+  window.addEventListener("popstate", handleRouteChange);
+
   function scanPageGlobals() {
     if (win.__playinfo__) {
       scanBilibiliPlayInfo(win.__playinfo__);
@@ -452,7 +573,7 @@
     try {
       const renderEl = document.getElementById("RENDER_DATA");
       if (renderEl && renderEl.textContent) {
-        inspectJsonPayload(decodeURIComponent(renderEl.textContent));
+        inspectJsonPayload(decodeURIComponent(renderEl.textContent), location.href);
       }
     } catch {
       // ignore
@@ -466,12 +587,14 @@
         domItems.push({
           url: src,
           title: cleanTitle(document.title),
+          durationSec: Number.isFinite(v.duration) ? Math.round(v.duration) : 0,
           type: /\.m3u8(\?|$)/i.test(src) ? "hls" : "mp4",
           width: v.videoWidth || 0,
           height: v.videoHeight || 0,
           qualityLabel: v.videoHeight ? `${v.videoHeight}P` : "网页视频",
           referer: location.href,
           origin: location.origin,
+          pageUrl: location.href,
           sourceTag: "dom-video",
         });
       }
@@ -480,17 +603,195 @@
           domItems.push({
             url: s.src,
             title: cleanTitle(document.title),
+            durationSec: Number.isFinite(v.duration) ? Math.round(v.duration) : 0,
             type: /\.m3u8(\?|$)/i.test(s.src) ? "hls" : "mp4",
             width: v.videoWidth || 0,
             height: v.videoHeight || 0,
             referer: location.href,
             origin: location.origin,
+            pageUrl: location.href,
             sourceTag: "dom-source",
           });
         }
       }
     }
     if (domItems.length > 0) addSniffedMedia(domItems);
+  }
+
+  function extractActiveVideoContext(video) {
+    const ctx = {
+      videoId: "",
+      caption: "",
+      directUrl: "",
+      durationSec: 0,
+      width: 0,
+      height: 0,
+    };
+
+    try {
+      const u = new URL(location.href);
+      const modalId = u.searchParams.get("modal_id");
+      if (modalId && /^\d{10,}$/.test(modalId)) {
+        ctx.videoId = modalId;
+      } else {
+        const dyMatch = u.pathname.match(/\/(?:video|note)\/(\d{10,})/);
+        if (dyMatch) ctx.videoId = dyMatch[1];
+      }
+      if (!ctx.videoId) {
+        const bv = extractBilibiliVideoId();
+        if (bv) ctx.videoId = bv;
+      }
+    } catch {
+      // ignore
+    }
+
+    if (video) {
+      if (video.currentSrc && /^https?:\/\//i.test(video.currentSrc)) {
+        ctx.directUrl = video.currentSrc;
+      }
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        ctx.durationSec = Math.round(video.duration);
+      }
+      ctx.width = video.videoWidth || 0;
+      ctx.height = video.videoHeight || 0;
+
+      let cur = video.parentElement;
+      for (let depth = 0; cur && depth < 10; depth++, cur = cur.parentElement) {
+        if (!ctx.videoId) {
+          const attrId =
+            cur.getAttribute?.("data-e2e-vid") ||
+            cur.getAttribute?.("data-aweme-id") ||
+            cur.dataset?.e2eVid ||
+            cur.dataset?.awemeId;
+          if (attrId && /^\d{10,}$/.test(attrId)) {
+            ctx.videoId = attrId;
+          }
+        }
+        if (!ctx.caption) {
+          const descEl = cur.querySelector?.(
+            '[data-e2e="video-desc"], [data-e2e="detail-video-info"], .video-info-detail, h1'
+          );
+          const txt = descEl?.textContent?.trim() || "";
+          if (txt.length >= 3) ctx.caption = txt.slice(0, 120);
+        }
+        if (ctx.videoId && ctx.caption) break;
+      }
+    }
+
+    if (!ctx.caption) {
+      const docT = cleanTitle(document.title);
+      if (docT && !/^(抖音|精选|推荐|首页|bilibili|哔哩哔哩)$/i.test(docT)) {
+        ctx.caption = docT;
+      }
+    }
+
+    return ctx;
+  }
+
+  function stripUrlQuery(u) {
+    try {
+      const p = new URL(u);
+      return p.origin + p.pathname;
+    } catch {
+      return u;
+    }
+  }
+
+  function splitFocusedAndOtherMedia(video, allItems) {
+    const list = Array.isArray(allItems) ? allItems : [];
+    const ctx = extractActiveVideoContext(video);
+
+    if (list.length === 0) {
+      if (ctx.directUrl) {
+        return {
+          focused: [
+            {
+              url: ctx.directUrl,
+              title: ctx.caption || cleanTitle(document.title),
+              type: /\.m3u8(\?|$)/i.test(ctx.directUrl) ? "hls" : "mp4",
+              width: ctx.width,
+              height: ctx.height,
+              badge: ctx.height ? `${ctx.height}P` : "当前视频",
+              referer: location.href,
+            },
+          ],
+          others: [],
+        };
+      }
+      return { focused: [], others: [] };
+    }
+
+    const partition = (pred) => {
+      const focused = [];
+      const others = [];
+      for (const it of list) {
+        if (pred(it)) focused.push(it);
+        else others.push(it);
+      }
+      return { focused, others };
+    };
+
+    if (ctx.videoId) {
+      const r = partition((it) => it.videoId && it.videoId === ctx.videoId);
+      if (r.focused.length > 0) return r;
+    }
+
+    if (ctx.directUrl) {
+      const base = stripUrlQuery(ctx.directUrl);
+      const r = partition((it) => it.url === ctx.directUrl || stripUrlQuery(it.url) === base);
+      if (r.focused.length > 0) return r;
+      return {
+        focused: [
+          {
+            url: ctx.directUrl,
+            title: ctx.caption || cleanTitle(document.title),
+            type: /\.m3u8(\?|$)/i.test(ctx.directUrl) ? "hls" : "mp4",
+            width: ctx.width,
+            height: ctx.height,
+            badge: ctx.height ? `${ctx.height}P` : "当前视频",
+            referer: location.href,
+          },
+        ],
+        others: list,
+      };
+    }
+
+    const normCap = normalizeText(ctx.caption);
+    if (normCap.length >= 4) {
+      const probe = normCap.slice(0, 18);
+      const r = partition((it) => {
+        const nd = normalizeText(it.descText || it.title);
+        return nd.length >= 4 && (nd.includes(probe) || probe.includes(nd.slice(0, 14)));
+      });
+      if (r.focused.length > 0) return r;
+    }
+
+    if (ctx.durationSec >= 2) {
+      const portrait = ctx.height > ctx.width && ctx.width > 0;
+      const landscape = ctx.width > ctx.height && ctx.height > 0;
+      const r = partition((it) => {
+        if (!it.durationSec || Math.abs(it.durationSec - ctx.durationSec) > 2) return false;
+        if (it.width > 0 && it.height > 0) {
+          if (portrait && it.width > it.height) return false;
+          if (landscape && it.height > it.width) return false;
+        }
+        return true;
+      });
+      if (r.focused.length > 0) {
+        const topVid = r.focused[0].videoId;
+        return topVid ? partition((it) => it.videoId === topVid) : r;
+      }
+    }
+
+    const curPool = list.filter((it) => it.pageUrl === location.href);
+    const pool = curPool.length > 0 ? curPool : list;
+    const anchor =
+      pool.find((it) => it.isDetail) ||
+      [...pool].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))[0];
+    if (anchor?.videoId) {
+      return partition((it) => it.videoId === anchor.videoId);
+    }
+    return partition((it) => it.url === anchor?.url);
   }
 
   // ---------------------------------------------------------------------------
@@ -510,22 +811,6 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
-  }
-
-  function getBestCandidateForVideo(video) {
-    if (sortedMedia.length > 0) return sortedMedia[0];
-    if (video && video.currentSrc && /^https?:\/\//i.test(video.currentSrc)) {
-      return {
-        url: video.currentSrc,
-        title: cleanTitle(document.title),
-        type: /\.m3u8(\?|$)/i.test(video.currentSrc) ? "hls" : "mp4",
-        width: video.videoWidth || 0,
-        height: video.videoHeight || 0,
-        badge: video.videoHeight ? `${video.videoHeight}P` : "网页视频",
-        referer: location.href,
-      };
-    }
-    return null;
   }
 
   function ensureShadowHost() {
@@ -562,8 +847,8 @@
         .btn-icon:hover { background: rgba(212,175,55,0.18); color: #fff; }
         .btn-close:hover { background: rgba(220,53,53,0.85); color: #fff; }
         .dropdown {
-          display: none; position: absolute; top: 38px; right: 0; width: 340px;
-          max-height: 320px; overflow-y: auto; background: #101014;
+          display: none; position: absolute; top: 38px; right: 0; width: 350px;
+          max-height: 350px; overflow-y: auto; background: #101014;
           border: 1px solid rgba(212,175,55,0.45); border-radius: 10px;
           box-shadow: 0 16px 40px rgba(0,0,0,0.75); padding: 8px; color: #f5f0e6;
         }
@@ -597,13 +882,19 @@
           font-size: 11px; font-weight: 700; cursor: pointer; flex-shrink: 0;
         }
         .dd-dl-btn:hover { filter: brightness(1.08); }
+        .dd-others-toggle {
+          width: 100%; margin-top: 4px; padding: 6px 8px; border-radius: 6px;
+          border: 1px dashed rgba(212,175,55,0.28); background: rgba(255,255,255,0.03);
+          color: #a8a090; font-size: 11px; cursor: pointer; text-align: center;
+        }
+        .dd-others-toggle:hover { color: #ebd07c; border-color: rgba(212,175,55,0.5); }
       </style>
       <div class="capsule">
-        <button class="btn-main" id="pk-dl-best" title="一键发送最高画质视频到 PikRush 客户端下载">
+        <button class="btn-main" id="pk-dl-best" title="一键发送当前播放视频的最高画质到 PikRush 客户端下载">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg>
-          <span id="pk-label">下载视频</span>
+          <span id="pk-label">下载当前视频</span>
         </button>
-        <button class="btn-icon" id="pk-toggle-dd" title="选择清晰度 / 查看所有嗅探流">▾</button>
+        <button class="btn-icon" id="pk-toggle-dd" title="切换当前视频清晰度">▾</button>
         <button class="btn-icon btn-close" id="pk-close" title="暂时隐藏">×</button>
       </div>
       <div class="dropdown" id="pk-dropdown"></div>
@@ -611,8 +902,8 @@
 
     shadow.getElementById("pk-dl-best").addEventListener("click", (e) => {
       e.stopPropagation();
-      const best = getBestCandidateForVideo(activeVideo);
-      if (best) triggerVideoDownload(best, shadow.getElementById("pk-label"));
+      const { focused } = splitFocusedAndOtherMedia(activeVideo, sortedMedia);
+      if (focused[0]) triggerVideoDownload(focused[0], shadow.getElementById("pk-label"));
     });
 
     shadow.getElementById("pk-toggle-dd").addEventListener("click", (e) => {
@@ -643,19 +934,20 @@
       ext,
       referer: item.referer || location.href,
       origin: item.origin || location.origin,
+      isMediaStream: true,
       focusWindow: false,
     });
 
     if (res.ok) {
       if (labelEl) labelEl.textContent = "✓ 已发至 PikRush";
-      showToast(`⚡ 已发送到 PikRush 高速下载：${item.badge || "最高画质"}`);
+      showToast(`⚡ 已发送当前视频到 PikRush：${item.badge || "最高画质"}`);
     } else {
       if (labelEl) labelEl.textContent = "请先启动 PikRush";
       showToast("未检测到 PikRush 客户端，请先打开桌面端 PikRush", true);
     }
 
     setTimeout(() => {
-      if (labelEl) labelEl.textContent = oldText || "下载视频";
+      if (labelEl) labelEl.textContent = oldText || "下载当前视频";
     }, 2400);
   }
 
@@ -668,61 +960,89 @@
     }
     dd.classList.add("open");
 
-    const list =
-      sortedMedia.length > 0
-        ? sortedMedia
-        : (() => {
-            const c = getBestCandidateForVideo(activeVideo);
-            return c ? [c] : [];
-          })();
-
-    if (list.length === 0) {
-      dd.innerHTML = `<div class="dd-header">PikRush 嗅探列表</div><div style="font-size:12px;color:#a8a090;padding:8px 4px;">播放视频几秒后将自动捕获最高画质流...</div>`;
+    const { focused, others } = splitFocusedAndOtherMedia(activeVideo, sortedMedia);
+    if (focused.length === 0) {
+      dd.innerHTML = `<div class="dd-header">当前播放视频</div><div style="font-size:12px;color:#a8a090;padding:8px 4px;">播放当前视频 1-2 秒后将自动锁定最高画质流...</div>`;
       return;
+    }
+
+    const renderRow = (item, key, isBest) => `
+      <div class="dd-item">
+        <div class="dd-info">
+          <div class="dd-badges">
+            <span class="q-badge">${isBest ? "★ 最高 · " : ""}${escapeHtml(item.badge || "视频")}</span>
+            ${item.size > 0 ? `<span class="q-size">${formatBytes(item.size)}</span>` : ""}
+            ${item.audioUrl ? `<span class="q-size">音画合并</span>` : ""}
+          </div>
+          <div class="dd-title" title="${escapeHtml(item.url)}">${escapeHtml(item.title || item.url)}</div>
+        </div>
+        <button class="dd-dl-btn" data-key="${key}">下载</button>
+      </div>`;
+
+    const allMap = new Map();
+    const focusedHtml = focused
+      .slice(0, 8)
+      .map((item, idx) => {
+        const k = `f_${idx}`;
+        allMap.set(k, item);
+        return renderRow(item, k, idx === 0);
+      })
+      .join("");
+
+    let othersHtml = "";
+    if (others.length > 0) {
+      othersHtml = `<button class="dd-others-toggle" id="pk-toggle-others">${
+        showOtherVideos ? "收起其他预加载视频 ▲" : `查看页面其他预加载视频 (${others.length}) ▾`
+      }</button>`;
+      if (showOtherVideos) {
+        othersHtml += others
+          .slice(0, 8)
+          .map((item, idx) => {
+            const k = `o_${idx}`;
+            allMap.set(k, item);
+            return renderRow(item, k, false);
+          })
+          .join("");
+      }
     }
 
     dd.innerHTML = `
       <div class="dd-header">
-        <span>已嗅探 ${list.length} 个视频流（按最高画质排序）</span>
+        <span>🎯 已锁定当前视频（${focused.length} 个可选画质）</span>
       </div>
-      ${list
-        .slice(0, 12)
-        .map(
-          (item, idx) => `
-        <div class="dd-item">
-          <div class="dd-info">
-            <div class="dd-badges">
-              <span class="q-badge">${idx === 0 ? "★ 最高 · " : ""}${escapeHtml(item.badge || "视频")}</span>
-              ${item.size > 0 ? `<span class="q-size">${formatBytes(item.size)}</span>` : ""}
-              ${item.audioUrl ? `<span class="q-size">音画合并</span>` : ""}
-            </div>
-            <div class="dd-title" title="${escapeHtml(item.url)}">${escapeHtml(item.title || item.url)}</div>
-          </div>
-          <button class="dd-dl-btn" data-idx="${idx}">下载</button>
-        </div>`
-        )
-        .join("")}
+      ${focusedHtml}
+      ${othersHtml}
     `;
 
     dd.querySelectorAll(".dd-dl-btn").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        const idx = parseInt(btn.getAttribute("data-idx") || "0", 10);
-        const target = list[idx];
+        const target = allMap.get(btn.getAttribute("data-key"));
         if (target) triggerVideoDownload(target, btn);
       });
     });
+
+    const toggleBtn = dd.querySelector("#pk-toggle-others");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        showOtherVideos = !showOtherVideos;
+        renderDropdown();
+      });
+    }
   }
 
   function refreshFloatingUI() {
+    if (location.href !== lastHref) handleRouteChange();
     if (!shadow) {
       updatePosition();
       return;
     }
-    const best = getBestCandidateForVideo(activeVideo);
+    const { focused } = splitFocusedAndOtherMedia(activeVideo, sortedMedia);
+    const best = focused[0];
     const label = shadow.getElementById("pk-label");
     if (label && !label.textContent.includes("✓") && !label.textContent.includes("发送")) {
-      label.textContent = best?.badge ? `下载视频 · ${best.badge}` : "下载视频";
+      label.textContent = best?.badge ? `下载当前 · ${best.badge}` : "下载当前视频";
     }
     if (dropdownOpen) renderDropdown();
     updatePosition();
@@ -730,19 +1050,33 @@
 
   function findPrimaryVideo() {
     const videos = Array.from(document.querySelectorAll("video"));
+    const now = Date.now();
+    const cx = window.innerWidth / 2;
+    const cy = window.innerHeight / 2;
     let best = null;
-    let bestArea = 0;
+    let bestScore = 0;
 
     for (const v of videos) {
       if (dismissedVideos.has(v)) continue;
       const rect = v.getBoundingClientRect();
-      if (rect.width < 220 || rect.height < 120) continue;
+      if (rect.width < 200 || rect.height < 110) continue;
       if (rect.bottom < 40 || rect.top > window.innerHeight - 40) continue;
+
       const area = rect.width * rect.height;
-      const playingBoost = !v.paused ? 2.5 : 1.0;
-      const score = area * playingBoost;
-      if (score > bestArea) {
-        bestArea = score;
+      const playingBoost = !v.paused && v.readyState >= 2 ? 4.0 : 1.0;
+      const interactedBoost =
+        v === lastInteractedVideo && now - lastInteractedAt < 60_000 ? 3.0 : 1.0;
+      const modalBoost = v.closest?.('[role="dialog"], [class*="modal"], [class*="Modal"]')
+        ? 3.0
+        : 1.0;
+      const vx = rect.left + rect.width / 2;
+      const vy = rect.top + rect.height / 2;
+      const dist = Math.hypot(vx - cx, vy - cy);
+      const centerBoost = Math.max(0.5, 1.8 - dist / Math.max(window.innerWidth, 1));
+
+      const score = area * playingBoost * interactedBoost * modalBoost * centerBoost;
+      if (score > bestScore) {
+        bestScore = score;
         best = v;
       }
     }
@@ -750,6 +1084,7 @@
   }
 
   function updatePosition() {
+    if (location.href !== lastHref) handleRouteChange();
     if (!showFloatingBar || !document.body) {
       if (hostEl) hostEl.style.display = "none";
       return;
@@ -763,7 +1098,8 @@
       return;
     }
 
-    const candidate = getBestCandidateForVideo(v);
+    const { focused } = splitFocusedAndOtherMedia(v, sortedMedia);
+    const candidate = focused[0];
     if (!candidate) {
       if (hostEl && !dropdownOpen) hostEl.style.display = "none";
       return;
@@ -782,9 +1118,30 @@
 
     const label = shadow.getElementById("pk-label");
     if (label && !label.textContent.includes("✓") && !label.textContent.includes("发送")) {
-      label.textContent = candidate.badge ? `下载视频 · ${candidate.badge}` : "下载视频";
+      label.textContent = candidate.badge ? `下载当前 · ${candidate.badge}` : "下载当前视频";
     }
   }
+
+  // Track exact clicked / playing video
+  const markInteractedVideo = (target) => {
+    if (!target) return;
+    let v = target.tagName === "VIDEO" ? target : target.closest?.("video");
+    if (!v && typeof target.closest === "function") {
+      const box = target.closest(
+        ".xgplayer, .bpx-player-container, [data-e2e='feed-active-video'], [role='dialog'], article"
+      );
+      if (box) v = box.querySelector("video");
+    }
+    if (v && v.tagName === "VIDEO") {
+      lastInteractedVideo = v;
+      lastInteractedAt = Date.now();
+      dismissedVideos.delete(v);
+      updatePosition();
+    }
+  };
+  document.addEventListener("play", (e) => markInteractedVideo(e.target), true);
+  document.addEventListener("playing", (e) => markInteractedVideo(e.target), true);
+  document.addEventListener("pointerdown", (e) => markInteractedVideo(e.target), true);
 
   // ---------------------------------------------------------------------------
   // 5. Smart Click Interception for Magnet / Thunder / Direct File Links
@@ -806,7 +1163,8 @@
 
       const low = href.toLowerCase();
       const isMagnet = low.startsWith("magnet:?") || low.startsWith("thunder://");
-      const isDirectFile = /^https?:\/\//i.test(href) && (anchor.hasAttribute("download") || FILE_EXT_RE.test(href));
+      const isDirectFile =
+        /^https?:\/\//i.test(href) && (anchor.hasAttribute("download") || FILE_EXT_RE.test(href));
       if (!isMagnet && !isDirectFile) return;
 
       e.preventDefault();
@@ -816,18 +1174,15 @@
         url: href,
         referer: location.href,
         origin: location.origin,
+        isMediaStream: false,
         focusWindow: isMagnet,
       });
 
       if (res.ok) {
         showToast(isMagnet ? "⚡ 已自动发送磁力链接到 PikRush" : "⚡ 已接管文件链接至 PikRush 高速下载");
       } else {
-        // Fallback gracefully to browser if PikRush isn't running
-        if (isDirectFile) {
-          window.open(href, "_blank");
-        } else {
-          location.href = href;
-        }
+        if (isDirectFile) window.open(href, "_blank");
+        else location.href = href;
       }
     },
     true
@@ -861,20 +1216,19 @@
       const ping = await bridgeRequest("GET", "/api/ping");
       if (ping.ok) {
         const eng = ping.data?.bt_engine === "aria2" ? "aria2 加密引擎" : "DHT 引擎";
-        showToast(`✓ PikRush v${ping.data?.version || "0.5.0"} 已连接（${eng}）`);
+        showToast(`✓ PikRush v${ping.data?.version || "0.6.0"} 已连接（${eng}）`);
       } else {
         showToast("未连接到 PikRush 桌面端，请确认客户端正在运行", true);
       }
     });
   }
 
-  // Lifecycle timers
   const startPolling = () => {
-    setTimeout(scanPageGlobals, 600);
-    setInterval(scanPageGlobals, 3000);
+    setTimeout(scanPageGlobals, 500);
+    setInterval(scanPageGlobals, 2500);
     window.addEventListener("scroll", updatePosition, { passive: true });
     window.addEventListener("resize", updatePosition, { passive: true });
-    setInterval(updatePosition, 1000);
+    setInterval(updatePosition, 800);
   };
 
   if (document.readyState === "loading") {

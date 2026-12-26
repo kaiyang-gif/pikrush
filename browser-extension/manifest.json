@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "PikRush 视频嗅探与高速下载助手",
   "short_name": "PikRush",
-  "version": "0.5.0",
-  "description": "自动嗅探网页最高分辨率视频（MP4 / HLS / DASH / 抖音 / B站）并自动接管文件与磁力链接到 PikRush 黑金桌面客户端高速下载。",
+  "version": "0.6.0",
+  "description": "精准锁定当前播放视频最高画质（抖音无水印 / B站 4K 音画合并 / HLS / MP4），自动接管文件与磁力链接到 PikRush 黑金桌面客户端高速下载。",
   "icons": {
     "32": "icons/icon32.png",
     "64": "icons/icon64.png",
