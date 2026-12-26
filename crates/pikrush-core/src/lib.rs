@@ -1952,4 +1952,359 @@ print(f"PIKRUSH_FINAL|{out_file}", flush=True)
             YtDlpRunOutcome::Paused => panic!("expected Completed, got Paused"),
         }
     }
+
+    #[tokio::test]
+    async fn test_youtube_parallel_8mib_chunked_download_merge_and_prewarm_cache() {
+        use crate::http_engine::{
+            is_youtube_googlevideo_url, LiveSegmentProgress, YOUTUBE_MAX_RANGE_CHUNK_BYTES,
+        };
+        use crate::ytdlp_engine::{
+            prewarm_youtube_stream, run_ytdlp_download, YtDlpRunOutcome,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::sync::watch;
+
+        assert!(is_youtube_googlevideo_url(
+            "https://rr3---sn-ogueln7z.googlevideo.com/videoplayback?expire=1798300000&id=o-ABC"
+        ));
+        assert!(!is_youtube_googlevideo_url("https://example.com/file.mp4"));
+
+        // 18 MiB video + 1 MiB audio so even with 4 parallel workers (4.5 MiB each) or 2 workers (9 MiB each)
+        // we explicitly exercise the <= 8 MiB per-request Range chunk cap!
+        let video_len: usize = 18 * 1024 * 1024;
+        let audio_len: usize = 1024 * 1024;
+        let video_data: Arc<Vec<u8>> = Arc::new(
+            (0..video_len)
+                .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8)
+                .collect(),
+        );
+        let audio_data: Arc<Vec<u8>> = Arc::new(
+            (0..audio_len)
+                .map(|i| ((i.wrapping_mul(17).wrapping_add(3)) & 0xFF) as u8)
+                .collect(),
+        );
+
+        let max_seen_range_len = Arc::new(AtomicU64::new(0));
+        let range_req_count = Arc::new(AtomicUsize::new(0));
+        let seen_custom_ua = Arc::new(AtomicUsize::new(0));
+
+        let v_for_route = video_data.clone();
+        let a_for_route = audio_data.clone();
+        let max_range_c = max_seen_range_len.clone();
+        let req_count_c = range_req_count.clone();
+        let ua_seen_c = seen_custom_ua.clone();
+
+        let make_range_resp = |data: Arc<Vec<u8>>,
+                               headers: HeaderMap,
+                               max_range: Arc<AtomicU64>,
+                               req_count: Arc<AtomicUsize>,
+                               ua_seen: Arc<AtomicUsize>| {
+            if headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.contains("PikRushMockYtClient"))
+                .unwrap_or(false)
+            {
+                ua_seen.fetch_add(1, Ordering::Relaxed);
+            }
+            let total = data.len() as u64;
+            let range_str = headers
+                .get(axum::http::header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if let Some(spec) = range_str.strip_prefix("bytes=") {
+                let mut parts = spec.split('-');
+                let s = parts.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+                let e = parts
+                    .next()
+                    .and_then(|x| x.parse::<u64>().ok())
+                    .unwrap_or(total - 1)
+                    .min(total - 1);
+                let len = e - s + 1;
+                if len > 1 {
+                    req_count.fetch_add(1, Ordering::Relaxed);
+                    max_range.fetch_max(len, Ordering::Relaxed);
+                }
+                let slice = data[s as usize..=e as usize].to_vec();
+                return axum::http::Response::builder()
+                    .status(axum::http::StatusCode::PARTIAL_CONTENT)
+                    .header("accept-ranges", "bytes")
+                    .header("content-type", "video/mp4")
+                    .header("content-length", slice.len().to_string())
+                    .header("content-range", format!("bytes {s}-{e}/{total}"))
+                    .body(axum::body::Body::from(slice))
+                    .unwrap();
+            }
+            axum::http::Response::builder()
+                .status(axum::http::StatusCode::OK)
+                .header("accept-ranges", "bytes")
+                .header("content-type", "video/mp4")
+                .header("content-length", total.to_string())
+                .body(axum::body::Body::from((*data).clone()))
+                .unwrap()
+        };
+
+        let app = Router::new()
+            .route(
+                "/videoplayback_v",
+                get(move |headers: HeaderMap| {
+                    let d = v_for_route.clone();
+                    let mr = max_range_c.clone();
+                    let rc = req_count_c.clone();
+                    let ua = ua_seen_c.clone();
+                    async move { make_range_resp(d, headers, mr, rc, ua) }
+                }),
+            )
+            .route(
+                "/videoplayback_a",
+                get(move |headers: HeaderMap| {
+                    let d = a_for_route.clone();
+                    let mr = Arc::new(AtomicU64::new(0));
+                    let rc = Arc::new(AtomicUsize::new(0));
+                    let ua = Arc::new(AtomicUsize::new(0));
+                    async move { make_range_resp(d, headers, mr, rc, ua) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin_dir = data_dir.join("bin");
+        let save_dir = tmp.path().join("dl");
+        let cache_dir = tmp.path().join("cache");
+        let count_file = tmp.path().join("ytdlp_invocations.txt");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let mock_ytdlp = bin_dir.join("yt-dlp");
+        let mock_deno = bin_dir.join("deno");
+        let mock_ffmpeg = bin_dir.join("ffmpeg");
+        std::fs::write(&mock_deno, "#!/bin/sh\nexit 0\n").unwrap();
+
+        // Mock ffmpeg concatenates the two `-i` inputs into the final output path (last arg)
+        let ffmpeg_script = r#"#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+inputs = []
+i = 0
+while i < len(args):
+    if args[i] == "-i" and i + 1 < len(args):
+        inputs.append(args[i + 1])
+        i += 2
+    else:
+        i += 1
+out_path = args[-1]
+with open(out_path, "wb") as out:
+    for inp in inputs:
+        with open(inp, "rb") as f:
+            while True:
+                buf = f.read(1024 * 1024)
+                if not buf:
+                    break
+                out.write(buf)
+"#;
+        std::fs::write(&mock_ffmpeg, ffmpeg_script).unwrap();
+
+        // Mock yt-dlp records invocation count and outputs `-J` JSON with two direct HTTP streams
+        let ytdlp_script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+assert "--force-ipv4" in args, "must pass --force-ipv4"
+assert "--no-update" in args, "must pass --no-update"
+assert "--ignore-config" in args, "must pass --ignore-config"
+with open("{count_file}", "a") as f:
+    f.write("call\n")
+if "--dump-single-json" in args:
+    payload = {{
+        "id": "YTturbo9999",
+        "title": "Kandinsky 1440p60 测试",
+        "requested_formats": [
+            {{
+                "url": "http://{addr}/videoplayback_v",
+                "ext": "mp4",
+                "filesize": {video_len},
+                "protocol": "https",
+                "http_headers": {{"User-Agent": "PikRushMockYtClient/1.0"}}
+            }},
+            {{
+                "url": "http://{addr}/videoplayback_a",
+                "ext": "m4a",
+                "filesize": {audio_len},
+                "protocol": "https",
+                "http_headers": {{"User-Agent": "PikRushMockYtClient/1.0"}}
+            }}
+        ]
+    }}
+    print(json.dumps(payload), flush=True)
+    sys.exit(0)
+sys.stderr.write("ERROR: fallback should not be needed when parallel Rust path succeeds\n")
+sys.exit(2)
+"#,
+            count_file = count_file.display(),
+        );
+        std::fs::write(&mock_ytdlp, ytdlp_script).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&mock_ytdlp, &mock_deno, &mock_ffmpeg] {
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        }
+
+        let mut settings = EngineSettings::default();
+        settings.download_dir = save_dir.to_string_lossy().to_string();
+        settings.cache_dir = cache_dir.to_string_lossy().to_string();
+        // Use 2 threads on 18 MiB video -> each initial segment is 9 MiB (> 8 MiB cap),
+        // guaranteeing our <= 8 MiB anti-throttle sub-chunking loop is exercised!
+        settings.http_threads = 4;
+        settings.youtube_cookies_browser = "none".to_string();
+
+        // 1. Trigger Hover Pre-Warm FIRST!
+        let warmed = prewarm_youtube_stream(
+            "https://www.youtube.com/watch?v=YTturbo9999".to_string(),
+            Some("best".to_string()),
+            HashMap::new(),
+            settings.clone(),
+            data_dir.clone(),
+            None,
+        )
+        .await;
+        assert!(warmed, "hover prewarm should resolve and cache YouTube stream URLs");
+
+        // 2. Now run actual download -> must HIT cache (0 extra yt-dlp calls!) and download via Rust parallel engine!
+        let progress = Arc::new(LiveSegmentProgress::new(Vec::new(), 0));
+        let (_tx, rx) = watch::channel(false);
+        let outcome = run_ytdlp_download(
+            reqwest::Client::new(),
+            "https://www.youtube.com/watch?v=YTturbo9999".to_string(),
+            save_dir.clone(),
+            "YouTube_YTturbo9999.mp4".to_string(),
+            Some("best".to_string()),
+            HashMap::new(),
+            settings,
+            data_dir,
+            None,
+            progress.clone(),
+            rx,
+            |_| {},
+        )
+        .await
+        .expect("parallel Rust YouTube download should succeed");
+
+        let invocations = std::fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            invocations, 1,
+            "yt-dlp must be invoked ONLY ONCE across prewarm + download (cache hit!)"
+        );
+
+        assert!(
+            max_seen_range_len.load(Ordering::Relaxed) <= YOUTUBE_MAX_RANGE_CHUNK_BYTES,
+            "every YouTube Range request must be <= 8 MiB, saw {}",
+            max_seen_range_len.load(Ordering::Relaxed)
+        );
+        assert!(
+            range_req_count.load(Ordering::Relaxed) >= 4,
+            "video stream must be fetched in parallel Range segments"
+        );
+        assert!(
+            seen_custom_ua.load(Ordering::Relaxed) > 0,
+            "resolved http_headers User-Agent must be forwarded to googlevideo.com"
+        );
+        assert!(
+            progress.snapshot_segments().len() >= 4,
+            "YouTube parallel download must expose multi-segment progress to the UI"
+        );
+
+        match outcome {
+            YtDlpRunOutcome::Completed {
+                file_path,
+                total_bytes,
+            } => {
+                assert!(file_path.exists());
+                assert_eq!(total_bytes, (video_len + audio_len) as u64);
+                let merged = tokio::fs::read(&file_path).await.unwrap();
+                assert_eq!(merged.len(), video_len + audio_len);
+                assert_eq!(&merged[..video_len], &video_data[..]);
+                assert_eq!(&merged[video_len..], &audio_data[..]);
+            }
+            YtDlpRunOutcome::Paused => panic!("expected Completed, got Paused"),
+        }
+
+        // Also directly test 8 MiB chunk cap on a single 18 MiB segment (forcing 3 sub-requests: 8 + 8 + 2 MiB!)
+        let max_cap_seen = Arc::new(AtomicU64::new(0));
+        let sub_req_count = Arc::new(AtomicUsize::new(0));
+        let v_cap = video_data.clone();
+        let max_cap_c = max_cap_seen.clone();
+        let sub_req_c = sub_req_count.clone();
+        let cap_app = Router::new().route(
+            "/cap_test",
+            get(move |headers: HeaderMap| {
+                let d = v_cap.clone();
+                let mr = max_cap_c.clone();
+                let rc = sub_req_c.clone();
+                let ua = Arc::new(AtomicUsize::new(0));
+                async move { make_range_resp(d, headers, mr, rc, ua) }
+            }),
+        );
+        let cap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cap_addr = cap_listener.local_addr().unwrap();
+        let cap_server = tokio::spawn(async move {
+            axum::serve(cap_listener, cap_app).await.unwrap();
+        });
+
+        let single_seg = crate::http_engine::build_segments(video_len as u64, 1, true);
+        let cap_prog = Arc::new(LiveSegmentProgress::new(single_seg, video_len as u64));
+        let cap_out = save_dir.join("cap_18mib.bin");
+        let cap_part = save_dir.join("cap_18mib.bin.part");
+        let (_ctx, crx) = watch::channel(false);
+        let cap_res = crate::http_engine::run_http_download_with_chunk_cap(
+            crate::http_engine::build_raw_parallel_client("PikRushTest/1.0", None).unwrap(),
+            format!("http://{cap_addr}/cap_test"),
+            cap_out.clone(),
+            cap_part,
+            video_len as u64,
+            true,
+            2,
+            16,
+            HashMap::new(),
+            cap_prog,
+            Arc::new(crate::ratelimit::RateLimiter::new(0)),
+            crx,
+            Some(YOUTUBE_MAX_RANGE_CHUNK_BYTES),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            cap_res,
+            crate::http_engine::HttpRunOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            max_cap_seen.load(Ordering::Relaxed),
+            YOUTUBE_MAX_RANGE_CHUNK_BYTES,
+            "18 MiB single segment must cap each Range request to exact 8 MiB"
+        );
+        assert_eq!(
+            sub_req_count.load(Ordering::Relaxed),
+            3,
+            "18 MiB segment with 8 MiB cap must issue exactly 3 sub-requests (8 + 8 + 2 MiB)"
+        );
+        assert_eq!(tokio::fs::read(&cap_out).await.unwrap(), *video_data);
+
+        server.abort();
+        cap_server.abort();
+    }
 }

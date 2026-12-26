@@ -1,4 +1,4 @@
-// PikRush Background Service Worker v0.6.5 (MV3)
+// PikRush Background Service Worker v0.6.6 (MV3)
 // - Active-video-aware media sniffer (preserves videoId / descText / durationSec / pageUrl)
 // - Smart cross-origin header hygiene (prevents leaking page Cookies/Origin onto CDN downloads like NVIDIA -> zero 403!)
 // - Universal post-JS & post-302-redirect download interception via chrome.downloads.onDeterminingFilename (100% IDM/MDM flow!)
@@ -524,6 +524,39 @@ async function sendToPikRush({
   return resp.json();
 }
 
+async function prewarmYouTube({ url, quality, referer }) {
+  try {
+    const settings = await getSettings();
+    const bridge = settings.bridgeUrl.replace(/\/$/, "");
+    const headers = {
+      "User-Agent": navigator.userAgent,
+    };
+    if (referer) headers["Referer"] = referer;
+    const cookie = await getCookieHeaderForUrl(url, referer, true);
+    if (cookie) headers["Cookie"] = cookie;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2000);
+    try {
+      await fetch(`${bridge}/api/yt-prewarm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url,
+          quality: quality || "best",
+          headers,
+        }),
+        signal: ctrl.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function closeDanglingRedirectTabs() {
   try {
     const tabs = await chrome.tabs.query({});
@@ -718,6 +751,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           promptConfirm: Boolean(msg.promptConfirm),
         });
         sendResponse({ ok: true, result });
+        return;
+      }
+
+      if (msg.type === "PREWARM_YOUTUBE" && msg.url) {
+        const result = await prewarmYouTube({
+          url: msg.url,
+          quality: msg.quality,
+          referer: msg.referer || sender.tab?.url || "",
+        });
+        sendResponse(result);
         return;
       }
 

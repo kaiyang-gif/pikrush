@@ -1,10 +1,13 @@
-# PikRush v0.6.5 — 黑金全能高速下载器
+# PikRush v0.6.6 — 黑金全能高速下载器
 
 基于 **Rust + Tokio + HTTP/1.1 独立多 TCP + 内置 aria2 加密内核 + 自动托管 yt-dlp/ffmpeg + Tauri 2 + React** 构建的跨平台黑金桌面下载客户端，融合 IDM/MDM 同款浏览器后置接管（绝不误抓 2.65 KB 网盘 HTML 跳转页）、网页黑金文件/视频悬浮窗、单 RTT 极速解析、动态偷取多线程直链、YouTube 4K/1080P/M4A 抗风控音画合并、Cloudflare 免费海外加速、一键在线热更新与强力加密 BT/磁力下载。
 
 ## 核心特性
 
-- **IDM/MDM 同款后置接管 + 网页跳转页防误下护盾（v0.6.5 核心修复）**
+- **YouTube 极速解析 + 16 线程并行直链加速引擎（v0.6.6 核心提速）**
+  - 自动升级 Windows 免解压高速版 `yt-dlp_win.zip`（消除 PyInstaller 每次冷启动解压与 Defender 扫描，启动从 ~5 秒降至 ~0.3 秒）+ 鼠标悬停悬浮窗预解析缓存（10 分钟去重秒开）+ `--force-ipv4` / 跳过冗余多语言字幕
+  - 解析出真实 `googlevideo.com` 音视频流后，直接交由 PikRush **Rust 16 线程 HTTP/1.1 独立多 TCP 引擎**并行拉取视频 + 音频，**每个分片请求严格限流在 8 MiB 内**（精准规避 YouTube 10 MiB 单请求限速悬崖），支持动态偷取、慢连踢换、16 分片黑金进度条、断点续传与 `ffmpeg` 无损音画封装
+- **IDM/MDM 同款后置接管 + 网页跳转页防误下护盾**
   - 独立扩展完全对齐 IDM/MDM 原理：不提前劫持蓝奏云 `developer4.lanrar.com/file/?...` 等 HTML/JS 跳转页，等浏览器执行完跳转到达真实大文件 CDN（如 45.4 MB `webgetstore.com/...exe?fn=...`）后，在 `chrome.downloads.onDeterminingFilename` 精准接管并自动关闭多余跳转标签页，黑金确认弹窗直接显示真实文件大小与文件名
   - Rust 下载核心新增 `Content-Type: text/html` 误下拦截护盾，杜绝把几 KB 的中转 HTML 网页误保存成 `.exe`
 - **YouTube 4K/1080P/M4A 抗风控解析 + 中文 Windows 零乱码修复**
@@ -17,8 +20,8 @@
 - **应用内一键在线升级（热更新） & 内置 aria2 强力加密 BT 内核**
   - 默认启用 BT 协议强制加密 + 双栈 DHT + 自动同步公共 Tracker + 种子内勾选部分文件
 - **浏览器嗅探与接管（独立扩展 + 油猴脚本）**
-  - [browser-extension/](browser-extension/)：完整独立 Manifest V3 扩展包（v0.6.5，推荐——支持与 IDM/MDM 同款的蓝奏云/网盘 302 后置真实直链接管）
-  - [userscript/pikrush-helper.user.js](userscript/pikrush-helper.user.js)：配合正版「篡改猴/脚本猫」免开发者模式即装即用（v0.6.5，专攻视频嗅探 + 真实直链/磁力接管）
+  - [browser-extension/](browser-extension/)：完整独立 Manifest V3 扩展包（v0.6.6，推荐——支持与 IDM/MDM 同款的蓝奏云/网盘 302 后置真实直链接管）
+  - [userscript/pikrush-helper.user.js](userscript/pikrush-helper.user.js)：配合正版「篡改猴/脚本猫」免开发者模式即装即用（v0.6.6，专攻视频嗅探 + 真实直链/磁力接管）
 - **Cloudflare 免费海外直链加速**
   - 自带零服务器成本的 [cloudflare-worker/worker.js](cloudflare-worker/worker.js)，支持全流式 Range 206 透传与 `AUTH_TOKEN` 防盗刷
 

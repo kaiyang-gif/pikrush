@@ -105,7 +105,9 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
     const canResume = task.status === "paused";
     const canRetry = task.status === "error";
     const hasSegments =
-      task.kind === "http" && task.segments.length > 1 && task.status !== "completed";
+      (task.kind === "http" || task.kind === "yt_dlp") &&
+      task.segments.length > 1 &&
+      task.status !== "completed";
 
     return (
       <div
@@ -141,7 +143,9 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
                       ? `BT/DHT · ${task.peers_live}/${task.peers_seen} 节点`
                       : `BT/DHT · ${task.peers_live} 节点`
                     : task.kind === "yt_dlp"
-                    ? `YouTube · ${formatYtQuality(task.quality)}`
+                    ? task.segments.length > 1
+                      ? `YouTube · ${formatYtQuality(task.quality)} · ${task.segments.length} 线程极速`
+                      : `YouTube · ${formatYtQuality(task.quality)}`
                     : task.kind === "hls"
                     ? `HLS 最高画质 · ${task.threads} 线程`
                     : task.supports_range && task.segments.length > 1

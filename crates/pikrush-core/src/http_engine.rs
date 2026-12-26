@@ -25,6 +25,21 @@ const SLOW_CHECK_WARMUP: Duration = Duration::from_secs(9); // Allow fresh TCP s
 const SLOW_CHECK_WINDOW: Duration = Duration::from_secs(7); // Rolling throughput window to spot congested routes
 const MAX_SLOW_ROTATIONS_PER_SLOT: u32 = 6; // Cap per-slot route rotations to avoid thrashing genuinely slow servers
 
+/// YouTube `googlevideo.com/videoplayback` CDN applies aggressive server-side rate throttling
+/// whenever a single HTTP `Range` request exceeds 10 MiB. Capping each sub-request to 8 MiB
+/// keeps all parallel TCP sockets inside YouTube's full-speed burst window with zero throttling.
+pub const YOUTUBE_MAX_RANGE_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+pub fn is_youtube_googlevideo_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    (host.ends_with(".googlevideo.com") || host == "googlevideo.com")
+        && path.contains("/videoplayback")
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpProbeInfo {
     pub final_url: String,
@@ -127,6 +142,60 @@ impl LiveSegmentProgress {
                 completed: s.completed.load(Ordering::Acquire),
             })
             .collect()
+    }
+
+    /// Replaces the segment list atomically (used when a task resolves its segments after startup, e.g. YouTube 16-thread direct engine).
+    pub fn replace_segments(&self, segments: Vec<SegmentState>, total_bytes: u64) {
+        let new_slots: Vec<Arc<AtomicSegmentSlot>> = segments
+            .into_iter()
+            .map(|s| {
+                Arc::new(AtomicSegmentSlot {
+                    id: s.id,
+                    start: s.start,
+                    end: AtomicU64::new(s.end),
+                    downloaded: AtomicU64::new(s.downloaded),
+                    completed: AtomicBool::new(s.completed),
+                })
+            })
+            .collect();
+        if let Ok(mut guard) = self.slots.write() {
+            *guard = new_slots;
+        }
+        if total_bytes > 0 {
+            self.total_bytes.store(total_bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Mirrors live segment state from a child `LiveSegmentProgress` (e.g. primary video track) into this parent progress.
+    pub fn mirror_segments_from(&self, other: &LiveSegmentProgress) {
+        let snap = other.snapshot_segments();
+        if let Ok(mut guard) = self.slots.write() {
+            if guard.len() == snap.len()
+                && guard
+                    .iter()
+                    .zip(snap.iter())
+                    .all(|(a, b)| a.id == b.id && a.start == b.start)
+            {
+                for (slot, s) in guard.iter().zip(snap.iter()) {
+                    slot.end.store(s.end, Ordering::Release);
+                    slot.downloaded.store(s.downloaded, Ordering::Release);
+                    slot.completed.store(s.completed, Ordering::Release);
+                }
+            } else {
+                *guard = snap
+                    .into_iter()
+                    .map(|s| {
+                        Arc::new(AtomicSegmentSlot {
+                            id: s.id,
+                            start: s.start,
+                            end: AtomicU64::new(s.end),
+                            downloaded: AtomicU64::new(s.downloaded),
+                            completed: AtomicBool::new(s.completed),
+                        })
+                    })
+                    .collect();
+            }
+        }
     }
 
     pub(crate) fn initial_incomplete_slots(&self) -> Vec<Arc<AtomicSegmentSlot>> {
@@ -312,6 +381,46 @@ pub fn build_parallel_download_client(
     builder
         .build()
         .context("failed to build parallel HTTP/1.1 download client")
+}
+
+/// Multi-TCP HTTP/1.1 parallel client WITHOUT synthetic Chrome `sec-ch-ua` default headers.
+/// Ideal for YouTube `googlevideo.com` URLs resolved by `yt-dlp` (`android_vr` / `tv` / `web`)
+/// where exact caller-supplied `http_headers` should be preserved verbatim, while still
+/// inheriting Windows system proxy (Clash/v2rayN) or `custom_proxy` automatically.
+pub fn build_raw_parallel_client(
+    user_agent: &str,
+    custom_proxy: Option<&str>,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .connect_timeout(Duration::from_secs(12))
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_max_idle_per_host(64)
+        .tcp_nodelay(true)
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::limited(12));
+
+    if !user_agent.trim().is_empty() {
+        builder = builder.user_agent(user_agent.trim());
+    }
+
+    if let Some(proxy_str) = custom_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        match reqwest::Proxy::all(proxy_str) {
+            Ok(proxy) => {
+                builder = builder.proxy(proxy);
+            }
+            Err(e) => {
+                warn!(proxy = %proxy_str, err = %e, "Invalid custom proxy URL; falling back to system proxy");
+            }
+        }
+    }
+
+    builder
+        .build()
+        .context("failed to build raw parallel HTTP/1.1 client")
 }
 
 pub fn apply_custom_headers(
@@ -1116,6 +1225,45 @@ pub async fn run_http_download(
     rate_limiter: Arc<RateLimiter>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<HttpRunOutcome> {
+    let chunk_cap = if is_youtube_googlevideo_url(&url) {
+        Some(YOUTUBE_MAX_RANGE_CHUNK_BYTES)
+    } else {
+        None
+    };
+    run_http_download_with_chunk_cap(
+        client,
+        url,
+        target_path,
+        part_path,
+        total_bytes,
+        supports_range,
+        max_retries,
+        disk_cache_mb,
+        custom_headers,
+        progress,
+        rate_limiter,
+        cancel_rx,
+        chunk_cap,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_http_download_with_chunk_cap(
+    client: Client,
+    url: String,
+    target_path: PathBuf,
+    part_path: PathBuf,
+    total_bytes: u64,
+    supports_range: bool,
+    max_retries: u32,
+    disk_cache_mb: u32,
+    custom_headers: HashMap<String, String>,
+    progress: Arc<LiveSegmentProgress>,
+    rate_limiter: Arc<RateLimiter>,
+    cancel_rx: watch::Receiver<bool>,
+    max_range_chunk_bytes: Option<u64>,
+) -> Result<HttpRunOutcome> {
     if let Some(parent) = target_path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1174,6 +1322,7 @@ pub async fn run_http_download(
                         progress,
                         rate_limiter,
                         cancel_rx,
+                        max_range_chunk_bytes,
                     )
                     .await
                 }));
@@ -1244,6 +1393,7 @@ async fn download_worker_loop(
     progress: Arc<LiveSegmentProgress>,
     rate_limiter: Arc<RateLimiter>,
     cancel_rx: watch::Receiver<bool>,
+    max_range_chunk_bytes: Option<u64>,
 ) -> Result<bool> {
     progress.active_workers.fetch_add(1, Ordering::Relaxed);
     let _worker_guard = WorkerCountGuard(progress.clone());
@@ -1262,6 +1412,7 @@ async fn download_worker_loop(
             &progress,
             &rate_limiter,
             cancel_rx.clone(),
+            max_range_chunk_bytes,
         )
         .await?;
         if !ok || *cancel_rx.borrow() {
@@ -1285,6 +1436,7 @@ async fn download_single_slot(
     progress: &LiveSegmentProgress,
     rate_limiter: &RateLimiter,
     mut cancel_rx: watch::Receiver<bool>,
+    max_range_chunk_bytes: Option<u64>,
 ) -> Result<bool> {
     let mut attempt = 0u32;
     let mut slow_rotations = 0u32;
@@ -1295,12 +1447,18 @@ async fn download_single_slot(
         }
 
         let start_pos = slot.current_offset();
-        let req_end = slot.current_end();
-        if start_pos > req_end {
+        let seg_end = slot.current_end();
+        if start_pos > seg_end {
             slot.downloaded.store(slot.current_total_len(), Ordering::Release);
             slot.completed.store(true, Ordering::Release);
             return Ok(true);
         }
+
+        let req_end = match max_range_chunk_bytes {
+            Some(cap) if cap > 0 => seg_end.min(start_pos.saturating_add(cap - 1)),
+            _ => seg_end,
+        };
+        let req_limit = req_end + 1;
 
         let range_header = format!("bytes={start_pos}-{req_end}");
         debug!("segment {} requesting {}", slot.id, range_header);
@@ -1374,7 +1532,7 @@ async fn download_single_slot(
         let mut window_started = Instant::now();
         let mut window_bytes = 0u64;
 
-        while write_pos < slot.current_end() + 1 {
+        while write_pos < req_limit.min(slot.current_end() + 1) {
             if *cancel_rx.borrow() {
                 writer.flush().await.ok();
                 return Ok(false);
@@ -1399,7 +1557,7 @@ async fn download_single_slot(
                     let mut offset = 0usize;
                     while offset < bytes.len() {
                         // Reload dynamic upper bound on every <= 64 KiB sub-slice so stolen tails are never overwritten
-                        let seg_limit = slot.current_end() + 1;
+                        let seg_limit = req_limit.min(slot.current_end() + 1);
                         if write_pos >= seg_limit {
                             break;
                         }
@@ -1464,13 +1622,13 @@ async fn download_single_slot(
                     }
                 }
                 Ok(Ok(None)) => {
-                    let seg_limit = slot.current_end() + 1;
-                    if write_pos < seg_limit {
+                    let expected_limit = req_limit.min(slot.current_end() + 1);
+                    if write_pos < expected_limit {
                         chunk_err = Some(anyhow!(
                             "segment {} stream ended early at {}/{}",
                             slot.id,
                             write_pos,
-                            seg_limit
+                            expected_limit
                         ));
                     }
                     break;
@@ -1508,6 +1666,13 @@ async fn download_single_slot(
                 _ = cancel_rx.changed() => if *cancel_rx.borrow() { return Ok(false); },
                 _ = tokio::time::sleep(backoff) => {}
             }
+            continue;
+        }
+
+        // If this worker finished a capped <= 8 MiB sub-range cleanly, continue on the same
+        // persistent HTTP/1.1 keep-alive connection for the remaining portion of this segment!
+        if write_pos < slot.current_end() + 1 {
+            attempt = 0;
             continue;
         }
 

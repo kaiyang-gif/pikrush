@@ -1,4 +1,4 @@
-// PikRush Content Script v0.6.5 (ISOLATED world)
+// PikRush Content Script v0.6.6 (ISOLATED world)
 // - 100% Trusted Types CSP compliant (ZERO innerHTML!) so YouTube never blocks the Black-Gold floating capsule
 // - Native YouTube 4K/2K/1080P/720P/M4A player support with instant SPA navigation tracking
 // - Precisely locks onto the ACTIVE / CLICKED / PLAYING <video> on multi-video feeds (Douyin, Bilibili, etc.)
@@ -980,6 +980,28 @@
 
     shadow.appendChild(capsule);
     shadow.appendChild(dropdown);
+
+    const prewarmedYoutubeKeys = new Set();
+    capsule.addEventListener("mouseenter", () => {
+      if (!/\/watch\b/i.test(location.pathname)) return;
+      const { focused } = splitFocusedAndOtherMedia(activeVideo, tabMediaItems);
+      const top = focused[0];
+      if (!top || (!top.isYoutube && top.type !== "youtube")) return;
+      const key = `${top.url}|${top.quality || "best"}`;
+      if (prewarmedYoutubeKeys.has(key)) return;
+      prewarmedYoutubeKeys.add(key);
+      chrome.runtime.sendMessage(
+        {
+          type: "PREWARM_YOUTUBE",
+          url: top.url,
+          quality: top.quality || "best",
+          referer: location.href,
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
+    });
 
     btnMain.addEventListener("click", (e) => {
       e.stopPropagation();

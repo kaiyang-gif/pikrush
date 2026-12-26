@@ -343,6 +343,7 @@ fn spawn_extension_bridge(app: AppHandle, manager: Arc<DownloadManager>) {
             .route("/api/ping", get(bridge_ping))
             .route("/api/snapshot", get(bridge_snapshot))
             .route("/api/tasks", post(bridge_add_task))
+            .route("/api/yt-prewarm", post(bridge_yt_prewarm))
             .with_state(state)
             .layer(cors)
             .layer(axum::middleware::map_response(
@@ -368,6 +369,32 @@ fn spawn_extension_bridge(app: AppHandle, manager: Arc<DownloadManager>) {
             }
         }
     });
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgePrewarmRequest {
+    url: String,
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    headers: Option<std::collections::HashMap<String, String>>,
+}
+
+async fn bridge_yt_prewarm(
+    AxumState(state): AxumState<BridgeState>,
+    Json(req): Json<BridgePrewarmRequest>,
+) -> impl IntoResponse {
+    let url = req.url.trim().to_string();
+    if url.is_empty() {
+        return (StatusCode::OK, Json(serde_json::json!({ "ok": false }))).into_response();
+    }
+    let mgr = state.manager.clone();
+    let quality = req.quality;
+    let headers = req.headers.unwrap_or_default();
+    tokio::spawn(async move {
+        let _ = mgr.prewarm_youtube(url, quality, headers).await;
+    });
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "queued": true }))).into_response()
 }
 
 async fn bridge_ping(AxumState(state): AxumState<BridgeState>) -> impl IntoResponse {

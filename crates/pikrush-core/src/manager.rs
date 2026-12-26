@@ -15,7 +15,7 @@ use crate::ratelimit::RateLimiter;
 use crate::storage::TaskStore;
 use crate::ytdlp_engine::{
     canonicalize_youtube_url, extract_youtube_video_id, find_ffmpeg_binary, is_ytdlp_url,
-    run_ytdlp_download, YtDlpRunOutcome,
+    prewarm_youtube_stream, run_ytdlp_download, YtDlpRunOutcome,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -795,6 +795,29 @@ impl DownloadManager {
         }
     }
 
+    /// Triggers a lightweight background pre-resolve for a YouTube watch URL (triggered on hover over
+    /// the browser floating download pill) so clicking Download starts 16-thread transfer instantaneously!
+    pub async fn prewarm_youtube(
+        &self,
+        url: String,
+        quality: Option<String>,
+        headers: HashMap<String, String>,
+    ) -> bool {
+        if !is_ytdlp_url(&url) {
+            return false;
+        }
+        let settings = self.settings.read().await.clone();
+        prewarm_youtube_stream(
+            url,
+            quality,
+            headers,
+            settings,
+            self.data_dir.clone(),
+            self.bundled_bin_hint.clone(),
+        )
+        .await
+    }
+
     fn spawn_ytdlp_task(self: &Arc<Self>, task: DownloadTask) {
         let mgr = self.clone();
         tokio::spawn(async move {
@@ -907,6 +930,7 @@ impl DownloadManager {
 
             let final_downloaded = progress.downloaded_bytes.load(Ordering::Relaxed);
             let final_total = progress.total_bytes.load(Ordering::Relaxed);
+            let final_segments = progress.snapshot_segments();
             let still_owner = {
                 let mut rts = mgr.http_runtimes.write().await;
                 if rts.get(&task_id).map(|r| r.run_id) == Some(run_id) {
@@ -940,6 +964,7 @@ impl DownloadManager {
                             t.download_speed = 0;
                             t.eta_seconds = None;
                             t.status_note = None;
+                            t.segments.clear();
                             t.status = TaskStatus::Completed;
                             t.progress = 100.0;
                             t.completed_at = Some(ts);
@@ -962,6 +987,9 @@ impl DownloadManager {
                             t.downloaded_bytes = final_downloaded;
                             if final_total > 0 {
                                 t.total_bytes = final_total;
+                            }
+                            if !final_segments.is_empty() {
+                                t.segments = final_segments;
                             }
                             t.download_speed = 0;
                             t.eta_seconds = None;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PikRush 黑金视频嗅探与高速下载助手（免开发者模式）
 // @namespace    https://github.com/kaiyang-gif/pikrush
-// @version      0.6.5
+// @version      0.6.6
 // @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A 抗风控解析、抖音无水印、B站 4K、HLS、MP4）；精准接管真实文件直链与磁力链接（绝不误抓网盘 HTML 跳转页）。
 // @author       PikRush
 // @match        *://*/*
@@ -333,6 +333,25 @@
     bridgeOnline = Boolean(res.ok);
     lastBridgePingAt = Date.now();
     return res;
+  }
+
+  async function prewarmYouTube(item) {
+    if (!item || !item.url || !bridgeOnline) return;
+    try {
+      const headers = {
+        "User-Agent": navigator.userAgent,
+        Referer: item.referer || location.href,
+      };
+      const fullYtCookies = await readFullYouTubeCookieHeader();
+      if (fullYtCookies) headers.Cookie = fullYtCookies;
+      await bridgeRequest("POST", "/api/yt-prewarm", {
+        url: item.url,
+        quality: item.quality || "best",
+        headers,
+      });
+    } catch {
+      // ignore prewarm errors silently
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1261,6 +1280,18 @@
     shadow.appendChild(capsule);
     shadow.appendChild(dropdown);
 
+    const prewarmedYoutubeKeys = new Set();
+    capsule.addEventListener("mouseenter", () => {
+      if (!/\/watch\b/i.test(location.pathname)) return;
+      const { focused } = splitFocusedAndOtherMedia(activeVideo, sortedMedia);
+      const top = focused[0];
+      if (!top || (!top.isYoutube && top.type !== "youtube")) return;
+      const key = `${top.url}|${top.quality || "best"}`;
+      if (prewarmedYoutubeKeys.has(key)) return;
+      prewarmedYoutubeKeys.add(key);
+      prewarmYouTube(top);
+    });
+
     btnMain.addEventListener("click", (e) => {
       e.stopPropagation();
       const { focused } = splitFocusedAndOtherMedia(activeVideo, sortedMedia);
@@ -2124,7 +2155,7 @@
       bridgeOnline = Boolean(ping.ok);
       if (ping.ok) {
         const eng = ping.data?.bt_engine === "aria2" ? "aria2 加密引擎" : "DHT 引擎";
-        showToast(`✓ PikRush v${ping.data?.version || "0.6.5"} 已连接（${eng}）`);
+        showToast(`✓ PikRush v${ping.data?.version || "0.6.6"} 已连接（${eng}）`);
       } else {
         showToast("未连接到 PikRush 桌面端，请确认客户端正在运行", true);
       }

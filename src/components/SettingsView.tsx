@@ -618,7 +618,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <section className="settings-card">
           <h3>
             <Sparkles size={17} color="var(--accent)" />
-            <span>在线热更新与版本管理（当前 v0.6.5）</span>
+            <span>在线热更新与版本管理（当前 v0.6.6）</span>
           </h3>
 
           <div className="setting-row">

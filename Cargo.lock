@@ -3944,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "pikrush-core"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -3971,7 +3971,7 @@ dependencies = [
 
 [[package]]
 name = "pikrush-desktop"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -3992,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "pikrush-server"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "anyhow",
  "axum",
