@@ -42,12 +42,35 @@ const STATUS_LABEL: Record<TaskStatus, string> = {
 
 function renderFileIcon(task: DownloadTask) {
   if (task.kind === "torrent") return <Magnet size={20} />;
+  if (task.kind === "yt_dlp") {
+    return task.quality === "audio" ? <Music size={20} /> : <Film size={20} />;
+  }
   if (task.kind === "hls") return <Film size={20} />;
   const lower = task.name.toLowerCase();
   if (/\.(mp4|mkv|avi|mov|webm|flv|ts|m4v)$/.test(lower)) return <Film size={20} />;
   if (/\.(zip|rar|7z|tar|gz|xz|zst|iso|dmg)$/.test(lower)) return <Archive size={20} />;
   if (/\.(mp3|flac|wav|aac|ogg|m4a)$/.test(lower)) return <Music size={20} />;
   return <File size={20} />;
+}
+
+function formatYtQuality(quality?: string | null): string {
+  switch ((quality || "best").toLowerCase()) {
+    case "2160p":
+    case "4k":
+      return "4K 2160P";
+    case "1440p":
+    case "2k":
+      return "2K 1440P";
+    case "1080p":
+      return "1080P";
+    case "720p":
+      return "720P";
+    case "audio":
+    case "m4a":
+      return "高音质 M4A";
+    default:
+      return "最高画质 MP4";
+  }
 }
 
 interface TaskCardRowProps {
@@ -117,12 +140,19 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
                     ? task.peers_seen > 0
                       ? `BT/DHT · ${task.peers_live}/${task.peers_seen} 节点`
                       : `BT/DHT · ${task.peers_live} 节点`
+                    : task.kind === "yt_dlp"
+                    ? `YouTube · ${formatYtQuality(task.quality)}`
                     : task.kind === "hls"
                     ? `HLS 最高画质 · ${task.threads} 线程`
                     : task.supports_range && task.segments.length > 1
                     ? `HTTP · ${task.segments.length} 线程分片`
                     : "HTTP 直链"}
                 </span>
+                {task.status_note && task.status !== "completed" && task.status !== "error" && (
+                  <span style={{ color: "var(--accent-bright)", fontSize: 11.5 }}>
+                    {task.status_note}
+                  </span>
+                )}
                 {task.retry_count > 0 && task.status !== "completed" && (
                   <span style={{ color: "var(--warning)" }}>
                     重试 {task.retry_count}/{task.max_retries}
@@ -245,6 +275,7 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
     prev.isSelected === next.isSelected &&
     prev.task.updated_at === next.task.updated_at &&
     prev.task.status === next.task.status &&
+    prev.task.status_note === next.task.status_note &&
     prev.task.downloaded_bytes === next.task.downloaded_bytes &&
     prev.task.download_speed === next.task.download_speed &&
     prev.task.upload_speed === next.task.upload_speed &&

@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.2"
 edition = "2021"
 license = "MIT"
 
@@ -23,7 +23,7 @@ uuid = { version = "1.16", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6.0"
 url = "2.5"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "gzip", "brotli", "deflate", "system-proxy"] }
 rusqlite = { version = "0.34", features = ["bundled"] }
 librqbit = { version = "9.1", default-features = false, features = ["default-tls"] }
 futures-util = "0.3"

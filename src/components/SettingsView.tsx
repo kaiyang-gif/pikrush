@@ -369,16 +369,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="field-group">
             <label className="field-label" htmlFor="set-bt-proxy">
-              <span>BT 代理地址（可选，重启生效）</span>
+              <span>网络代理地址（默认自动跟随系统代理，留空即可）</span>
               <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                留空直连；如遇运营商阻断 BT 可填本机 HTTP/SOCKS5 代理
+                HTTP / YouTube 默认自动读取 Windows/macOS 系统代理（Clash / v2rayN 免配置即加速）；填写后强制 HTTP / YouTube / BT 全部走该代理
               </span>
             </label>
             <input
               id="set-bt-proxy"
               className="text-input mono"
               type="text"
-              placeholder="例如: http://127.0.0.1:7890"
+              placeholder="留空自动跟随系统代理；或填 http://127.0.0.1:7890"
               value={form.bt_proxy_url || ""}
               onChange={(e) => setForm({ ...form, bt_proxy_url: e.target.value })}
             />
@@ -540,7 +540,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <section className="settings-card">
           <h3>
             <Sparkles size={17} color="var(--accent)" />
-            <span>在线热更新与版本管理（当前 v0.6.0）</span>
+            <span>在线热更新与版本管理（当前 v0.6.2）</span>
           </h3>
 
           <div className="setting-row">

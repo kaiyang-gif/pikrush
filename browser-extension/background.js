@@ -81,14 +81,14 @@ function sameRootSite(urlA, urlB) {
   }
 }
 
-function normalizeKey(url, videoId) {
+function normalizeKey(url, videoId, quality) {
   try {
     const u = new URL(url);
     u.searchParams.delete("range");
     u.searchParams.delete("rbuf");
-    return `${videoId || ""}|${u.origin}${u.pathname}${u.search ? u.search.slice(0, 120) : ""}`;
+    return `${videoId || ""}|${quality || ""}|${u.origin}${u.pathname}${u.search ? u.search.slice(0, 120) : ""}`;
   } catch {
-    return `${videoId || ""}|${url.slice(0, 180)}`;
+    return `${videoId || ""}|${quality || ""}|${url.slice(0, 180)}`;
   }
 }
 
@@ -111,6 +111,18 @@ function guessHeightFromUrl(url) {
 }
 
 function qualityScore(item) {
+  if (item.isYoutube || item.type === "youtube") {
+    const rankMap = {
+      best: 9000,
+      "2160p": 8500,
+      "1440p": 8000,
+      "1080p": 7500,
+      "720p": 7000,
+      audio: 6500,
+    };
+    const rank = item.qualityRank || rankMap[item.quality || "best"] || 7000;
+    return rank * 1e12;
+  }
   const pixels = (item.width || 0) * (item.height || 0);
   const height = item.height || guessHeightFromLabel(item.qualityLabel) || guessHeightFromUrl(item.url);
   const bitrate = item.bitrate || 0;
@@ -121,6 +133,7 @@ function qualityScore(item) {
 
 function formatQualityBadge(item) {
   if (item.qualityLabel) return item.qualityLabel;
+  if (item.isYoutube || item.type === "youtube") return "YouTube 最高画质";
   const h = item.height || guessHeightFromUrl(item.url);
   if (h >= 2160) return "4K 2160P";
   if (h >= 1440) return "2K 1440P";
@@ -150,12 +163,15 @@ function addMediaItem(tabId, item) {
   if (!/^https?:\/\//i.test(item.url)) return;
 
   const store = getTabStore(tabId);
-  const key = normalizeKey(item.url, item.videoId);
+  const key = normalizeKey(item.url, item.videoId, item.quality);
   const existing = store.get(key);
 
   const merged = {
     url: item.url,
     audioUrl: item.audioUrl || existing?.audioUrl || null,
+    quality: item.quality || existing?.quality || "",
+    qualityRank: item.qualityRank || existing?.qualityRank || 0,
+    isYoutube: Boolean(item.isYoutube || existing?.isYoutube),
     videoId: item.videoId || existing?.videoId || "",
     descText: item.descText || existing?.descText || "",
     durationSec: item.durationSec || existing?.durationSec || 0,
@@ -297,6 +313,8 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     const url = details.url;
     if (url.startsWith("http://127.0.0.1")) return;
+    // Skip YouTube SABR/UMP chunked videoplayback URLs (handled cleanly via native yt-dlp engine)
+    if (/\.googlevideo\.com\/videoplayback/i.test(url)) return;
 
     const reqHdrs = reqHeadersCache.get(details.requestId) || {};
     reqHeadersCache.delete(details.requestId);
@@ -359,7 +377,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 async function getCookieHeaderForUrl(targetUrl, refererUrl, isMediaStream) {
   const cookieMap = new Map();
   const urlsToCheck = [targetUrl];
-  // Only include referer cookies for same-site or protected video streams (e.g., Bilibili/Douyin CDN)
+  // Only include referer cookies for same-site or protected video streams (e.g., Bilibili/Douyin/YouTube)
   if (isMediaStream && refererUrl && /^https?:\/\//i.test(refererUrl)) {
     urlsToCheck.push(refererUrl);
   } else if (refererUrl && sameRootSite(targetUrl, refererUrl)) {
@@ -400,6 +418,7 @@ async function pingBridge(bridgeUrl) {
 async function sendToPikRush({
   url,
   audioUrl,
+  quality,
   fileName,
   referer,
   origin,
@@ -435,6 +454,7 @@ async function sendToPikRush({
     start_immediately: true,
     headers: Object.keys(headers).length > 0 ? headers : undefined,
     audio_url: audioUrl || undefined,
+    quality: quality || undefined,
     focus_window: typeof focusWindow === "boolean" ? focusWindow : settings.focusWindowOnSend,
   };
 
@@ -567,6 +587,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const result = await sendToPikRush({
           url: msg.url,
           audioUrl: msg.audioUrl,
+          quality: msg.quality,
           fileName,
           referer: msg.referer || sender.tab?.url || "",
           origin: msg.origin || "",

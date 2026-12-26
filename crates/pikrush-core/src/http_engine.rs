@@ -7,7 +7,7 @@ use reqwest::{header, Client, RequestBuilder, StatusCode};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::fs::OpenOptions;
@@ -20,7 +20,10 @@ const MIN_CHUNK_BYTES: u64 = 128 * 1024; // 128 KiB minimum per thread
 const MIN_STEAL_REMAINING_BYTES: u64 = 1024 * 1024; // 1 MiB minimum remaining to trigger dynamic work stealing
 const SUB_SLICE_BYTES: usize = 64 * 1024; // 64 KiB write granularity -> mathematically race-free with >= 512 KiB steals
 const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
-const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(10); // Fast 10s dead-socket detection (IDM/MDM parity)
+const SLOW_CHECK_WARMUP: Duration = Duration::from_secs(9); // Allow fresh TCP sockets time to ramp cwnd
+const SLOW_CHECK_WINDOW: Duration = Duration::from_secs(7); // Rolling throughput window to spot congested routes
+const MAX_SLOW_ROTATIONS_PER_SLOT: u32 = 6; // Cap per-slot route rotations to avoid thrashing genuinely slow servers
 
 #[derive(Debug, Clone)]
 pub struct HttpProbeInfo {
@@ -73,6 +76,15 @@ pub struct LiveSegmentProgress {
     pub downloaded_bytes: AtomicU64,
     pub total_bytes: AtomicU64,
     pub stolen_segments: AtomicU64,
+    /// Optional direct speed telemetry reported by external subprocess engines (e.g. yt-dlp).
+    /// When > 0, the manager ticker prefers this value over byte-delta derivation.
+    pub override_speed_bps: AtomicU64,
+    /// Live smoothed task speed updated by the manager ticker so segment workers can detect congested routes.
+    pub live_total_speed_bps: AtomicU64,
+    /// Count of currently active HTTP segment workers.
+    pub active_workers: AtomicU32,
+    /// Count of congested slow TCP sockets proactively rotated onto fresh connections.
+    pub slow_rotations: AtomicU64,
 }
 
 impl LiveSegmentProgress {
@@ -96,6 +108,10 @@ impl LiveSegmentProgress {
             downloaded_bytes: AtomicU64::new(downloaded),
             total_bytes: AtomicU64::new(total_bytes),
             stolen_segments: AtomicU64::new(0),
+            override_speed_bps: AtomicU64::new(0),
+            live_total_speed_bps: AtomicU64::new(0),
+            active_workers: AtomicU32::new(0),
+            slow_rotations: AtomicU64::new(0),
         }
     }
 
@@ -128,8 +144,8 @@ impl LiveSegmentProgress {
         let _steal_lock = self.steal_guard.lock().unwrap_or_else(|e| e.into_inner());
         let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
 
-        // Cap total dynamic splits at 128 so small slow connections never spin up excessive ranges
-        if slots.len() >= 128 {
+        // Cap total dynamic splits at 256 so multi-GB files stay saturated down to the final megabyte
+        if slots.len() >= 256 {
             return None;
         }
 
@@ -195,7 +211,7 @@ impl LiveSegmentProgress {
     }
 }
 
-pub fn build_http_client(user_agent: &str) -> Result<Client> {
+fn build_browser_default_headers() -> HeaderMap {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
     default_headers.insert(
@@ -214,18 +230,88 @@ pub fn build_http_client(user_agent: &str) -> Result<Client> {
         HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
+    default_headers
+}
 
-    Client::builder()
+pub fn build_http_client(user_agent: &str) -> Result<Client> {
+    build_http_client_with_proxy(user_agent, None)
+}
+
+/// General-purpose HTTP/2-capable client (used for GitHub API updates, tracker sync, and H2 fallback).
+/// Automatically inherits Windows/macOS/Linux system proxy via reqwest `system-proxy`,
+/// or routes through an explicit `custom_proxy` URL when configured.
+pub fn build_http_client_with_proxy(user_agent: &str, custom_proxy: Option<&str>) -> Result<Client> {
+    let mut builder = Client::builder()
         .user_agent(user_agent)
-        .default_headers(default_headers)
-        .connect_timeout(Duration::from_secs(20))
-        .tcp_keepalive(Duration::from_secs(30))
+        .default_headers(build_browser_default_headers())
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(20))
         .http2_adaptive_window(true)
         .pool_max_idle_per_host(64)
         .tcp_nodelay(true)
-        .redirect(reqwest::redirect::Policy::limited(12))
+        // CRITICAL: disable automatic Referer rewriting on 301/302 redirects!
+        // Sites like NVIDIA China CDN (cn.download.nvidia.com -> 301 -> cn.download.nvidia.cn)
+        // strictly require Referer: https://www.nvidia.cn/ to survive the 301 hop intact;
+        // reqwest's default referer(true) overwrites it with the pre-redirect URL and causes 403.
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::limited(12));
+
+    if let Some(proxy_str) = custom_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        match reqwest::Proxy::all(proxy_str) {
+            Ok(proxy) => {
+                builder = builder.proxy(proxy);
+            }
+            Err(e) => {
+                warn!(proxy = %proxy_str, err = %e, "Invalid custom proxy URL; falling back to system proxy");
+            }
+        }
+    }
+
+    builder
         .build()
         .context("failed to build reqwest HTTP client")
+}
+
+/// IDM / MDM-grade parallel multi-TCP HTTP/1.1 download client!
+/// Why `.http1_only()` is 3x–10x faster than shared HTTP/2 on high-RTT / cross-border CDNs
+/// (CloudFront, Cloudflare, Akamai, Fastly, GitHub, Blackmagic, etc.):
+/// - Shared HTTP/2 multiplexes ALL 16 segment threads onto ONE SINGLE TCP socket, so a single
+///   packet drop or 250ms RTT congestion window cap throttles all 16 threads together.
+/// - `.http1_only()` guarantees 16 threads = 16 genuinely independent TCP sockets with 16 parallel
+///   congestion windows and zero cross-stream Head-of-Line blocking (identical to IDM & MDM!).
+/// - Disabling transparent gzip/br/deflate avoids wasted CPU and guarantees exact Range byte offsets.
+pub fn build_parallel_download_client(
+    user_agent: &str,
+    custom_proxy: Option<&str>,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .user_agent(user_agent)
+        .default_headers(build_browser_default_headers())
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .connect_timeout(Duration::from_secs(12))
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_max_idle_per_host(64)
+        .tcp_nodelay(true)
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::limited(12));
+
+    if let Some(proxy_str) = custom_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        match reqwest::Proxy::all(proxy_str) {
+            Ok(proxy) => {
+                builder = builder.proxy(proxy);
+            }
+            Err(e) => {
+                warn!(proxy = %proxy_str, err = %e, "Invalid custom proxy URL; falling back to system proxy");
+            }
+        }
+    }
+
+    builder
+        .build()
+        .context("failed to build parallel HTTP/1.1 download client")
 }
 
 pub fn apply_custom_headers(
@@ -253,7 +339,7 @@ pub fn apply_custom_headers(
 ///   `https://www.nvidia.cn/content/DriverDownloads/confirmation.php?url=/Windows/621.47/621.47-...exe&lang=cn`
 /// which Akamai Bot Manager blocks with HTTP 403, whereas the underlying CDN file:
 ///   `https://cn.download.nvidia.com/Windows/621.47/621.47-...exe`
-/// supports full 16-thread HTTP/2 Range 206 downloads cleanly!
+/// supports full 16-thread HTTP/2 Range 206 downloads cleanly when paired with `Referer: https://www.nvidia.cn/`.
 pub fn normalize_special_download_url(raw_url: &str) -> String {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return raw_url.to_string();
@@ -290,12 +376,71 @@ pub fn normalize_special_download_url(raw_url: &str) -> String {
     raw_url.to_string()
 }
 
-/// Return alternate NVIDIA Akamai CDN mirror when one regional PoP returns 403/404.
+fn is_nvidia_download_host(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "download.nvidia.com"
+        || h.ends_with(".download.nvidia.com")
+        || h == "download.nvidia.cn"
+        || h.ends_with(".download.nvidia.cn")
+}
+
+/// Ordered failover mirrors for NVIDIA driver CDN downloads.
+/// In Mainland China, `cn.download.nvidia.com` 301-redirects to `cn.download.nvidia.cn` (Zen/6.1 CDN)
+/// which requires `Referer: https://www.nvidia.cn/`. Trying `cn.download.nvidia.cn` first keeps local gigabit speed.
+pub fn nvidia_mirror_candidates(url: &str) -> Vec<String> {
+    let Ok(parsed) = Url::parse(url) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    let host_low = host.to_ascii_lowercase();
+    let targets: &[&str] = match host_low.as_str() {
+        "cn.download.nvidia.com" => &[
+            "cn.download.nvidia.cn",
+            "us.download.nvidia.com",
+            "uk.download.nvidia.com",
+        ],
+        "cn.download.nvidia.cn" => &[
+            "us.download.nvidia.com",
+            "uk.download.nvidia.com",
+        ],
+        "us.download.nvidia.com" => &[
+            "cn.download.nvidia.cn",
+            "uk.download.nvidia.com",
+        ],
+        "international.download.nvidia.com" | "download.nvidia.com" | "download.nvidia.cn" => &[
+            "cn.download.nvidia.cn",
+            "us.download.nvidia.com",
+            "uk.download.nvidia.com",
+        ],
+        _ => &[],
+    };
+
+    targets
+        .iter()
+        .filter_map(|next_host| {
+            let mut copy = parsed.clone();
+            copy.set_host(Some(next_host)).ok()?;
+            Some(copy.to_string())
+        })
+        .collect()
+}
+
+/// Return primary alternate NVIDIA CDN mirror (kept for API compatibility).
 pub fn nvidia_mirror_fallback(url: &str) -> Option<String> {
-    let mut parsed = Url::parse(url).ok()?;
+    let Ok(mut parsed) = Url::parse(url) else {
+        return None;
+    };
     let host = parsed.host_str()?.to_ascii_lowercase();
     let next_host = match host.as_str() {
-        "cn.download.nvidia.com" => "us.download.nvidia.com",
+        "cn.download.nvidia.com" | "cn.download.nvidia.cn" => "us.download.nvidia.com",
         "us.download.nvidia.com" => "uk.download.nvidia.com",
         "international.download.nvidia.com" | "download.nvidia.com" => "us.download.nvidia.com",
         _ => return None,
@@ -395,6 +540,18 @@ fn header_content_length(headers: &HeaderMap) -> Option<u64> {
         .filter(|&n| n > 0)
 }
 
+fn strip_cookie_and_origin(headers: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut cleaned = HashMap::new();
+    for (k, v) in headers {
+        let low = k.to_ascii_lowercase();
+        if matches!(low.as_str(), "cookie" | "origin") {
+            continue;
+        }
+        cleaned.insert(k.clone(), v.clone());
+    }
+    cleaned
+}
+
 fn strip_sensitive_cross_origin_headers(headers: &HashMap<String, String>) -> HashMap<String, String> {
     let mut cleaned = HashMap::new();
     for (k, v) in headers {
@@ -407,36 +564,107 @@ fn strip_sensitive_cross_origin_headers(headers: &HashMap<String, String>) -> Ha
     cleaned
 }
 
+fn with_referer(base: &HashMap<String, String>, referer: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for (k, v) in base {
+        let low = k.to_ascii_lowercase();
+        if matches!(low.as_str(), "cookie" | "origin" | "referer") {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    out.insert("Referer".to_string(), referer.to_string());
+    out
+}
+
+/// Apply mandatory anti-hotlink headers for known strict CDNs (e.g. NVIDIA China CDN Zen/6.1).
+/// `cn.download.nvidia.cn` rejects empty Referer or pre-redirect download host Referer with 403,
+/// and accepts `Referer: https://www.nvidia.cn/` (or `https://www.nvidia.com/`).
+fn enrich_site_required_headers(
+    url: &str,
+    custom_headers: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    if !is_nvidia_download_host(url) {
+        return custom_headers.clone();
+    }
+
+    let existing_ref = custom_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        .map(|(_, v)| v.trim().to_string())
+        .unwrap_or_default();
+
+    let ref_lower = existing_ref.to_ascii_lowercase();
+    let valid_nvidia_ref = ref_lower.starts_with("https://www.nvidia.cn/")
+        || ref_lower == "https://www.nvidia.cn"
+        || ref_lower.starts_with("https://www.nvidia.com/")
+        || ref_lower == "https://www.nvidia.com";
+
+    let chosen_ref = if valid_nvidia_ref {
+        existing_ref
+    } else {
+        "https://www.nvidia.cn/".to_string()
+    };
+
+    with_referer(custom_headers, &chosen_ref)
+}
+
 pub async fn probe_http_target(
     client: &Client,
     url: &str,
     preferred_name: Option<&str>,
     custom_headers: &HashMap<String, String>,
 ) -> Result<HttpProbeInfo> {
-    match probe_http_once(client, url, preferred_name, custom_headers).await {
+    let prepared = enrich_site_required_headers(url, custom_headers);
+    match probe_http_once(client, url, preferred_name, &prepared).await {
         Ok(info) => Ok(info),
         Err(first_err) => {
             let err_text = first_err.to_string();
             let is_403 = err_text.contains("403");
 
-            // Automatic Anti-403 Recovery #1: strip cross-origin Cookie/Origin/Referer if present
-            if is_403 && !custom_headers.is_empty() {
-                let stripped = strip_sensitive_cross_origin_headers(custom_headers);
-                if stripped.len() < custom_headers.len() {
-                    warn!(url = %url, "HTTP 403 with custom browser headers; retrying with clean headers");
-                    if let Ok(info) = probe_http_once(client, url, preferred_name, &stripped).await {
+            if is_403 {
+                // Recovery #1: Keep Referer, strip cross-origin Cookie/Origin (fixes Akamai/Cloudflare WAF 403 while keeping anti-hotlink Referer)
+                let no_cookie_origin = strip_cookie_and_origin(&prepared);
+                if no_cookie_origin.len() < prepared.len() {
+                    warn!(url = %url, "HTTP 403 with browser Cookie/Origin; retrying while preserving Referer");
+                    if let Ok(info) = probe_http_once(client, url, preferred_name, &no_cookie_origin).await {
                         return Ok(info);
                     }
                 }
-            }
 
-            // Automatic Anti-403 Recovery #2: NVIDIA regional Akamai mirror failover
-            if let Some(mirror_url) = nvidia_mirror_fallback(url) {
-                warn!(origin = %url, mirror = %mirror_url, "Trying alternate NVIDIA CDN mirror");
-                let clean = strip_sensitive_cross_origin_headers(custom_headers);
-                if let Ok(info) = probe_http_once(client, &mirror_url, preferred_name, &clean).await {
-                    info!(mirror = %mirror_url, "Recovered NVIDIA download via alternate CDN mirror");
-                    return Ok(info);
+                // Recovery #2: NVIDIA regional CDN mirror failover chain (preserving Referer: https://www.nvidia.cn/!)
+                let mirrors = nvidia_mirror_candidates(url);
+                if !mirrors.is_empty() {
+                    let nv_headers = with_referer(&prepared, "https://www.nvidia.cn/");
+                    for mirror_url in mirrors {
+                        warn!(origin = %url, mirror = %mirror_url, "Trying alternate NVIDIA CDN mirror with official Referer");
+                        if let Ok(info) = probe_http_once(client, &mirror_url, preferred_name, &nv_headers).await {
+                            info!(mirror = %mirror_url, "Recovered NVIDIA download via alternate CDN mirror");
+                            return Ok(info);
+                        }
+                    }
+                }
+
+                // Recovery #3: General anti-hotlink CDNs requiring Referer = origin host
+                if !is_nvidia_download_host(url) {
+                    if let Ok(parsed) = Url::parse(url) {
+                        if let Some(host) = parsed.host_str() {
+                            let origin_ref = format!("{}://{}/", parsed.scheme(), host);
+                            let with_origin_ref = with_referer(&prepared, &origin_ref);
+                            if let Ok(info) = probe_http_once(client, url, preferred_name, &with_origin_ref).await {
+                                return Ok(info);
+                            }
+                        }
+                    }
+                }
+
+                // Recovery #4: Completely clean headers (strip Cookie, Origin, and Referer for strict S3/R2/signed CDNs)
+                let stripped = strip_sensitive_cross_origin_headers(&prepared);
+                if stripped.len() < prepared.len() {
+                    warn!(url = %url, "HTTP 403 with Referer; retrying with completely clean headers");
+                    if let Ok(info) = probe_http_once(client, url, preferred_name, &stripped).await {
+                        return Ok(info);
+                    }
                 }
             }
 
@@ -754,6 +982,72 @@ pub fn ensure_unique_file_path_avoiding(dir: &Path, file_name: &str, reserved: &
     dir.join(format!("{}_{}", chrono::Utc::now().timestamp_millis(), file_name))
 }
 
+#[cfg(target_os = "windows")]
+fn mark_file_sparse_if_supported(file: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            hDevice: *mut std::ffi::c_void,
+            dwIoControlCode: u32,
+            lpInBuffer: *const std::ffi::c_void,
+            nInBufferSize: u32,
+            lpOutBuffer: *mut std::ffi::c_void,
+            nOutBufferSize: u32,
+            lpBytesReturned: *mut u32,
+            lpOverlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn mark_file_sparse_if_supported(_file: &std::fs::File) {}
+
+async fn prepare_part_file(part_path: PathBuf, total_bytes: u64) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .with_context(|| format!("failed to open part file {}", part_path.display()))?;
+
+        // Mark NTFS part file sparse BEFORE set_len so high-offset segment writes (e.g. 5.8 GB on a 6.2 GB file)
+        // return instantly (<0.1ms) instead of freezing all workers while Windows synchronously zero-fills gigabytes.
+        mark_file_sparse_if_supported(&file);
+
+        let meta = file.metadata()?;
+        if meta.len() != total_bytes {
+            file.set_len(total_bytes)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!("part file preallocation task panicked: {e}"))?
+}
+
+struct WorkerCountGuard(Arc<LiveSegmentProgress>);
+
+impl Drop for WorkerCountGuard {
+    fn drop(&mut self) {
+        self.0.active_workers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_http_download(
     client: Client,
@@ -783,20 +1077,7 @@ pub async fn run_http_download(
     if supports_range && total_bytes > 0 {
         let all_slots = progress.snapshot_segments();
         if !all_slots.is_empty() {
-            {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .open(&part_path)
-                    .await
-                    .with_context(|| format!("failed to open part file {}", part_path.display()))?;
-
-                let meta = file.metadata().await?;
-                if meta.len() != total_bytes {
-                    file.set_len(total_bytes).await?;
-                }
-            }
+            prepare_part_file(part_path.clone(), total_bytes).await?;
 
             let target_workers = all_slots.len().clamp(1, 64);
             let mut initial_slots = progress.initial_incomplete_slots();
@@ -821,9 +1102,8 @@ pub async fn run_http_download(
                 let rate_limiter = rate_limiter.clone();
                 let cancel_rx = cancel_rx.clone();
 
-                // Tiny 12ms connection stagger prevents Akamai/Cloudflare WAF 403/429 spikes
-                // from 16 simultaneous TLS handshakes hitting the exact same millisecond.
-                let stagger_ms = (idx as u64) * 12;
+                // Micro 5ms connection stagger avoids WAF burst spikes while launching all 16 sockets within 75ms
+                let stagger_ms = (idx as u64) * 5;
 
                 handles.push(tokio::spawn(async move {
                     if stagger_ms > 0 {
@@ -912,6 +1192,9 @@ async fn download_worker_loop(
     rate_limiter: Arc<RateLimiter>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<bool> {
+    progress.active_workers.fetch_add(1, Ordering::Relaxed);
+    let _worker_guard = WorkerCountGuard(progress.clone());
+
     let mut current = Some(initial_slot);
     while let Some(slot) = current {
         let ok = download_single_slot(
@@ -951,6 +1234,7 @@ async fn download_single_slot(
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<bool> {
     let mut attempt = 0u32;
+    let mut slow_rotations = 0u32;
 
     loop {
         if *cancel_rx.borrow() {
@@ -994,7 +1278,7 @@ async fn download_single_slot(
                     ));
                 }
                 warn!("segment {} retry {}/{}: {}", slot.id, attempt, max_retries, e);
-                let backoff = Duration::from_millis((500u64 * (1u64 << attempt.min(5))).min(15_000));
+                let backoff = Duration::from_millis((250u64 * (1u64 << attempt.min(5))).min(6_000));
                 tokio::select! {
                     _ = cancel_rx.changed() => if *cancel_rx.borrow() { return Ok(false); },
                     _ = tokio::time::sleep(backoff) => {}
@@ -1012,7 +1296,7 @@ async fn download_single_slot(
             if attempt > max_retries {
                 return Err(anyhow!("segment {} unexpected HTTP status {}", slot.id, status));
             }
-            let backoff = Duration::from_millis((600u64 * attempt as u64).min(10_000));
+            let backoff = Duration::from_millis((400u64 * attempt as u64).min(6_000));
             tokio::select! {
                 _ = cancel_rx.changed() => if *cancel_rx.borrow() { return Ok(false); },
                 _ = tokio::time::sleep(backoff) => {}
@@ -1030,8 +1314,12 @@ async fn download_single_slot(
 
         let mut write_pos = start_pos;
         let mut chunk_err: Option<anyhow::Error> = None;
+        let mut rotate_slow_socket = false;
         let mut buffered_since_flush = 0usize;
         let mut last_flush = Instant::now();
+        let conn_started = Instant::now();
+        let mut window_started = Instant::now();
+        let mut window_bytes = 0u64;
 
         while write_pos < slot.current_end() + 1 {
             if *cancel_rx.borrow() {
@@ -1073,6 +1361,7 @@ async fn download_single_slot(
                         write_pos += written;
                         offset += take;
                         buffered_since_flush += take;
+                        window_bytes += written;
 
                         let seg_dl = write_pos.saturating_sub(slot.start);
                         slot.downloaded.store(seg_dl, Ordering::Release);
@@ -1083,6 +1372,41 @@ async fn download_single_slot(
                             writer.flush().await?;
                             buffered_since_flush = 0;
                             last_flush = Instant::now();
+                        }
+                    }
+
+                    // MDM/IDM-style Congested Route Detector:
+                    // When this independent HTTP/1.1 TCP socket is severely lagging behind sibling sockets
+                    // (<20% of peer average AND <128 KB/s sustained for 7s), proactively drop it and open
+                    // a fresh TCP socket from `write_pos` to grab a faster CDN/proxy route!
+                    if rate_limiter.get_limit() == 0
+                        && slow_rotations < MAX_SLOW_ROTATIONS_PER_SLOT
+                        && conn_started.elapsed() >= SLOW_CHECK_WARMUP
+                        && window_started.elapsed() >= SLOW_CHECK_WINDOW
+                    {
+                        let elapsed_s = window_started.elapsed().as_secs_f64().max(1.0);
+                        let slot_bps = (window_bytes as f64 / elapsed_s) as u64;
+                        let total_bps = progress.live_total_speed_bps.load(Ordering::Relaxed);
+                        let workers = progress.active_workers.load(Ordering::Relaxed).max(1) as u64;
+                        let avg_bps = total_bps / workers;
+                        let remaining = (slot.current_end() + 1).saturating_sub(write_pos);
+
+                        window_started = Instant::now();
+                        window_bytes = 0;
+
+                        if remaining >= 512 * 1024
+                            && total_bps >= 512 * 1024
+                            && avg_bps >= 128 * 1024
+                            && slot_bps < (avg_bps / 5).min(128 * 1024)
+                        {
+                            debug!(
+                                segment = slot.id,
+                                slot_bps,
+                                avg_bps,
+                                "Rotating congested slow TCP socket onto fresh connection"
+                            );
+                            rotate_slow_socket = true;
+                            break;
                         }
                     }
                 }
@@ -1103,7 +1427,7 @@ async fn download_single_slot(
                     break;
                 }
                 Err(_) => {
-                    chunk_err = Some(anyhow!("segment {} stalled >25s; reconnecting", slot.id));
+                    chunk_err = Some(anyhow!("segment {} stalled >10s; reconnecting", slot.id));
                     break;
                 }
             }
@@ -1111,13 +1435,22 @@ async fn download_single_slot(
 
         writer.flush().await?;
 
+        if rotate_slow_socket {
+            // Dropping `resp` with unread HTTP/1.1 body forces hyper to close this slow TCP socket
+            // so the next loop iteration establishes a brand-new TCP connection immediately.
+            drop(resp);
+            slow_rotations += 1;
+            progress.slow_rotations.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
         if let Some(err) = chunk_err {
             attempt += 1;
             if attempt > max_retries {
                 return Err(err);
             }
             warn!("segment {} retrying after error ({}/{}): {}", slot.id, attempt, max_retries, err);
-            let backoff = Duration::from_millis((500u64 * (1u64 << attempt.min(5))).min(15_000));
+            let backoff = Duration::from_millis((250u64 * (1u64 << attempt.min(5))).min(6_000));
             tokio::select! {
                 _ = cancel_rx.changed() => if *cancel_rx.borrow() { return Ok(false); },
                 _ = tokio::time::sleep(backoff) => {}

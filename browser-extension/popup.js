@@ -32,13 +32,22 @@ function sendTask(item, btnEl, isMediaStream = false) {
     btnEl.disabled = true;
     btnEl.textContent = "发送中...";
   }
+  const ext =
+    item.quality === "audio"
+      ? "m4a"
+      : item.type === "webm"
+      ? "webm"
+      : item.type
+      ? "mp4"
+      : undefined;
   chrome.runtime.sendMessage(
     {
       type: "SEND_TO_PIKRUSH",
       url: item.url,
       audioUrl: item.audioUrl || undefined,
+      quality: item.quality || undefined,
       fileName: item.title || item.label || undefined,
-      ext: item.type === "webm" ? "webm" : item.type ? "mp4" : undefined,
+      ext,
       referer: item.referer || currentTab?.url || "",
       origin: item.origin || "",
       isMediaStream,

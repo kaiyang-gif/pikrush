@@ -93,11 +93,13 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
               <span className="detail-v">
                 {task.kind === "torrent"
                   ? "BitTorrent 加密引擎 (aria2 / Mainline DHT)"
+                  : task.kind === "yt_dlp"
+                  ? `YouTube 高清解析引擎 (yt-dlp + ffmpeg · ${task.quality || "best"})`
                   : task.kind === "hls"
                   ? `HLS 最高画质流媒体 (${task.threads} 并发)`
                   : task.supports_range
-                  ? `HTTP/2 多线程缓冲分片 (${task.segments.length || task.threads} 并发)`
-                  : "HTTP/2 单流下载"}
+                  ? `HTTP/1.1 独立多连接分片 (${task.segments.length || task.threads} 并发 TCP)`
+                  : "HTTP 独立流下载"}
               </span>
             </div>
 

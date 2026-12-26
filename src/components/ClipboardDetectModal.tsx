@@ -16,6 +16,9 @@ function detectBadge(link: string): { label: string; isBt: boolean } {
   if (low.startsWith("magnet:?")) return { label: "Magnet 磁力", isBt: true };
   if (low.startsWith("thunder://")) return { label: "迅雷链接", isBt: false };
   if (low.endsWith(".torrent")) return { label: "BT 种子", isBt: true };
+  if (low.includes("youtube.com/") || low.includes("youtu.be/")) {
+    return { label: "YouTube 高清视频", isBt: false };
+  }
   if (low.includes(".m3u8")) return { label: "HLS 高清视频", isBt: false };
   if (low.includes("nvidia.")) return { label: "NVIDIA 驱动", isBt: false };
   return { label: "HTTP 直链", isBt: false };

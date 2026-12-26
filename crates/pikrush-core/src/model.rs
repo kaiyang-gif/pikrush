@@ -11,6 +11,7 @@ pub enum TaskKind {
     Http,
     Torrent,
     Hls,
+    YtDlp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +100,12 @@ pub struct DownloadTask {
     /// Optional separate DASH audio stream URL to merge with video stream.
     #[serde(default)]
     pub audio_url: Option<String>,
+    /// Optional preferred quality preset for YouTube/yt-dlp tasks ("best" | "2160p" | "1440p" | "1080p" | "720p" | "audio").
+    #[serde(default)]
+    pub quality: Option<String>,
+    /// Optional non-error transient stage note (e.g., auto-provisioning yt-dlp/ffmpeg or lossless merging).
+    #[serde(default)]
+    pub status_note: Option<String>,
     pub retry_count: u32,
     pub max_retries: u32,
     pub error_message: Option<String>,
@@ -312,6 +319,9 @@ pub struct AddTaskRequest {
     /// Optional separate audio URL for DASH (e.g. Bilibili / YouTube) highest-quality video+audio merging.
     #[serde(default)]
     pub audio_url: Option<String>,
+    /// Optional preferred quality preset for YouTube/yt-dlp tasks ("best" | "2160p" | "1440p" | "1080p" | "720p" | "audio").
+    #[serde(default)]
+    pub quality: Option<String>,
     /// How to handle links that duplicate an existing task (None defaults to Rename for API compat).
     #[serde(default)]
     pub duplicate_policy: Option<DuplicatePolicy>,

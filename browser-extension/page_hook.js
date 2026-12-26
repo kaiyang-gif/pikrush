@@ -1,6 +1,6 @@
-// PikRush Page Hook v0.6.0 (MAIN world)
+// PikRush Page Hook v0.6.2 (MAIN world)
 // Extracts highest-resolution media streams tagged with exact videoId, caption, duration, and SPA URL
-// so the active playing video is cleanly isolated from preloaded feed/recommended videos.
+// (including native YouTube 4K/2K/1080P/M4A player metadata) so the active playing video is cleanly isolated.
 
 (function () {
   if (window.__PIKRUSH_PAGE_HOOK__) return;
@@ -12,7 +12,7 @@
     const fresh = [];
     for (const it of items) {
       if (!it || !it.url || !/^https?:\/\//i.test(it.url)) continue;
-      const key = `${it.videoId || ""}|${it.url}|${it.height || 0}|${it.audioUrl || ""}`;
+      const key = `${it.videoId || ""}|${it.quality || ""}|${it.url}|${it.height || 0}|${it.audioUrl || ""}|${it.title || ""}`;
       if (reported.has(key)) continue;
       reported.add(key);
       if (reported.size > 400) reported.clear();
@@ -32,11 +32,29 @@
 
   function cleanTitle(raw) {
     return String(raw || document.title || "")
+      .replace(/^\(\d+\)\s*/, "")
       .replace(/\s*[-|_·]\s*(抖音|哔哩哔哩|bilibili|YouTube|小红书).*$/i, "")
       .replace(/[\\/:*?"<>|\r\n\t]+/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 80);
+  }
+
+  function extractYouTubeVideoId() {
+    const host = location.hostname.toLowerCase();
+    if (
+      host !== "youtube.com" &&
+      !host.endsWith(".youtube.com") &&
+      host !== "youtube-nocookie.com" &&
+      !host.endsWith(".youtube-nocookie.com")
+    ) {
+      return "";
+    }
+    if (location.pathname === "/watch" || location.pathname === "/watch/") {
+      return new URLSearchParams(location.search).get("v") || "";
+    }
+    const m = location.pathname.match(/^\/(?:shorts|live|embed)\/([a-zA-Z0-9_-]{6,32})/);
+    return m ? m[1] : "";
   }
 
   function extractBilibiliVideoId() {
@@ -295,9 +313,142 @@
     };
   }
   window.addEventListener("popstate", notifyRouteChange);
+  window.addEventListener("yt-navigate-finish", () => {
+    notifyRouteChange();
+    setTimeout(scanPageGlobals, 350);
+  });
+  window.addEventListener("yt-page-data-updated", () => {
+    setTimeout(scanPageGlobals, 250);
+  });
 
-  // Scan initial page globals (Bilibili __playinfo__, Douyin RENDER_DATA, direct HTML5 <video>)
+  // 3. Extract YouTube player metadata (title + available max resolution tiers) for PikRush native yt-dlp engine
+  function scanYouTubePlayer() {
+    const vid = extractYouTubeVideoId();
+    if (!vid) return;
+
+    let playerResp = null;
+    try {
+      const mp = document.getElementById("movie_player");
+      if (mp && typeof mp.getPlayerResponse === "function") {
+        const pr = mp.getPlayerResponse();
+        if (pr?.videoDetails?.videoId === vid) playerResp = pr;
+      }
+    } catch {
+      // ignore
+    }
+    if (!playerResp && window.ytInitialPlayerResponse?.videoDetails?.videoId === vid) {
+      playerResp = window.ytInitialPlayerResponse;
+    }
+
+    const domTitle =
+      document
+        .querySelector(
+          "h1.ytd-watch-metadata yt-formatted-string, ytd-watch-metadata h1, #title h1 yt-formatted-string, .ytd-reel-player-header-renderer h2"
+        )
+        ?.textContent?.trim() || "";
+    const title = cleanTitle(playerResp?.videoDetails?.title || domTitle || document.title);
+    const durationSec = Number(playerResp?.videoDetails?.lengthSeconds || 0);
+
+    const heights = new Set();
+    const formats = [
+      ...(playerResp?.streamingData?.adaptiveFormats || []),
+      ...(playerResp?.streamingData?.formats || []),
+    ];
+    for (const f of formats) {
+      if (f && typeof f.height === "number" && f.height >= 360) {
+        heights.add(f.height);
+      }
+    }
+    const maxH = heights.size > 0 ? Math.max(...heights) : 0;
+    const canonicalUrl = `https://www.youtube.com/watch?v=${vid}`;
+    const taggedId = `yt_${vid}`;
+
+    const bestLabel =
+      maxH >= 2160
+        ? "YouTube 4K 最高画质"
+        : maxH >= 1440
+        ? "YouTube 2K 最高画质"
+        : maxH >= 1080
+        ? "YouTube 1080P 最高画质"
+        : maxH >= 720
+        ? "YouTube 720P 高清"
+        : "YouTube 最高画质 MP4";
+
+    const baseFields = {
+      url: canonicalUrl,
+      videoId: taggedId,
+      descText: title,
+      durationSec,
+      isDetail: true,
+      isYoutube: true,
+      title: title || `YouTube_${vid}`,
+      type: "youtube",
+      referer: location.href,
+      origin: location.origin,
+      pageUrl: location.href,
+      sourceTag: "youtube-native",
+    };
+
+    const items = [
+      {
+        ...baseFields,
+        quality: "best",
+        qualityRank: 9000,
+        height: maxH || 2160,
+        qualityLabel: bestLabel,
+      },
+    ];
+
+    if (maxH === 0 || maxH >= 2160) {
+      items.push({
+        ...baseFields,
+        quality: "2160p",
+        qualityRank: 8500,
+        height: 2160,
+        qualityLabel: "YouTube 4K 2160P MP4",
+      });
+    }
+    if (maxH >= 1440) {
+      items.push({
+        ...baseFields,
+        quality: "1440p",
+        qualityRank: 8000,
+        height: 1440,
+        qualityLabel: "YouTube 2K 1440P MP4",
+      });
+    }
+    if (maxH === 0 || maxH >= 1080) {
+      items.push({
+        ...baseFields,
+        quality: "1080p",
+        qualityRank: 7500,
+        height: 1080,
+        qualityLabel: "YouTube 1080P 高清 MP4",
+      });
+    }
+    if (maxH === 0 || maxH >= 720) {
+      items.push({
+        ...baseFields,
+        quality: "720p",
+        qualityRank: 7000,
+        height: 720,
+        qualityLabel: "YouTube 720P MP4",
+      });
+    }
+    items.push({
+      ...baseFields,
+      quality: "audio",
+      qualityRank: 6500,
+      height: 0,
+      qualityLabel: "YouTube 高音质音频 M4A",
+    });
+
+    emitMedia(items);
+  }
+
+  // Scan initial page globals (YouTube player, Bilibili __playinfo__, Douyin RENDER_DATA, direct HTML5 <video>)
   function scanPageGlobals() {
+    scanYouTubePlayer();
     if (window.__playinfo__) {
       scanBilibiliPlayInfo(window.__playinfo__);
     }
@@ -314,7 +465,7 @@
     const domItems = [];
     for (const v of videos) {
       const src = v.currentSrc || v.src;
-      if (src && /^https?:\/\//i.test(src)) {
+      if (src && /^https?:\/\//i.test(src) && !/\.googlevideo\.com\/videoplayback/i.test(src)) {
         domItems.push({
           url: src,
           title: cleanTitle(document.title),
@@ -350,9 +501,9 @@
   }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => setTimeout(scanPageGlobals, 500));
+    document.addEventListener("DOMContentLoaded", () => setTimeout(scanPageGlobals, 350));
   } else {
-    setTimeout(scanPageGlobals, 500);
+    setTimeout(scanPageGlobals, 350);
   }
   setInterval(scanPageGlobals, 2500);
 })();

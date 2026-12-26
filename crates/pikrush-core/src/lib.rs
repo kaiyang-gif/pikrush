@@ -7,6 +7,7 @@ pub mod model;
 pub mod ratelimit;
 pub mod storage;
 pub mod updater;
+pub mod ytdlp_engine;
 
 pub use manager::{classify_source, extract_clipboard_download_links, DownloadManager};
 pub use model::{
@@ -144,6 +145,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -354,6 +356,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: Some(headers),
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -570,6 +573,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -718,6 +722,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: Some(toxic_headers),
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -886,6 +891,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -930,6 +936,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -1078,6 +1085,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -1120,6 +1128,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: Some(DuplicatePolicy::Skip),
             })
             .await
@@ -1138,6 +1147,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: Some(DuplicatePolicy::Overwrite),
             })
             .await
@@ -1169,6 +1179,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: Some(DuplicatePolicy::Rename),
             })
             .await
@@ -1200,6 +1211,7 @@ mod tests {
                 start_immediately: Some(false),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -1221,6 +1233,7 @@ mod tests {
                 start_immediately: Some(false),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: None,
             })
             .await
@@ -1235,6 +1248,7 @@ mod tests {
                 start_immediately: Some(true),
                 headers: None,
                 audio_url: None,
+                quality: None,
                 duplicate_policy: Some(DuplicatePolicy::ResumeExisting),
             })
             .await
@@ -1254,6 +1268,427 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(dl_dir.join("paused_resume.zip").exists());
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_cross_origin_301_preserves_custom_referer_for_nvidia_cdn() {
+        use std::collections::HashMap;
+
+        // Simulate NVIDIA China CDN behavior:
+        // Host A (cn.download.nvidia.com) -> 301 Moved Permanently -> Host B (cn.download.nvidia.cn, Zen/6.1)
+        // Host B returns 403 unless Referer is EXACTLY "https://www.nvidia.cn/"
+        // (fails if reqwest auto-referer overwrote Referer to Host A's URL!).
+        let payload: Vec<u8> = (0..512 * 1024).map(|i| ((i * 23 + 9) & 0xFF) as u8).collect();
+        let data_state = Arc::new(payload.clone());
+
+        let host_b_app = Router::new()
+            .route(
+                "/Windows/621.47/driver.exe",
+                get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
+                    let ref_val = headers
+                        .get(header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if ref_val != "https://www.nvidia.cn/" {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            HeaderMap::new(),
+                            Body::from(format!("403 Zen/6.1 bad referer: {ref_val}")),
+                        );
+                    }
+                    let total = data.len();
+                    if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(spec) = rv.strip_prefix("bytes=") {
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let end: usize = parts
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            let slice = data[start..=end].to_vec();
+                            let mut rh = HeaderMap::new();
+                            rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                            rh.insert(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                            );
+                            rh.insert(
+                                header::CONTENT_LENGTH,
+                                slice.len().to_string().parse().unwrap(),
+                            );
+                            return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice));
+                        }
+                    }
+                    let mut rh = HeaderMap::new();
+                    rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                    rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                    (StatusCode::OK, rh, Body::from((*data).clone()))
+                }),
+            )
+            .with_state(data_state);
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_b, host_b_app).await.unwrap();
+        });
+
+        let redirect_target = format!("http://{addr_b}/Windows/621.47/driver.exe");
+        let host_a_app = Router::new().route(
+            "/Windows/621.47/driver.exe",
+            get(move || {
+                let loc = redirect_target.clone();
+                async move {
+                    let mut rh = HeaderMap::new();
+                    rh.insert(header::LOCATION, loc.parse().unwrap());
+                    (StatusCode::MOVED_PERMANENTLY, rh, Body::empty())
+                }
+            }),
+        );
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_a, host_a_app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = dl_dir.to_string_lossy().to_string();
+        mgr.update_settings(settings).await.unwrap();
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Referer".to_string(), "https://www.nvidia.cn/".to_string());
+
+        let created = mgr
+            .add_tasks(AddTaskRequest {
+                source: format!("http://{addr_a}/Windows/621.47/driver.exe"),
+                save_dir: None,
+                file_name: None,
+                threads: Some(4),
+                start_immediately: Some(true),
+                headers: Some(hdrs),
+                audio_url: None,
+                quality: None,
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        let task_id = created[0].id.clone();
+
+        let mut done = None;
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == task_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                done = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("301 Referer test failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        let task = done.expect("cross-origin 301 redirect must keep Referer: https://www.nvidia.cn/");
+        assert!(task.supports_range);
+        let saved = tokio::fs::read(task.file_path.unwrap()).await.unwrap();
+        assert_eq!(saved, payload);
+
+        // Also verify mirror failover chain prioritizes cn.download.nvidia.cn before overseas mirrors
+        let mirrors = crate::http_engine::nvidia_mirror_candidates(
+            "https://cn.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-nsd-dch-whql.exe",
+        );
+        assert_eq!(mirrors.len(), 3);
+        assert!(mirrors[0].starts_with("https://cn.download.nvidia.cn/"));
+        assert!(mirrors[1].starts_with("https://us.download.nvidia.com/"));
+        assert!(mirrors[2].starts_with("https://uk.download.nvidia.com/"));
+
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn test_ytdlp_url_classification_and_clipboard_detection() {
+        let (kind, url, name) =
+            classify_source("https://www.youtube.com/watch?v=EzkGu3vecdk&t=42s").unwrap();
+        assert_eq!(kind, TaskKind::YtDlp);
+        assert_eq!(url, "https://www.youtube.com/watch?v=EzkGu3vecdk");
+        assert_eq!(name, "YouTube_EzkGu3vecdk.mp4");
+
+        let (kind, url, _) = classify_source("https://youtu.be/EzkGu3vecdk?si=abc123").unwrap();
+        assert_eq!(kind, TaskKind::YtDlp);
+        assert_eq!(url, "https://www.youtube.com/watch?v=EzkGu3vecdk");
+
+        let (kind, url, _) =
+            classify_source("https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share").unwrap();
+        assert_eq!(kind, TaskKind::YtDlp);
+        assert_eq!(url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let (kind, url, _) = classify_source("https://m.youtube.com/live/liveStream11").unwrap();
+        assert_eq!(kind, TaskKind::YtDlp);
+        assert_eq!(url, "https://www.youtube.com/watch?v=liveStream11");
+
+        // Regular YouTube homepage / search pages must NOT be treated as downloadable videos
+        assert!(!crate::ytdlp_engine::is_ytdlp_url("https://www.youtube.com/"));
+        assert!(!crate::ytdlp_engine::is_ytdlp_url(
+            "https://www.youtube.com/results?search_query=rust"
+        ));
+
+        let clip = extract_clipboard_download_links(
+            "https://www.youtube.com/\nhttps://www.youtube.com/watch?v=EzkGu3vecdk\nhttps://youtu.be/dQw4w9WgXcQ",
+        );
+        assert_eq!(clip.len(), 2);
+        assert!(clip[0].contains("EzkGu3vecdk"));
+        assert!(clip[1].contains("dQw4w9WgXcQ"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ytdlp_engine_mock_download_progress_quality_and_cache_dir() {
+        use std::collections::HashMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin_dir = data_dir.join("bin");
+        let dl_dir = tmp.path().join("downloads");
+        let cache_dir = tmp.path().join("ssd-cache");
+        let args_log = tmp.path().join("ytdlp_args.txt");
+        tokio::fs::create_dir_all(&bin_dir).await.unwrap();
+
+        // Provide mock ffmpeg so yt-dlp engine exercises 1080p muxing + --ffmpeg-location path
+        let mock_ffmpeg = bin_dir.join("ffmpeg");
+        tokio::fs::write(&mock_ffmpeg, "#!/bin/sh\nexit 0\n").await.unwrap();
+        std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Provide mock yt-dlp executable that logs args, streams PIKRUSH_PROG, writes output .mp4, and prints PIKRUSH_FINAL
+        let mock_ytdlp = bin_dir.join("yt-dlp");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{args_log}"
+HOME_DIR=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-P" ]; then
+    case "$arg" in
+      home:*) HOME_DIR="${{arg#home:}}" ;;
+    esac
+  fi
+  PREV="$arg"
+done
+mkdir -p "$HOME_DIR"
+OUT="$HOME_DIR/Test YouTube Video [EzkGu3vecdk].mp4"
+echo "PIKRUSH_PROG|524288|1048576|1048576|4194304|1"
+sleep 0.1
+printf 'MOCK_YOUTUBE_MP4_PAYLOAD_1080P' > "$OUT"
+echo "PIKRUSH_PROG|1048576|1048576|1048576|4194304|0"
+echo "[Merger] Merging formats into \"$OUT\""
+echo "PIKRUSH_FINAL|$OUT"
+exit 0
+"#,
+            args_log = args_log.display()
+        );
+        tokio::fs::write(&mock_ytdlp, script).await.unwrap();
+        std::fs::set_permissions(&mock_ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = DownloadManager::new(data_dir).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = dl_dir.to_string_lossy().to_string();
+        settings.cache_dir = cache_dir.to_string_lossy().to_string();
+        mgr.update_settings(settings).await.unwrap();
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert(
+            "Cookie".to_string(),
+            "SID=mock_sid_value; SAPISID=mock_sapi_value".to_string(),
+        );
+
+        let created = mgr
+            .add_tasks(AddTaskRequest {
+                source: "https://www.youtube.com/watch?v=EzkGu3vecdk&t=10s".to_string(),
+                save_dir: None,
+                file_name: Some("Test YouTube Video.mp4".to_string()),
+                threads: None,
+                start_immediately: Some(true),
+                headers: Some(hdrs),
+                audio_url: None,
+                quality: Some("1080p".to_string()),
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].kind, TaskKind::YtDlp);
+        assert_eq!(created[0].quality.as_deref(), Some("1080p"));
+        let task_id = created[0].id.clone();
+
+        let mut completed = None;
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == task_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                completed = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("yt-dlp mock task failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        let done = completed.expect("mock yt-dlp task should complete");
+        assert_eq!(done.progress, 100.0);
+        let fp = done.file_path.expect("completed task must have file_path");
+        let content = tokio::fs::read(&fp).await.unwrap();
+        assert_eq!(content, b"MOCK_YOUTUBE_MP4_PAYLOAD_1080P");
+
+        // Verify CLI flags passed to yt-dlp
+        let logged = tokio::fs::read_to_string(&args_log).await.unwrap();
+        assert!(logged.contains("--continue"));
+        assert!(logged.contains("height<=1080"));
+        assert!(logged.contains("--merge-output-format"));
+        assert!(logged.contains(&format!("home:{}", dl_dir.display())));
+        assert!(logged.contains(&format!("temp:{}", cache_dir.display())));
+        assert!(logged.contains("--ffmpeg-location"));
+        assert!(logged.contains("--cookies"));
+        assert!(logged.contains("https://www.youtube.com/watch?v=EzkGu3vecdk"));
+
+        // Verify temporary cookies file was securely cleaned up on drop
+        let cookie_line = logged
+            .lines()
+            .skip_while(|l| *l != "--cookies")
+            .nth(1)
+            .unwrap();
+        assert!(
+            !std::path::Path::new(cookie_line).exists(),
+            "temporary YouTube cookies file must be removed after yt-dlp exits"
+        );
+
+        // Verify short youtu.be URL is detected as duplicate of canonical watch URL
+        let dups = mgr.find_duplicates("https://youtu.be/EzkGu3vecdk?si=xyz").await;
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].existing_task_id, task_id);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_parallel_http1_opens_multiple_independent_tcp_sockets() {
+        use axum::extract::ConnectInfo;
+        use std::collections::HashSet;
+        use std::net::SocketAddr;
+        use std::sync::Mutex;
+
+        // 4 MiB deterministic payload with tiny per-request delay so all 8 workers overlap on distinct TCP ports
+        let payload_len = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect();
+        let seen_peer_ports: Arc<Mutex<HashSet<u16>>> = Arc::new(Mutex::new(HashSet::new()));
+        let seen_http_versions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let state_data = Arc::new(payload.clone());
+        let ports_clone = seen_peer_ports.clone();
+        let vers_clone = seen_http_versions.clone();
+
+        let app = Router::new().route(
+            "/fusion-test.zip",
+            get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, version: axum::http::Version, headers: HeaderMap| {
+                let data = state_data.clone();
+                let ports = ports_clone.clone();
+                let vers = vers_clone.clone();
+                async move {
+                    ports.lock().unwrap().insert(peer.port());
+                    vers.lock().unwrap().push(format!("{version:?}"));
+
+                    // Brief 80ms pacing on range requests so concurrent TCP sockets genuinely overlap
+                    if headers.contains_key(header::RANGE) {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    serve_range_file(State(data), headers).await
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = dl_dir.to_string_lossy().to_string();
+        mgr.update_settings(settings).await.unwrap();
+
+        let created = mgr
+            .add_tasks(AddTaskRequest {
+                source: format!("http://{addr}/fusion-test.zip"),
+                save_dir: None,
+                file_name: None,
+                threads: Some(8),
+                start_immediately: Some(true),
+                headers: None,
+                audio_url: None,
+                quality: None,
+                duplicate_policy: None,
+            })
+            .await
+            .unwrap();
+        let task_id = created[0].id.clone();
+
+        let mut completed = None;
+        for _ in 0..100 {
+            let t = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == task_id)
+                .unwrap();
+            if t.status == TaskStatus::Completed {
+                completed = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("parallel HTTP/1.1 test failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        let done = completed.expect("parallel HTTP/1.1 download should complete");
+        let saved = tokio::fs::read(done.file_path.unwrap()).await.unwrap();
+        assert_eq!(saved, payload);
+
+        // Must have opened multiple independent TCP sockets (NOT collapsed onto 1 HTTP/2 socket!)
+        let unique_sockets = seen_peer_ports.lock().unwrap().len();
+        assert!(
+            unique_sockets >= 4,
+            "expected >= 4 independent parallel TCP sockets for 8 threads, got only {unique_sockets}"
+        );
+        let versions = seen_http_versions.lock().unwrap();
+        assert!(
+            versions.iter().all(|v| v == "HTTP/1.1"),
+            "parallel range download must use HTTP/1.1 independent sockets, got: {versions:?}"
+        );
 
         mgr.shutdown().await;
     }

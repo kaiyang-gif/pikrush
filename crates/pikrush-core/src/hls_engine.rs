@@ -186,6 +186,7 @@ pub async fn run_hls_download(
     max_retries: u32,
     headers: HashMap<String, String>,
     settings: EngineSettings,
+    ffmpeg_bin: Option<PathBuf>,
     progress: Arc<LiveSegmentProgress>,
     rate_limiter: Arc<RateLimiter>,
     cancel_rx: watch::Receiver<bool>,
@@ -345,10 +346,10 @@ pub async fn run_hls_download(
     finalize_temp_file(&staged_stitched, &stitched_path).await?;
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 
-    // If it's a .ts stream and `ffmpeg` is available on the user's machine, remux losslessly to .mp4
+    // If it's a .ts stream and `ffmpeg` is available (auto-provisioned or system PATH), remux losslessly to .mp4
     let final_path = if raw_ext == "ts" {
         let mp4_path = ensure_unique_file_path(&save_dir, &format!("{stem}.mp4"));
-        if try_ffmpeg_remux(&stitched_path, &mp4_path).await {
+        if try_ffmpeg_remux(&stitched_path, &mp4_path, ffmpeg_bin.as_deref()).await {
             let _ = tokio::fs::remove_file(&stitched_path).await;
             mp4_path
         } else {
@@ -371,9 +372,22 @@ pub async fn run_hls_download(
     })
 }
 
+fn build_ffmpeg_cmd(ffmpeg_bin: Option<&Path>) -> tokio::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = match ffmpeg_bin {
+        Some(path) => tokio::process::Command::new(path),
+        None => tokio::process::Command::new("ffmpeg"),
+    };
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 /// Try lossless ffmpeg remux (`-c copy`) for TS -> MP4 or DASH video + audio merge.
-pub async fn try_ffmpeg_remux(input: &Path, output: &Path) -> bool {
-    let status = tokio::process::Command::new("ffmpeg")
+pub async fn try_ffmpeg_remux(input: &Path, output: &Path, ffmpeg_bin: Option<&Path>) -> bool {
+    let status = build_ffmpeg_cmd(ffmpeg_bin)
         .args(["-y", "-v", "error", "-i"])
         .arg(input)
         .args(["-c", "copy", "-movflags", "+faststart"])
@@ -384,8 +398,13 @@ pub async fn try_ffmpeg_remux(input: &Path, output: &Path) -> bool {
     matches!(status, Ok(s) if s.success())
 }
 
-pub async fn try_ffmpeg_merge_av(video: &Path, audio: &Path, output: &Path) -> bool {
-    let status = tokio::process::Command::new("ffmpeg")
+pub async fn try_ffmpeg_merge_av(
+    video: &Path,
+    audio: &Path,
+    output: &Path,
+    ffmpeg_bin: Option<&Path>,
+) -> bool {
+    let status = build_ffmpeg_cmd(ffmpeg_bin)
         .args(["-y", "-v", "error", "-i"])
         .arg(video)
         .args(["-i"])

@@ -202,8 +202,14 @@ async fn check_for_updates(
     state: State<'_, AppState>,
 ) -> Result<pikrush_core::UpdateCheckResult, String> {
     let settings = state.manager.get_settings().await;
+    let proxy_opt = (!settings.bt_proxy_url.trim().is_empty()).then_some(settings.bt_proxy_url.trim());
+    let client = pikrush_core::http_engine::build_http_client_with_proxy(
+        &settings.user_agent,
+        proxy_opt,
+    )
+    .unwrap_or_else(|_| state.manager.http_client());
     pikrush_core::updater::check_for_updates(
-        &state.manager.http_client(),
+        &client,
         &settings,
         env!("CARGO_PKG_VERSION"),
     )
@@ -219,9 +225,15 @@ async fn install_online_update(
     asset_name: String,
 ) -> Result<(), String> {
     let settings = state.manager.get_settings().await;
+    let proxy_opt = (!settings.bt_proxy_url.trim().is_empty()).then_some(settings.bt_proxy_url.trim());
+    let client = pikrush_core::http_engine::build_parallel_download_client(
+        &settings.user_agent,
+        proxy_opt,
+    )
+    .unwrap_or_else(|_| state.manager.http_client());
     let app_for_prog = app.clone();
     let installer_path = pikrush_core::updater::download_update_installer(
-        state.manager.http_client(),
+        client,
         &download_url,
         &asset_name,
         &settings,

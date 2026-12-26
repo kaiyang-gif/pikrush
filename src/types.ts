@@ -1,4 +1,4 @@
-export type TaskKind = "http" | "torrent" | "hls";
+export type TaskKind = "http" | "torrent" | "hls" | "yt_dlp";
 
 export type TaskStatus =
   | "queued"
@@ -48,6 +48,8 @@ export interface DownloadTask {
   segments: SegmentState[];
   files: TorrentFileInfo[];
   info_hash: string | null;
+  quality?: string | null;
+  status_note?: string | null;
   retry_count: number;
   max_retries: number;
   error_message: string | null;
@@ -153,6 +155,7 @@ export interface AddTaskRequest {
   start_immediately?: boolean;
   headers?: Record<string, string>;
   audio_url?: string;
+  quality?: string;
   duplicate_policy?: DuplicatePolicy;
 }
 

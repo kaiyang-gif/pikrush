@@ -59,13 +59,14 @@ impl TaskStore {
             "#,
         )?;
 
-        // Safe schema migrations for existing v0.1-v0.5 databases
+        // Safe schema migrations for existing v0.1-v0.6 databases
         let _ = conn.execute(
             "ALTER TABLE tasks ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN audio_url TEXT", []);
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN temp_path TEXT", []);
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN quality TEXT", []);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -114,16 +115,16 @@ impl TaskStore {
                 id, kind, name, source, save_dir, file_path, temp_path, status,
                 total_bytes, downloaded_bytes, uploaded_bytes, threads,
                 supports_range, segments_json, files_json, info_hash,
-                headers_json, audio_url,
+                headers_json, audio_url, quality,
                 retry_count, max_retries, error_message,
                 created_at, updated_at, completed_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16,
-                ?17, ?18,
-                ?19, ?20, ?21,
-                ?22, ?23, ?24
+                ?17, ?18, ?19,
+                ?20, ?21, ?22,
+                ?23, ?24, ?25
             )
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
@@ -143,6 +144,7 @@ impl TaskStore {
                 info_hash = excluded.info_hash,
                 headers_json = excluded.headers_json,
                 audio_url = excluded.audio_url,
+                quality = excluded.quality,
                 retry_count = excluded.retry_count,
                 max_retries = excluded.max_retries,
                 error_message = excluded.error_message,
@@ -168,6 +170,7 @@ impl TaskStore {
                 task.info_hash,
                 headers_json,
                 task.audio_url,
+                task.quality,
                 task.retry_count,
                 task.max_retries,
                 task.error_message,
@@ -193,7 +196,7 @@ impl TaskStore {
                 id, kind, name, source, save_dir, file_path, temp_path, status,
                 total_bytes, downloaded_bytes, uploaded_bytes, threads,
                 supports_range, segments_json, files_json, info_hash,
-                headers_json, audio_url,
+                headers_json, audio_url, quality,
                 retry_count, max_retries, error_message,
                 created_at, updated_at, completed_at
             FROM tasks
@@ -250,12 +253,14 @@ impl TaskStore {
                 info_hash: row.get(15)?,
                 headers,
                 audio_url: row.get(17)?,
-                retry_count: row.get(18)?,
-                max_retries: row.get(19)?,
-                error_message: row.get(20)?,
-                created_at: row.get(21)?,
-                updated_at: row.get(22)?,
-                completed_at: row.get(23)?,
+                quality: row.get(18)?,
+                status_note: None,
+                retry_count: row.get(19)?,
+                max_retries: row.get(20)?,
+                error_message: row.get(21)?,
+                created_at: row.get(22)?,
+                updated_at: row.get(23)?,
+                completed_at: row.get(24)?,
             };
             task.recompute_progress();
             Ok(task)
