@@ -1,16 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { CheckSquare, FileUp, FolderOpen, Link2, Magnet, Upload, X } from "lucide-react";
+import {
+  CheckSquare,
+  FileUp,
+  FolderOpen,
+  Link2,
+  ListVideo,
+  Loader2,
+  Magnet,
+  Subtitles,
+  Upload,
+  X,
+} from "lucide-react";
 import { api, fileToBase64, formatBytes, isTauriRuntime } from "../api";
 import type {
   AddTaskRequest,
   DuplicateTaskMatch,
   EngineSettings,
+  OpenTorrentFilePayload,
+  PlaylistInspectResponse,
   TorrentPreviewResponse,
 } from "../types";
 
 interface AddTaskModalProps {
   open: boolean;
   initialFile: File | null;
+  initialTorrentPayload?: OpenTorrentFilePayload | null;
   initialSource?: string;
   settings: EngineSettings | null;
   onClose: () => void;
@@ -21,9 +35,19 @@ interface AddTaskModalProps {
 
 const VIDEO_EXT_RE = /\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|rmvb|mpg|mpeg)$/i;
 
+function formatDuration(sec?: number | null): string {
+  if (!sec || sec <= 0) return "--:--";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
 export const AddTaskModal: React.FC<AddTaskModalProps> = ({
   open,
   initialFile,
+  initialTorrentPayload,
   initialSource,
   settings,
   onClose,
@@ -31,13 +55,29 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
   onDuplicatesDetected,
   onError,
 }) => {
-  const [tab, setTab] = useState<"links" | "torrent">(initialFile ? "torrent" : "links");
+  const [tab, setTab] = useState<"links" | "torrent">(
+    initialFile || initialTorrentPayload ? "torrent" : "links"
+  );
   const [sourceText, setSourceText] = useState("");
   const [saveDir, setSaveDir] = useState(settings?.download_dir || "");
   const [fileName, setFileName] = useState("");
   const [threads, setThreads] = useState(settings?.http_threads || 16);
   const [startImmediately, setStartImmediately] = useState(true);
-  const [torrentFile, setTorrentFile] = useState<File | null>(initialFile);
+
+  // YouTube / video options & playlist batch picker
+  const [ytQuality, setYtQuality] = useState("best");
+  const [downloadSubtitles, setDownloadSubtitles] = useState(
+    Boolean(settings?.download_subtitles)
+  );
+  const [embedThumbnail, setEmbedThumbnail] = useState(
+    Boolean(settings?.embed_thumbnail)
+  );
+  const [playlistLoading, setPlaylistLoading] = useState(false);
+  const [playlistInfo, setPlaylistInfo] = useState<PlaylistInspectResponse | null>(null);
+  const [selectedPlaylistIdx, setSelectedPlaylistIdx] = useState<Set<number>>(new Set());
+
+  // Torrent state
+  const [torrentFileName, setTorrentFileName] = useState<string | null>(null);
   const [torrentBase64, setTorrentBase64] = useState<string | null>(null);
   const [preview, setPreview] = useState<TorrentPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -45,16 +85,14 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const loadTorrentFile = async (file: File) => {
-    setTorrentFile(file);
+  const loadTorrentFromBase64 = async (name: string, b64: string) => {
+    setTorrentFileName(name);
+    setTorrentBase64(b64);
     setPreview(null);
-    setTorrentBase64(null);
     setPreviewLoading(true);
     try {
-      const b64 = await fileToBase64(file);
-      setTorrentBase64(b64);
       const info = await api.previewTorrentBytes({
-        file_name: file.name,
+        file_name: name,
         content_base64: b64,
       });
       setPreview(info);
@@ -66,11 +104,30 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
     }
   };
 
+  const loadTorrentFile = async (file: File) => {
+    try {
+      const b64 = await fileToBase64(file);
+      await loadTorrentFromBase64(file.name, b64);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   useEffect(() => {
     if (open) {
       setSaveDir(settings?.download_dir || "");
       setThreads(settings?.http_threads || 16);
-      if (initialFile) {
+      setDownloadSubtitles(Boolean(settings?.download_subtitles));
+      setEmbedThumbnail(Boolean(settings?.embed_thumbnail));
+      setPlaylistInfo(null);
+      setSelectedPlaylistIdx(new Set());
+      if (initialTorrentPayload) {
+        setTab("torrent");
+        void loadTorrentFromBase64(
+          initialTorrentPayload.file_name,
+          initialTorrentPayload.content_base64
+        );
+      } else if (initialFile) {
         setTab("torrent");
         void loadTorrentFile(initialFile);
       } else if (initialSource) {
@@ -78,7 +135,8 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
         setSourceText(initialSource);
       }
     }
-  }, [open, settings, initialFile, initialSource]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, settings, initialFile, initialTorrentPayload, initialSource]);
 
   const detectedStats = useMemo(() => {
     const lines = sourceText
@@ -87,7 +145,9 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
       .filter(Boolean);
     let httpCount = 0;
     let btCount = 0;
+    let ytCount = 0;
     let firstFileHint = "";
+    let playlistCandidate: string | null = null;
     for (const l of lines) {
       const low = l.toLowerCase();
       if (
@@ -96,6 +156,18 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
         low.includes(".torrent")
       ) {
         btCount++;
+      } else if (
+        low.includes("youtube.com/") ||
+        low.includes("youtu.be/") ||
+        low.includes("music.youtube.com/")
+      ) {
+        ytCount++;
+        if (
+          !playlistCandidate &&
+          (low.includes("list=") || low.includes("/playlist") || low.includes("/@") || low.includes("/channel/"))
+        ) {
+          playlistCandidate = l;
+        }
       } else if (
         low.startsWith("http://") ||
         low.startsWith("https://") ||
@@ -111,11 +183,14 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
           const seg = decodeURIComponent(pathStr.split("/").pop() || "").trim();
           if (seg && seg.includes(".")) firstFileHint = seg;
         } catch {
-          // ignore invalid url preview
+          // ignore
         }
       }
     }
-    return { total: lines.length, httpCount, btCount, firstFileHint };
+    if (!playlistCandidate && lines.length === 1 && ytCount === 1) {
+      playlistCandidate = lines[0];
+    }
+    return { total: lines.length, httpCount, btCount, ytCount, firstFileHint, playlistCandidate };
   }, [sourceText]);
 
   const selectedBytes = useMemo(() => {
@@ -132,14 +207,39 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
     if (chosen) setSaveDir(chosen);
   };
 
+  const handleInspectPlaylist = async () => {
+    const target = detectedStats.playlistCandidate || sourceText.trim().split(/\r?\n/)[0]?.trim();
+    if (!target) {
+      onError("请先粘贴 YouTube 合集或播放列表链接");
+      return;
+    }
+    setPlaylistLoading(true);
+    setPlaylistInfo(null);
+    try {
+      const info = await api.inspectPlaylist(target);
+      setPlaylistInfo(info);
+      setSelectedPlaylistIdx(new Set(info.entries.map((e) => e.index)));
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPlaylistLoading(false);
+    }
+  };
+
   const toggleFileIndex = (idx: number) => {
     setSelectedFileIndices((prev) => {
       const next = new Set(prev);
-      if (next.has(idx)) {
-        next.delete(idx);
-      } else {
-        next.add(idx);
-      }
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const togglePlaylistIndex = (idx: number) => {
+    setSelectedPlaylistIdx((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
       return next;
     });
   };
@@ -176,14 +276,45 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
 
     try {
       if (tab === "links") {
+        // Batch download checked YouTube playlist items if playlist was inspected
+        if (playlistInfo && playlistInfo.entries.length > 0) {
+          const chosen = playlistInfo.entries.filter((e) => selectedPlaylistIdx.has(e.index));
+          if (chosen.length === 0) {
+            throw new Error("请至少勾选一个播放列表视频");
+          }
+          let totalAdded = 0;
+          for (const entry of chosen) {
+            const added = await api.addTasks({
+              source: entry.url,
+              save_dir: saveDir.trim() || undefined,
+              file_name: `${entry.title}.mp4`,
+              threads,
+              quality: ytQuality,
+              download_subtitles: downloadSubtitles,
+              embed_thumbnail: embedThumbnail,
+              start_immediately: startImmediately,
+            });
+            totalAdded += added.length;
+          }
+          setSourceText("");
+          setFileName("");
+          setPlaylistInfo(null);
+          onSubmitted(`已批量添加播放列表中的 ${totalAdded} 个视频任务`);
+          onClose();
+          return;
+        }
+
         if (!sourceText.trim()) {
-          throw new Error("请粘贴至少一个 HTTP/HTTPS、磁力链或迅雷链接");
+          throw new Error("请粘贴至少一个 HTTP/HTTPS、YouTube、磁力链或迅雷链接");
         }
         const request: AddTaskRequest = {
           source: sourceText,
           save_dir: saveDir.trim() || undefined,
           file_name: fileName.trim() || undefined,
           threads,
+          quality: detectedStats.ytCount > 0 ? ytQuality : undefined,
+          download_subtitles: detectedStats.ytCount > 0 ? downloadSubtitles : undefined,
+          embed_thumbnail: detectedStats.ytCount > 0 ? embedThumbnail : undefined,
           start_immediately: startImmediately,
         };
         const dups = await api.checkDuplicates(sourceText);
@@ -200,26 +331,25 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
         onSubmitted(`已添加 ${created.length} 个下载任务`);
         onClose();
       } else {
-        if (!torrentFile) {
+        if (!torrentFileName || !torrentBase64) {
           throw new Error("请先选择一个 .torrent 种子文件");
         }
         if (preview && selectedFileIndices.size === 0) {
           throw new Error("请至少勾选一个要下载的文件");
         }
-        const content_base64 = torrentBase64 || (await fileToBase64(torrentFile));
         const onlyFiles =
           preview && selectedFileIndices.size < preview.files.length
             ? Array.from(selectedFileIndices).sort((a, b) => a - b)
             : undefined;
 
         const task = await api.addTorrentBytes({
-          file_name: torrentFile.name,
-          content_base64,
+          file_name: torrentFileName,
+          content_base64: torrentBase64,
           save_dir: saveDir.trim() || undefined,
           start_immediately: startImmediately,
           only_files: onlyFiles,
         });
-        setTorrentFile(null);
+        setTorrentFileName(null);
         setTorrentBase64(null);
         setPreview(null);
         onSubmitted(
@@ -245,7 +375,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-card"
-        style={{ maxWidth: tab === "torrent" && preview ? 650 : 580 }}
+        style={{ maxWidth: (tab === "torrent" && preview) || playlistInfo ? 670 : 590 }}
         role="dialog"
         aria-modal="true"
         aria-labelledby="add-task-title"
@@ -265,7 +395,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
             onClick={() => setTab("links")}
           >
             <Link2 size={15} />
-            <span>链接 / 磁力批量添加</span>
+            <span>链接 / 磁力 / 播放列表</span>
           </button>
           <button
             type="button"
@@ -285,7 +415,8 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                   <span>下载链接（每行一条 · Ctrl+Enter 立即下载）</span>
                   {detectedStats.total > 0 && (
                     <span className="mono" style={{ color: "var(--accent)", fontSize: 11.5 }}>
-                      识别到 {detectedStats.httpCount} 条 HTTP · {detectedStats.btCount} 条 BT/磁力
+                      {detectedStats.ytCount > 0 ? `${detectedStats.ytCount} 条视频 · ` : ""}
+                      {detectedStats.httpCount} 条 HTTP · {detectedStats.btCount} 条 BT/磁力
                     </span>
                   )}
                 </label>
@@ -293,10 +424,13 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                   id="input-download-links"
                   className="textarea-input"
                   placeholder={
-                    "https://example.com/large-video.mp4\nmagnet:?xt=urn:btih:...（自动通过 Mainline DHT 寻源，解析完成后可在详情栏勾选部分文件）\nthunder://..."
+                    "https://example.com/large-file.zip\nhttps://www.youtube.com/playlist?list=...（支持合集勾选批量下载 + 字幕/封面）\nmagnet:?xt=urn:btih:..."
                   }
                   value={sourceText}
-                  onChange={(e) => setSourceText(e.target.value)}
+                  onChange={(e) => {
+                    setSourceText(e.target.value);
+                    if (playlistInfo) setPlaylistInfo(null);
+                  }}
                   onKeyDown={(e) => {
                     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                       e.preventDefault();
@@ -305,12 +439,129 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                   }}
                   autoFocus
                 />
+
                 {detectedStats.firstFileHint && (
                   <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
                     极速识别目标文件：{" "}
                     <span className="mono" style={{ color: "var(--accent-text)" }}>
                       {detectedStats.firstFileHint}
                     </span>
+                  </div>
+                )}
+
+                {/* YouTube / Video quality, playlist inspect, subtitle & thumbnail options */}
+                {detectedStats.ytCount > 0 && (
+                  <div className="yt-options-box">
+                    <div className="yt-options-row">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <select
+                          className="speed-select"
+                          value={ytQuality}
+                          onChange={(e) => setYtQuality(e.target.value)}
+                          title="优先画质"
+                        >
+                          <option value="best">最高画质 MP4</option>
+                          <option value="2160p">4K 2160P</option>
+                          <option value="1440p">2K 1440P</option>
+                          <option value="1080p">1080P 全高清</option>
+                          <option value="720p">720P 高清</option>
+                          <option value="audio">仅提取高音质 M4A</option>
+                        </select>
+
+                        <label className="yt-check-chip">
+                          <input
+                            type="checkbox"
+                            checked={downloadSubtitles}
+                            onChange={(e) => setDownloadSubtitles(e.target.checked)}
+                          />
+                          <Subtitles size={13} />
+                          <span>中英字幕 (.srt)</span>
+                        </label>
+
+                        <label className="yt-check-chip">
+                          <input
+                            type="checkbox"
+                            checked={embedThumbnail}
+                            onChange={(e) => setEmbedThumbnail(e.target.checked)}
+                          />
+                          <span>保存封面 (.jpg)</span>
+                        </label>
+                      </div>
+
+                      {detectedStats.playlistCandidate && (
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          style={{ height: 28, fontSize: 12 }}
+                          disabled={playlistLoading}
+                          onClick={() => void handleInspectPlaylist()}
+                        >
+                          {playlistLoading ? (
+                            <Loader2 size={13} className="spin" />
+                          ) : (
+                            <ListVideo size={13} />
+                          )}
+                          <span>{playlistLoading ? "解析合集中..." : "解析合集 / 播放列表"}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {playlistInfo && (
+                      <div className="torrent-picker-box" style={{ marginTop: 10 }}>
+                        <div className="torrent-picker-toolbar">
+                          <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            <strong style={{ color: "var(--accent-bright)" }}>{playlistInfo.title}</strong>
+                            {" · "}已选 {selectedPlaylistIdx.size}/{playlistInfo.entries.length} 个视频
+                          </span>
+                          <div className="picker-chip-group">
+                            <button
+                              type="button"
+                              className="picker-chip"
+                              onClick={() =>
+                                setSelectedPlaylistIdx(
+                                  new Set(playlistInfo.entries.map((e) => e.index))
+                                )
+                              }
+                            >
+                              全选
+                            </button>
+                            <button
+                              type="button"
+                              className="picker-chip"
+                              onClick={() => setSelectedPlaylistIdx(new Set())}
+                            >
+                              清空
+                            </button>
+                          </div>
+                        </div>
+                        <div className="torrent-picker-list">
+                          {playlistInfo.entries.map((entry) => {
+                            const checked = selectedPlaylistIdx.has(entry.index);
+                            return (
+                              <label
+                                key={`${entry.index}-${entry.id}`}
+                                className={`torrent-picker-row ${checked ? "" : "unchecked"}`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => togglePlaylistIndex(entry.index)}
+                                />
+                                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", minWidth: 24 }}>
+                                  #{entry.index}
+                                </span>
+                                <span className="torrent-picker-name" title={entry.title}>
+                                  {entry.title}
+                                </span>
+                                <span className="torrent-picker-size mono">
+                                  {formatDuration(entry.duration_sec)}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -339,7 +590,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                       if (f) void loadTorrentFile(f);
                     }}
                   />
-                  {torrentFile ? (
+                  {torrentFileName ? (
                     <div
                       style={{
                         display: "flex",
@@ -352,7 +603,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                         <Magnet size={22} color="var(--success)" />
                         <div>
                           <strong style={{ display: "block", fontSize: 13.5 }}>
-                            {preview?.name || torrentFile.name}
+                            {preview?.name || torrentFileName}
                           </strong>
                           <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                             {previewLoading
@@ -452,7 +703,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
               </div>
             </div>
 
-            {tab === "links" && (
+            {tab === "links" && !playlistInfo && (
               <div className="two-col">
                 <div className="field-group">
                   <label className="field-label" htmlFor="input-custom-name">
@@ -507,9 +758,13 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                 id="btn-submit-task"
                 type="submit"
                 className="primary-btn"
-                disabled={submitting || previewLoading}
+                disabled={submitting || previewLoading || playlistLoading}
               >
-                {submitting ? "正在创建..." : "开始下载"}
+                {submitting
+                  ? "正在创建..."
+                  : playlistInfo
+                  ? `批量下载 (${selectedPlaylistIdx.size})`
+                  : "开始下载"}
               </button>
             </div>
           </div>

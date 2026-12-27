@@ -8,14 +8,21 @@ use crate::http_engine::{
 };
 use crate::model::{
     now_ms, AddTaskRequest, AddTorrentBytesRequest, DownloadTask, DuplicatePolicy,
-    DuplicateTaskMatch, EngineSettings, EngineSnapshot, GlobalStats, TaskKind, TaskStatus,
-    TorrentPreviewRequest, TorrentPreviewResponse,
+    DuplicateTaskMatch, EngineSettings, EngineSnapshot, ExtractArchiveResult, FileChecksumResult,
+    GlobalStats, PlaylistInspectResponse, RefreshTaskSourceRequest, TaskKind, TaskStatus,
+    TorrentPreviewRequest, TorrentPreviewResponse, WebDavDownloadRequest, WebDavListRequest,
+    WebDavListResponse, WebDavProfile,
 };
 use crate::ratelimit::RateLimiter;
 use crate::storage::TaskStore;
+use crate::sys_utils::{
+    available_disk_space, categorize_filename, check_disk_space_for, compute_file_checksums,
+    extract_zip_archive,
+};
+use crate::webdav::{build_webdav_url, list_webdav_directory, webdav_auth_headers};
 use crate::ytdlp_engine::{
-    canonicalize_youtube_url, extract_youtube_video_id, find_ffmpeg_binary, is_ytdlp_url,
-    prewarm_youtube_stream, run_ytdlp_download, YtDlpRunOutcome,
+    canonicalize_youtube_url, extract_youtube_video_id, find_ffmpeg_binary, inspect_playlist,
+    is_ytdlp_url, prewarm_youtube_stream, run_ytdlp_download, YtDlpRunOutcome,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -60,6 +67,7 @@ pub struct DownloadManager {
     events_tx: broadcast::Sender<EngineSnapshot>,
     data_dir: PathBuf,
     bundled_bin_hint: Option<PathBuf>,
+    disk_space_cache: RwLock<(Option<Instant>, u64, u64)>,
 }
 
 impl DownloadManager {
@@ -131,6 +139,7 @@ impl DownloadManager {
             events_tx,
             data_dir,
             bundled_bin_hint: bundled_aria2_hint,
+            disk_space_cache: RwLock::new((None, 0, 0)),
         });
 
         Self::spawn_ticker(manager.clone());
@@ -167,6 +176,12 @@ impl DownloadManager {
         if !matches!(next.cf_worker_mode.as_str(), "off" | "domains" | "all") {
             next.cf_worker_mode = "domains".to_string();
         }
+        if !matches!(next.post_complete_action.as_str(), "none" | "sleep" | "shutdown") {
+            next.post_complete_action = "none".to_string();
+        }
+        if next.quiet_mode_speed_bps == 0 {
+            next.quiet_mode_speed_bps = 2 * 1024 * 1024;
+        }
         tokio::fs::create_dir_all(&next.download_dir).await.ok();
         if !next.cache_dir.is_empty() {
             tokio::fs::create_dir_all(&next.cache_dir).await.ok();
@@ -179,24 +194,358 @@ impl DownloadManager {
             .await;
 
         *self.settings.write().await = next.clone();
+        // Invalidate cached disk free space so updated download_dir/cache_dir reflects immediately
+        *self.disk_space_cache.write().await = (None, 0, 0);
         self.emit_snapshot().await;
         Ok(next)
+    }
+
+    /// Searches all enabled built-in and user-configured torrent sources concurrently,
+    /// verifies live swarm health via BEP-15 UDP + BEP-48 HTTP/HTTPS trackers, and filters dead torrents.
+    pub async fn search_torrents(
+        &self,
+        req: crate::model::TorrentSearchRequest,
+    ) -> Result<crate::model::TorrentSearchResponse> {
+        let settings = self.settings.read().await.clone();
+        let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
+            .then_some(settings.bt_proxy_url.trim());
+        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
+            .unwrap_or_else(|_| self.http_client.clone());
+        let sources = if settings.search_sources.is_empty() {
+            crate::model::default_search_sources()
+        } else {
+            settings.search_sources
+        };
+        crate::torrent_search::search_torrents(&client, &sources, &req, &[]).await
+    }
+
+    /// Batch-checks real-time seeders/leechers/health for user-supplied magnet URIs or 40-char hashes.
+    pub async fn check_magnets_health(
+        &self,
+        sources_text: &str,
+    ) -> Result<Vec<crate::model::MagnetHealthItem>> {
+        let settings = self.settings.read().await.clone();
+        let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
+            .then_some(settings.bt_proxy_url.trim());
+        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
+            .unwrap_or_else(|_| self.http_client.clone());
+        crate::torrent_search::check_magnets_health(&client, sources_text, &[]).await
+    }
+
+    /// Refreshes an expired HTTP/HLS download URL while preserving the existing `.pikrush.part`
+    /// cache file and completed segment offsets (IDM-style expired-link resume).
+    pub async fn refresh_task_source(
+        self: &Arc<Self>,
+        req: RefreshTaskSourceRequest,
+    ) -> Result<DownloadTask> {
+        let new_raw = req.new_source.trim();
+        if !(new_raw.starts_with("http://") || new_raw.starts_with("https://")) {
+            return Err(anyhow!("新下载地址必须是有效的 HTTP 或 HTTPS 链接"));
+        }
+        let normalized_new = normalize_special_download_url(new_raw);
+
+        self.wait_and_cancel_existing_runtime(&req.task_id).await;
+
+        let existing = self
+            .tasks
+            .read()
+            .await
+            .get(&req.task_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("未找到任务 {}", req.task_id))?;
+
+        if !matches!(existing.kind, TaskKind::Http | TaskKind::Hls) {
+            return Err(anyhow!("仅 HTTP 直链或 HLS 任务支持更新下载地址续传"));
+        }
+        if existing.status == TaskStatus::Completed {
+            return Err(anyhow!("该任务已完成，无需更新下载地址"));
+        }
+
+        let mut merged_headers = existing.headers.clone();
+        if let Some(extra) = req.headers {
+            for (k, v) in extra {
+                if !v.trim().is_empty() {
+                    merged_headers.insert(k, v);
+                }
+            }
+        }
+
+        let settings = self.settings.read().await.clone();
+        let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
+            .then_some(settings.bt_proxy_url.trim());
+
+        let mut verified_url = normalized_new.clone();
+        if existing.kind == TaskKind::Http {
+            let client = build_parallel_download_client(&settings.user_agent, proxy_opt)
+                .unwrap_or_else(|_| self.http_client.clone());
+            let mut probe_headers = merged_headers.clone();
+            let (eff_url, used_cf) =
+                resolve_accelerated_url(&normalized_new, &mut probe_headers, &settings);
+            let probe = probe_http_target(
+                &client,
+                &eff_url,
+                Some(&existing.name),
+                &probe_headers,
+            )
+            .await
+            .with_context(|| "验证新下载地址失败，请确认新链接有效且未过期")?;
+
+            if existing.total_bytes > 0
+                && probe.total_bytes > 0
+                && probe.total_bytes != existing.total_bytes
+            {
+                return Err(anyhow!(
+                    "新链接文件体积（{}）与原任务（{}）不一致，已阻止替换以防损坏已下载内容",
+                    crate::sys_utils::format_bytes_human(probe.total_bytes),
+                    crate::sys_utils::format_bytes_human(existing.total_bytes),
+                ));
+            }
+            if existing.downloaded_bytes > 0 && !probe.supports_range {
+                return Err(anyhow!(
+                    "新下载地址不支持 Range 断点续传，无法衔接已下载的 {} 进度",
+                    crate::sys_utils::format_bytes_human(existing.downloaded_bytes),
+                ));
+            }
+            if !used_cf {
+                verified_url = probe.final_url;
+                merged_headers = probe.effective_headers;
+            }
+        }
+
+        let updated = {
+            let mut map = self.tasks.write().await;
+            let t = map
+                .get_mut(&req.task_id)
+                .ok_or_else(|| anyhow!("任务已不存在"))?;
+            t.source = verified_url;
+            t.headers = merged_headers;
+            t.retry_count = 0;
+            t.error_message = None;
+            t.status_note = Some("已更新下载地址，正在衔接断点继续下载...".to_string());
+            t.status = TaskStatus::Queued;
+            t.updated_at = now_ms();
+            t.clone()
+        };
+
+        self.store.upsert_task(&updated)?;
+        self.schedule_queued_tasks().await;
+        self.emit_snapshot().await;
+        Ok(updated)
+    }
+
+    /// Boosts a task's queue priority above all existing tasks and immediately schedules it if queued/paused.
+    pub async fn prioritize_task(self: &Arc<Self>, id: &str) -> Result<DownloadTask> {
+        let updated = {
+            let mut map = self.tasks.write().await;
+            let max_prio = map.values().map(|t| t.priority).max().unwrap_or(0);
+            let t = map
+                .get_mut(id)
+                .ok_or_else(|| anyhow!("未找到任务 {id}"))?;
+            t.priority = max_prio.saturating_add(1);
+            if matches!(t.status, TaskStatus::Paused | TaskStatus::Error) {
+                t.status = TaskStatus::Queued;
+                t.error_message = None;
+                t.retry_count = 0;
+            }
+            t.updated_at = now_ms();
+            t.clone()
+        };
+        self.store.upsert_task(&updated)?;
+        self.schedule_queued_tasks().await;
+        self.emit_snapshot().await;
+        Ok(updated)
+    }
+
+    /// Computes SHA-256 & MD5 checksums for a completed task file and optionally verifies against an expected hash.
+    pub async fn verify_task_checksum(
+        &self,
+        task_id: &str,
+        expected: Option<String>,
+    ) -> Result<FileChecksumResult> {
+        let task = self
+            .tasks
+            .read()
+            .await
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("未找到任务 {task_id}"))?;
+        let file_path = task
+            .file_path
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("该任务尚无落盘文件路径"))?;
+        compute_file_checksums(PathBuf::from(file_path), expected).await
+    }
+
+    /// Safely extracts a completed `.zip` archive task into a sibling folder `<stem>/`.
+    pub async fn extract_task_archive(&self, task_id: &str) -> Result<ExtractArchiveResult> {
+        let task = self
+            .tasks
+            .read()
+            .await
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("未找到任务 {task_id}"))?;
+        let file_path = task
+            .file_path
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("该任务尚无落盘文件路径"))?;
+        let res = extract_zip_archive(PathBuf::from(file_path)).await?;
+        {
+            let mut map = self.tasks.write().await;
+            if let Some(t) = map.get_mut(task_id) {
+                t.status_note = Some(format!(
+                    "已解压 {} 个文件 → {}",
+                    res.extracted_files, res.output_dir
+                ));
+                t.updated_at = now_ms();
+                let _ = self.store.upsert_task(t);
+            }
+        }
+        self.emit_snapshot().await;
+        Ok(res)
+    }
+
+    /// Lists entries inside a saved WebDAV / Alist / NAS profile directory.
+    pub async fn list_webdav(&self, req: WebDavListRequest) -> Result<WebDavListResponse> {
+        let settings = self.settings.read().await.clone();
+        let profile = settings
+            .webdav_profiles
+            .iter()
+            .find(|p| p.id == req.profile_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("未找到对应的 WebDAV 挂载配置"))?;
+        let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
+            .then_some(settings.bt_proxy_url.trim());
+        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
+            .unwrap_or_else(|_| self.http_client.clone());
+        list_webdav_directory(&client, &profile, &req.path).await
+    }
+
+    /// Tests a WebDAV profile connection before saving.
+    pub async fn test_webdav_profile(&self, profile: WebDavProfile) -> Result<WebDavListResponse> {
+        let settings = self.settings.read().await.clone();
+        let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
+            .then_some(settings.bt_proxy_url.trim());
+        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
+            .unwrap_or_else(|_| self.http_client.clone());
+        list_webdav_directory(&client, &profile, "/").await
+    }
+
+    /// Queues one or more remote WebDAV files for 16-thread accelerated HTTP download with Basic Auth headers.
+    pub async fn download_webdav_files(
+        self: &Arc<Self>,
+        req: WebDavDownloadRequest,
+    ) -> Result<Vec<DownloadTask>> {
+        if req.paths.is_empty() {
+            return Err(anyhow!("请至少选择一个要下载的云端文件"));
+        }
+        let settings = self.settings.read().await.clone();
+        let profile = settings
+            .webdav_profiles
+            .iter()
+            .find(|p| p.id == req.profile_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("未找到对应的 WebDAV 挂载配置"))?;
+        let auth_headers = webdav_auth_headers(&profile);
+        let mut created_all = Vec::new();
+        for rel in req.paths {
+            let trimmed = rel.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let url = build_webdav_url(&profile, trimmed, false)?;
+            let name = trimmed
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(sanitize_filename);
+            let tasks = self
+                .add_tasks(AddTaskRequest {
+                    source: url,
+                    save_dir: req.save_dir.clone(),
+                    file_name: name,
+                    threads: Some(settings.http_threads),
+                    start_immediately: Some(true),
+                    headers: if auth_headers.is_empty() {
+                        None
+                    } else {
+                        Some(auth_headers.clone())
+                    },
+                    ..Default::default()
+                })
+                .await?;
+            created_all.extend(tasks);
+        }
+        Ok(created_all)
+    }
+
+    /// Inspects a YouTube / video-site playlist or channel URL to list selectable video items.
+    pub async fn inspect_playlist(&self, url: &str) -> Result<PlaylistInspectResponse> {
+        let settings = self.settings.read().await.clone();
+        let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
+            .then_some(settings.bt_proxy_url.trim());
+        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
+            .unwrap_or_else(|_| self.http_client.clone());
+        inspect_playlist(
+            &client,
+            url,
+            &settings,
+            &self.data_dir,
+            self.bundled_bin_hint.as_deref(),
+        )
+        .await
     }
 
     pub async fn list_tasks(&self) -> Vec<DownloadTask> {
         let map = self.tasks.read().await;
         let mut items: Vec<DownloadTask> = map.values().cloned().collect();
-        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        items.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
         items
+    }
+
+    async fn cached_disk_free_bytes(&self, download_dir: &str, cache_dir: &str) -> (u64, u64) {
+        {
+            let guard = self.disk_space_cache.read().await;
+            if let Some(ts) = guard.0 {
+                if ts.elapsed() < Duration::from_secs(5) {
+                    return (guard.1, guard.2);
+                }
+            }
+        }
+        let dl_free = available_disk_space(Path::new(download_dir)).unwrap_or(0);
+        let cache_free = if !cache_dir.trim().is_empty() {
+            available_disk_space(Path::new(cache_dir.trim())).unwrap_or(0)
+        } else {
+            0
+        };
+        *self.disk_space_cache.write().await = (Some(Instant::now()), dl_free, cache_free);
+        (dl_free, cache_free)
     }
 
     pub async fn snapshot(&self) -> EngineSnapshot {
         let tasks = self.list_tasks().await;
-        let settings = self.settings.read().await;
+        let (
+            download_dir,
+            cache_dir,
+            max_download_speed_bps,
+            cf_worker_active,
+        ) = {
+            let settings = self.settings.read().await;
+            (
+                settings.download_dir.clone(),
+                settings.cache_dir.clone(),
+                settings.max_download_speed_bps,
+                !settings.cf_worker_url.trim().is_empty() && settings.cf_worker_mode != "off",
+            )
+        };
         let (dht_enabled, dht_peers) = self.bt_engine.dht_status();
         let bt_engine_name = self.bt_engine.engine_name().to_string();
-        let cf_worker_active = !settings.cf_worker_url.trim().is_empty()
-            && settings.cf_worker_mode != "off";
+        let (disk_free_bytes, cache_disk_free_bytes) =
+            self.cached_disk_free_bytes(&download_dir, &cache_dir).await;
 
         let mut download_speed = 0u64;
         let mut upload_speed = 0u64;
@@ -236,9 +585,11 @@ impl DownloadManager {
                 error_count,
                 dht_enabled,
                 dht_peers,
-                speed_limit_bps: settings.max_download_speed_bps,
+                speed_limit_bps: max_download_speed_bps,
                 bt_engine_name,
                 cf_worker_active,
+                disk_free_bytes,
+                cache_disk_free_bytes,
             },
         }
     }
@@ -404,6 +755,35 @@ impl DownloadManager {
             } else {
                 None
             };
+            let download_subtitles = req
+                .download_subtitles
+                .unwrap_or(settings.download_subtitles);
+            let embed_thumbnail = req.embed_thumbnail.unwrap_or(settings.embed_thumbnail);
+
+            // Auto-categorize YouTube / HLS tasks immediately into 视频/ or 音频/ when enabled
+            let effective_save_dir = if settings.auto_categorize
+                && matches!(kind, TaskKind::YtDlp | TaskKind::Hls)
+            {
+                let cat = if quality
+                    .as_deref()
+                    .map(|q| q.eq_ignore_ascii_case("audio") || q.eq_ignore_ascii_case("m4a"))
+                    .unwrap_or(false)
+                {
+                    "音频"
+                } else {
+                    "视频"
+                };
+                let p = Path::new(&save_dir);
+                if p.file_name().and_then(|s| s.to_str()) == Some(cat) {
+                    save_dir.clone()
+                } else {
+                    let sub = p.join(cat);
+                    tokio::fs::create_dir_all(&sub).await.ok();
+                    sub.to_string_lossy().to_string()
+                }
+            } else {
+                save_dir.clone()
+            };
 
             let ts = now_ms();
             let task = DownloadTask {
@@ -411,7 +791,7 @@ impl DownloadManager {
                 kind,
                 name,
                 source: normalized_source,
-                save_dir: save_dir.clone(),
+                save_dir: effective_save_dir,
                 file_path: None,
                 temp_path: None,
                 status: if start_immediately {
@@ -437,6 +817,9 @@ impl DownloadManager {
                 audio_url,
                 quality,
                 status_note: None,
+                priority: 0,
+                download_subtitles,
+                embed_thumbnail,
                 retry_count: 0,
                 max_retries: settings.max_retries,
                 error_message: None,
@@ -481,6 +864,30 @@ impl DownloadManager {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| settings.download_dir.clone());
         tokio::fs::create_dir_all(&save_dir).await.ok();
+
+        // Pre-check disk space for selected `.torrent` files before adding to BT engine
+        if settings.disk_space_check {
+            if let Ok(meta) = librqbit::torrent_from_bytes(&bytes) {
+                let needed_bytes: u64 = if let Some(ref only) = req.only_files {
+                    if let Some(ref files) = meta.info.data.files {
+                        files
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| only.contains(i))
+                            .fold(0u64, |acc, (_, f)| acc.saturating_add(f.length))
+                    } else {
+                        meta.info.data.length.unwrap_or(0)
+                    }
+                } else if let Some(len) = meta.info.data.length {
+                    len
+                } else if let Some(ref files) = meta.info.data.files {
+                    files.iter().fold(0u64, |acc, f| acc.saturating_add(f.length))
+                } else {
+                    0
+                };
+                check_disk_space_for(Path::new(&save_dir), needed_bytes, "目标磁盘")?;
+            }
+        }
 
         let start_immediately = req.start_immediately.unwrap_or(true);
         let task_id = Uuid::new_v4().to_string();
@@ -542,6 +949,9 @@ impl DownloadManager {
             audio_url: None,
             quality: None,
             status_note: None,
+            priority: 0,
+            download_subtitles: false,
+            embed_thumbnail: false,
             retry_count: 0,
             max_retries: settings.max_retries,
             error_message: snap.error,
@@ -807,15 +1217,15 @@ impl DownloadManager {
             }
 
             let slots = max_concurrent - active_count;
-            let mut queued: Vec<(i64, String)> = map
+            let mut queued: Vec<(i32, i64, String)> = map
                 .values()
                 .filter(|t| t.status == TaskStatus::Queued)
-                .map(|t| (t.created_at, t.id.clone()))
+                .map(|t| (t.priority, t.created_at, t.id.clone()))
                 .collect();
-            queued.sort_by_key(|(ts, _)| *ts);
+            queued.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
             let mut started = Vec::new();
-            for (_, id) in queued.into_iter().take(slots) {
+            for (_, _, id) in queued.into_iter().take(slots) {
                 if let Some(task) = map.get_mut(&id) {
                     task.status = TaskStatus::FetchingMeta;
                     task.error_message = None;
@@ -922,7 +1332,9 @@ impl DownloadManager {
             }
             mgr.emit_snapshot().await;
 
-            let settings_snap = mgr.settings.read().await.clone();
+            let mut settings_snap = mgr.settings.read().await.clone();
+            settings_snap.download_subtitles = task.download_subtitles;
+            settings_snap.embed_thumbnail = task.embed_thumbnail;
             let mgr_note = mgr.clone();
             let tid_note = task_id.clone();
             let on_status = move |msg: &str| {
@@ -1416,8 +1828,24 @@ impl DownloadManager {
                                 .filter(|other| other.id != task_id)
                                 .filter_map(|other| other.file_path.clone())
                                 .collect();
+                            let save_dir_buf = if settings_snap.auto_categorize {
+                                if let Some(cat) = categorize_filename(&info.file_name) {
+                                    let base = Path::new(&task.save_dir);
+                                    if base.file_name().and_then(|s| s.to_str()) == Some(cat) {
+                                        base.to_path_buf()
+                                    } else {
+                                        let sub = base.join(cat);
+                                        tokio::fs::create_dir_all(&sub).await.ok();
+                                        sub
+                                    }
+                                } else {
+                                    PathBuf::from(&task.save_dir)
+                                }
+                            } else {
+                                PathBuf::from(&task.save_dir)
+                            };
                             let fp = ensure_unique_file_path_avoiding(
-                                Path::new(&task.save_dir),
+                                &save_dir_buf,
                                 &info.file_name,
                                 &reserved,
                             );
@@ -1448,6 +1876,25 @@ impl DownloadManager {
 
             let progress = Arc::new(LiveSegmentProgress::new(segments.clone(), total_bytes));
             let initial_downloaded = progress.downloaded_bytes.load(Ordering::Relaxed);
+
+            // Pre-check available disk space on both cache drive and target drive before writing!
+            if settings_snap.disk_space_check && total_bytes > 0 {
+                let remaining = total_bytes.saturating_sub(initial_downloaded);
+                if let Some(cache_parent) = part_path.parent() {
+                    if let Err(e) = check_disk_space_for(cache_parent, remaining, "缓存磁盘") {
+                        mgr.handle_task_error(&task_id, e.to_string()).await;
+                        return;
+                    }
+                }
+                if let Some(target_parent) = target_path.parent() {
+                    if part_path.parent() != Some(target_parent) {
+                        if let Err(e) = check_disk_space_for(target_parent, total_bytes, "目标磁盘") {
+                            mgr.handle_task_error(&task_id, e.to_string()).await;
+                            return;
+                        }
+                    }
+                }
+            }
 
             // Register live runtime
             {
@@ -1505,6 +1952,69 @@ impl DownloadManager {
             }
             mgr.emit_snapshot().await;
 
+            // If a separate DASH audio track was provided (e.g. Bilibili highest quality),
+            // download the audio track CONCURRENTLY alongside the video track so it is already
+            // ready for instant lossless ffmpeg muxing the moment video completes!
+            let audio_bg = audio_url.as_ref().map(|a_url| {
+                let cache_root = if !settings_snap.cache_dir.trim().is_empty() {
+                    PathBuf::from(settings_snap.cache_dir.trim())
+                } else {
+                    PathBuf::from(&task.save_dir)
+                };
+                let audio_tmp = cache_root.join(format!(
+                    ".pikrush_audio_{}.m4a",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let audio_part = part_path_for(&audio_tmp);
+                let a_url_owned = a_url.clone();
+                let a_client = active_client.clone();
+                let a_headers_orig = task.headers.clone();
+                let a_settings = settings_snap.clone();
+                let a_retries = task.max_retries;
+                let a_limiter = mgr.rate_limiter.clone();
+                let a_cancel = cancel_rx.clone();
+                let cleanup_tmp = audio_tmp.clone();
+                let cleanup_part = audio_part.clone();
+
+                let handle = tokio::spawn(async move {
+                    let mut a_headers = a_headers_orig;
+                    let (eff_a_url, _) =
+                        resolve_accelerated_url(&a_url_owned, &mut a_headers, &a_settings);
+                    let Ok(a_probe) = probe_http_target(
+                        &a_client,
+                        &eff_a_url,
+                        Some("audio.m4a"),
+                        &a_headers,
+                    )
+                    .await
+                    else {
+                        return None;
+                    };
+                    let a_segs = build_segments(a_probe.total_bytes, 4, a_probe.supports_range);
+                    let a_prog = Arc::new(LiveSegmentProgress::new(a_segs, a_probe.total_bytes));
+                    match run_http_download(
+                        a_client,
+                        a_probe.final_url,
+                        audio_tmp,
+                        audio_part,
+                        a_probe.total_bytes,
+                        a_probe.supports_range,
+                        a_retries,
+                        16,
+                        a_probe.effective_headers,
+                        a_prog,
+                        a_limiter,
+                        a_cancel,
+                    )
+                    .await
+                    {
+                        Ok(HttpRunOutcome::Completed { file_path, .. }) => Some(file_path),
+                        _ => None,
+                    }
+                });
+                (handle, cache_root, cleanup_tmp, cleanup_part)
+            });
+
             let result = run_http_download(
                 active_client.clone(),
                 final_url,
@@ -1535,81 +2045,44 @@ impl DownloadManager {
                 }
             };
             if !still_owner {
+                if let Some((h, _, tmp_a, tmp_p)) = audio_bg {
+                    h.abort();
+                    let _ = tokio::fs::remove_file(tmp_a).await;
+                    let _ = tokio::fs::remove_file(tmp_p).await;
+                }
                 return;
             }
 
             match result {
                 Ok(HttpRunOutcome::Completed { file_path, mut total_bytes }) => {
-                    // If a separate DASH audio track was provided (e.g. Bilibili highest quality),
-                    // download audio track and losslessly mux into MP4 via ffmpeg if available.
-                    if let Some(ref a_url) = audio_url {
-                        let cache_root = if !settings_snap.cache_dir.trim().is_empty() {
-                            PathBuf::from(settings_snap.cache_dir.trim())
-                        } else {
-                            PathBuf::from(&task.save_dir)
-                        };
-                        let audio_tmp = cache_root.join(format!(
-                            ".pikrush_audio_{}.m4a",
-                            uuid::Uuid::new_v4().simple()
-                        ));
-                        let audio_part = part_path_for(&audio_tmp);
-                        let mut a_headers = task.headers.clone();
-                        let (eff_a_url, _) =
-                            resolve_accelerated_url(a_url, &mut a_headers, &settings_snap);
-                        if let Ok(a_probe) = probe_http_target(
-                            &active_client,
-                            &eff_a_url,
-                            Some("audio.m4a"),
-                            &a_headers,
-                        )
-                        .await
-                        {
-                            let a_segs = build_segments(a_probe.total_bytes, 4, a_probe.supports_range);
-                            let a_prog = Arc::new(LiveSegmentProgress::new(a_segs, a_probe.total_bytes));
-                            if let Ok(HttpRunOutcome::Completed { file_path: audio_path, .. }) =
-                                run_http_download(
-                                    active_client.clone(),
-                                    a_probe.final_url,
-                                    audio_tmp,
-                                    audio_part,
-                                    a_probe.total_bytes,
-                                    a_probe.supports_range,
-                                    task.max_retries,
-                                    settings_snap.disk_cache_mb,
-                                    a_probe.effective_headers,
-                                    a_prog,
-                                    mgr.rate_limiter.clone(),
-                                    cancel_rx,
-                                )
-                                .await
+                    if let Some((audio_handle, cache_root, _, _)) = audio_bg {
+                        if let Ok(Some(audio_path)) = audio_handle.await {
+                            let merged_tmp = cache_root.join(format!(
+                                ".pikrush_merged_{}.mp4",
+                                uuid::Uuid::new_v4().simple()
+                            ));
+                            let ffmpeg_bin = find_ffmpeg_binary(
+                                mgr.bundled_bin_hint.as_deref(),
+                                &mgr.data_dir,
+                            );
+                            if try_ffmpeg_merge_av(
+                                &file_path,
+                                &audio_path,
+                                &merged_tmp,
+                                ffmpeg_bin.as_deref(),
+                            )
+                            .await
                             {
-                                let merged_tmp = cache_root.join(format!(
-                                    ".pikrush_merged_{}.mp4",
-                                    uuid::Uuid::new_v4().simple()
-                                ));
-                                let ffmpeg_bin = find_ffmpeg_binary(
-                                    mgr.bundled_bin_hint.as_deref(),
-                                    &mgr.data_dir,
-                                );
-                                if try_ffmpeg_merge_av(
-                                    &file_path,
-                                    &audio_path,
-                                    &merged_tmp,
-                                    ffmpeg_bin.as_deref(),
-                                )
-                                .await
-                                {
-                                    let _ = tokio::fs::remove_file(&file_path).await;
-                                    let _ = tokio::fs::remove_file(&audio_path).await;
-                                    let _ = finalize_temp_file(&merged_tmp, &file_path).await;
-                                    if let Ok(meta) = tokio::fs::metadata(&file_path).await {
-                                        total_bytes = meta.len();
-                                    }
-                                } else {
-                                    // Keep clean audio file next to video when ffmpeg isn't installed
-                                    let side_audio = file_path.with_extension("m4a");
-                                    let _ = finalize_temp_file(&audio_path, &side_audio).await;
+                                let _ = tokio::fs::remove_file(&file_path).await;
+                                let _ = tokio::fs::remove_file(&audio_path).await;
+                                let _ = finalize_temp_file(&merged_tmp, &file_path).await;
+                                if let Ok(meta) = tokio::fs::metadata(&file_path).await {
+                                    total_bytes = meta.len();
                                 }
+                            } else {
+                                // Keep clean audio file next to video when ffmpeg isn't installed
+                                let side_audio = file_path.with_extension("m4a");
+                                let _ = finalize_temp_file(&audio_path, &side_audio).await;
                             }
                         }
                     }
@@ -1627,6 +2100,7 @@ impl DownloadManager {
                             t.eta_seconds = None;
                             t.segments = final_segments;
                             t.status = TaskStatus::Completed;
+                            t.status_note = None;
                             t.progress = 100.0;
                             t.completed_at = Some(ts);
                             t.updated_at = ts;
@@ -1640,8 +2114,39 @@ impl DownloadManager {
                     }
                     mgr.schedule_queued_tasks().await;
                     mgr.emit_snapshot().await;
+
+                    if settings_snap.auto_extract_zip
+                        && file_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.eq_ignore_ascii_case("zip"))
+                            .unwrap_or(false)
+                    {
+                        let mgr_ex = mgr.clone();
+                        let tid_ex = task_id.clone();
+                        tokio::spawn(async move {
+                            match mgr_ex.extract_task_archive(&tid_ex).await {
+                                Ok(res) => info!(
+                                    task_id = %tid_ex,
+                                    files = res.extracted_files,
+                                    dir = %res.output_dir,
+                                    "Auto-extracted completed ZIP archive"
+                                ),
+                                Err(e) => warn!(
+                                    task_id = %tid_ex,
+                                    err = %e,
+                                    "Auto-extract ZIP skipped/failed"
+                                ),
+                            }
+                        });
+                    }
                 }
                 Ok(HttpRunOutcome::Paused) => {
+                    if let Some((h, _, tmp_a, tmp_p)) = audio_bg {
+                        h.abort();
+                        let _ = tokio::fs::remove_file(tmp_a).await;
+                        let _ = tokio::fs::remove_file(tmp_p).await;
+                    }
                     let updated = {
                         let mut map = mgr.tasks.write().await;
                         if let Some(t) = map.get_mut(&task_id) {
@@ -1666,6 +2171,11 @@ impl DownloadManager {
                     mgr.emit_snapshot().await;
                 }
                 Err(e) => {
+                    if let Some((h, _, tmp_a, tmp_p)) = audio_bg {
+                        h.abort();
+                        let _ = tokio::fs::remove_file(tmp_a).await;
+                        let _ = tokio::fs::remove_file(tmp_p).await;
+                    }
                     {
                         let mut map = mgr.tasks.write().await;
                         if let Some(t) = map.get_mut(&task_id) {

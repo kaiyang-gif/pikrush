@@ -617,8 +617,204 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <section className="settings-card">
           <h3>
+            <HardDrive size={17} color="var(--accent)" />
+            <span>Windows 深度集成与下载后自动化</span>
+          </h3>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>开机静默自启到系统托盘（Windows）</strong>
+              <span>开机后自动在右下角托盘静默待命，浏览器点下载直接毫秒接管（无需管理员权限）</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={Boolean(form.auto_start_windows)}
+                onChange={(e) =>
+                  setForm({ ...form, auto_start_windows: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>关联系统 magnet: 磁力链接与 .torrent 双击打开</strong>
+              <span>浏览器点磁力链或资源管理器双击 .torrent 时自动唤醒已有 PikRush 窗口并选文件下载</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={Boolean(form.register_bt_protocols)}
+                onChange={(e) =>
+                  setForm({ ...form, register_bt_protocols: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>按文件类型自动分类存放（IDM 同款）</strong>
+              <span>自动按后缀归档到 安装包/、视频/、音频/、压缩包/、文档/、图片/ 子目录</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={Boolean(form.auto_categorize)}
+                onChange={(e) =>
+                  setForm({ ...form, auto_categorize: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>下载前自动检查磁盘剩余空间</strong>
+              <span>开始大文件/种子前预检目标盘与缓存盘剩余空间，不足时提前预警拦截</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.disk_space_check !== false}
+                onChange={(e) =>
+                  setForm({ ...form, disk_space_check: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>ZIP 压缩包下载完成后自动安全解压</strong>
+              <span>自动将下载完成的 .zip 解压到同名文件夹（内置 Zip-Slip 路径安全防护）</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={Boolean(form.auto_extract_zip)}
+                onChange={(e) =>
+                  setForm({ ...form, auto_extract_zip: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>下载完成桌面通知与清脆提示音</strong>
+              <span>文件下完后触发系统提醒并播放轻柔提示音</span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={form.notify_on_complete !== false}
+                  onChange={(e) =>
+                    setForm({ ...form, notify_on_complete: e.target.checked })
+                  }
+                  style={{ accentColor: "var(--accent)" }}
+                />
+                <span>通知</span>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={form.sound_on_complete !== false}
+                  onChange={(e) =>
+                    setForm({ ...form, sound_on_complete: e.target.checked })
+                  }
+                  style={{ accentColor: "var(--accent)" }}
+                />
+                <span>提示音</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
+              <strong>YouTube 默认顺带下载中英字幕（.srt）与封面图</strong>
+              <span>新建视频任务时默认勾选字幕与封面（也可在新建弹窗按单任务随时开关）</span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.download_subtitles)}
+                  onChange={(e) =>
+                    setForm({ ...form, download_subtitles: e.target.checked })
+                  }
+                  style={{ accentColor: "var(--accent)" }}
+                />
+                <span>中英字幕</span>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.embed_thumbnail)}
+                  onChange={(e) =>
+                    setForm({ ...form, embed_thumbnail: e.target.checked })
+                  }
+                  style={{ accentColor: "var(--accent)" }}
+                />
+                <span>封面图</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="settings-two-col">
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-quiet-mb">
+                <span>顶栏「低干扰限速」目标速率（MB/s）</span>
+              </label>
+              <input
+                id="set-quiet-mb"
+                className="text-input mono"
+                type="number"
+                min={0.5}
+                max={200}
+                step={0.5}
+                value={Number(((form.quiet_mode_speed_bps || 2 * 1024 * 1024) / (1024 * 1024)).toFixed(1))}
+                onChange={(e) => {
+                  const mb = Math.max(0.5, Number(e.target.value) || 2);
+                  setForm({ ...form, quiet_mode_speed_bps: Math.round(mb * 1024 * 1024) });
+                }}
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-post-action">
+                <span>全部任务完成后默认动作</span>
+              </label>
+              <select
+                id="set-post-action"
+                className="text-input"
+                value={form.post_complete_action || "none"}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    post_complete_action: e.target.value as "none" | "sleep" | "shutdown",
+                  })
+                }
+              >
+                <option value="none">无操作（仅通知）</option>
+                <option value="sleep">60 秒倒计时后自动睡眠</option>
+                <option value="shutdown">60 秒倒计时后自动关机</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <section className="settings-card">
+          <h3>
             <Sparkles size={17} color="var(--accent)" />
-            <span>在线热更新与版本管理（当前 v0.6.7）</span>
+            <span>在线热更新与版本管理（当前 v0.7.0）</span>
           </h3>
 
           <div className="setting-row">

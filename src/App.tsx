@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Download, Sparkles, Upload, X } from "lucide-react";
-import { api, formatBytes, formatSpeed, isTauriRuntime } from "./api";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, Power, Sparkles, Upload, X } from "lucide-react";
+import { api, formatBytes, formatSpeed, isTauriRuntime, playCompletionChime } from "./api";
 import { AddTaskModal } from "./components/AddTaskModal";
 import { ClipboardDetectModal } from "./components/ClipboardDetectModal";
 import { DuplicateTaskModal } from "./components/DuplicateTaskModal";
@@ -9,6 +9,8 @@ import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { TaskDetailDrawer } from "./components/TaskDetailDrawer";
 import { TaskList } from "./components/TaskList";
+import { TorrentSearchView } from "./components/TorrentSearchView";
+import { WebDavView } from "./components/WebDavView";
 import type {
   AddTaskRequest,
   ClipboardDetectedPayload,
@@ -19,6 +21,7 @@ import type {
   EngineSnapshot,
   GlobalStats,
   NavFilter,
+  OpenTorrentFilePayload,
   UpdateCheckResult,
   UpdateProgressEvent,
 } from "./types";
@@ -36,6 +39,8 @@ const EMPTY_STATS: GlobalStats = {
   speed_limit_bps: 0,
   bt_engine_name: "aria2",
   cf_worker_active: false,
+  disk_free_bytes: 0,
+  cache_disk_free_bytes: 0,
 };
 
 function extractPasteLinks(text: string): string[] {
@@ -70,22 +75,33 @@ export const App: React.FC = () => {
     stats: EMPTY_STATS,
   });
   const [settings, setSettings] = useState<EngineSettings | null>(null);
+  const settingsRef = useRef<EngineSettings | null>(null);
+  settingsRef.current = settings;
+
   const [activeNav, setActiveNav] = useState<NavFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [droppedTorrent, setDroppedTorrent] = useState<File | null>(null);
+  const [osTorrentPayload, setOsTorrentPayload] = useState<OpenTorrentFilePayload | null>(null);
   const [prefillSource, setPrefillSource] = useState<string | undefined>(undefined);
   const [clipboardPayload, setClipboardPayload] = useState<ClipboardDetectedPayload | null>(null);
   const [duplicatePrompt, setDuplicatePrompt] = useState<DuplicatePromptPayload | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(28).fill(0));
+  const taskSpeedHistRef = useRef<Map<string, number[]>>(new Map());
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     return (localStorage.getItem("pikrush-theme-v3") as "light" | "dark") || "dark";
   });
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const [deleteDialogTask, setDeleteDialogTask] = useState<DownloadTask | null>(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
+
+  // Post-download power action 60s safety countdown modal
+  const [powerCountdown, setPowerCountdown] = useState<{
+    action: "sleep" | "shutdown";
+    secondsLeft: number;
+  } | null>(null);
 
   // Online hot-update state
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
@@ -107,6 +123,25 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("pikrush-theme-v3", theme);
   }, [theme]);
+
+  // Countdown tick for post-download shutdown / sleep safety dialog
+  useEffect(() => {
+    if (!powerCountdown) return;
+    if (powerCountdown.secondsLeft <= 0) {
+      const act = powerCountdown.action;
+      setPowerCountdown(null);
+      api
+        .executePowerAction(act)
+        .catch((e) => showToast(`执行自动${act === "shutdown" ? "关机" : "睡眠"}失败: ${e}`, true));
+      return;
+    }
+    const timer = setTimeout(() => {
+      setPowerCountdown((prev) =>
+        prev ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : null
+      );
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [powerCountdown, showToast]);
 
   const handleCheckUpdates = useCallback(
     async (silent = false) => {
@@ -154,7 +189,7 @@ export const App: React.FC = () => {
     }
   }, [updateInfo, showToast]);
 
-  // Initial load + live subscription + clipboard/duplicate watcher + update listener
+  // Initial load + live subscription + OS/clipboard/completion event listeners
   useEffect(() => {
     let mounted = true;
     let updateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -181,6 +216,19 @@ export const App: React.FC = () => {
 
     const unsub = api.subscribeSnapshots((snap) => {
       if (!mounted) return;
+      // Record rolling 60-sample per-task speed history for live detail waveform chart
+      const histMap = taskSpeedHistRef.current;
+      const aliveIds = new Set<string>();
+      for (const t of snap.tasks) {
+        aliveIds.add(t.id);
+        const arr = histMap.get(t.id) ?? Array(24).fill(0);
+        const next = arr.length >= 60 ? [...arr.slice(1), t.download_speed] : [...arr, t.download_speed];
+        histMap.set(t.id, next);
+      }
+      for (const id of histMap.keys()) {
+        if (!aliveIds.has(id)) histMap.delete(id);
+      }
+
       setSnapshot(snap);
       setSpeedHistory((prev) => [...prev.slice(1), snap.stats.download_speed]);
     });
@@ -226,6 +274,41 @@ export const App: React.FC = () => {
       }
     });
 
+    const unsubOpenTorrent = api.subscribeOpenTorrentFile((payload) => {
+      if (!mounted) return;
+      setDroppedTorrent(null);
+      setPrefillSource(undefined);
+      setOsTorrentPayload(payload);
+      setAddModalOpen(true);
+    });
+
+    const unsubCompleted = api.subscribeTaskCompleted((evt) => {
+      if (!mounted) return;
+      const cur = settingsRef.current;
+      if (cur?.sound_on_complete !== false) {
+        playCompletionChime();
+      }
+      if (cur?.notify_on_complete !== false) {
+        showToast(`下载完成：${evt.name}（${formatBytes(evt.total_bytes)}）`);
+        if (typeof Notification !== "undefined") {
+          if (Notification.permission === "granted") {
+            new Notification("PikRush 下载完成", {
+              body: `${evt.name} (${formatBytes(evt.total_bytes)})`,
+            });
+          } else if (Notification.permission === "default") {
+            Notification.requestPermission().catch(() => {});
+          }
+        }
+      }
+    });
+
+    const unsubAllCompleted = api.subscribeAllDownloadsCompleted((evt) => {
+      if (!mounted) return;
+      if (evt.action === "shutdown" || evt.action === "sleep") {
+        setPowerCountdown({ action: evt.action, secondsLeft: 60 });
+      }
+    });
+
     return () => {
       mounted = false;
       if (updateTimer) clearTimeout(updateTimer);
@@ -233,6 +316,9 @@ export const App: React.FC = () => {
       unsubClipboard();
       unsubDuplicate();
       unsubUpdate();
+      unsubOpenTorrent();
+      unsubCompleted();
+      unsubAllCompleted();
     };
   }, [showToast, handleCheckUpdates]);
 
@@ -242,6 +328,7 @@ export const App: React.FC = () => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         setDroppedTorrent(null);
+        setOsTorrentPayload(null);
         setPrefillSource(undefined);
         setAddModalOpen(true);
       } else if (e.key === "Escape") {
@@ -326,6 +413,10 @@ export const App: React.FC = () => {
     [snapshot.tasks, selectedTaskId]
   );
 
+  const selectedTaskSpeedHistory = selectedTask
+    ? taskSpeedHistRef.current.get(selectedTask.id) ?? [0, selectedTask.download_speed]
+    : [];
+
   // Stable callbacks keep memoized TaskCardRow from re-rendering unnecessarily on 333ms ticks
   const handleSelectTask = useCallback((id: string) => {
     setSelectedTaskId((prev) => (prev === id ? null : id));
@@ -348,10 +439,44 @@ export const App: React.FC = () => {
     },
     [showToast]
   );
+  const handlePrioritizeTask = useCallback(
+    (id: string) => {
+      api
+        .prioritizeTask(id)
+        .then(() => showToast("已置顶优先队列并加速启动"))
+        .catch((e) => showToast(String(e), true));
+    },
+    [showToast]
+  );
   const handleAskDelete = useCallback((task: DownloadTask) => {
     setDeleteDialogTask(task);
     setDeleteLocalFiles(false);
   }, []);
+  const handleBatchPause = useCallback(
+    (ids: string[]) => {
+      Promise.allSettled(ids.map((id) => api.pauseTask(id))).then(() =>
+        showToast(`已暂停 ${ids.length} 个选中任务`)
+      );
+    },
+    [showToast]
+  );
+  const handleBatchResume = useCallback(
+    (ids: string[]) => {
+      Promise.allSettled(ids.map((id) => api.resumeTask(id))).then(() =>
+        showToast(`已开始 ${ids.length} 个选中任务`)
+      );
+    },
+    [showToast]
+  );
+  const handleBatchDelete = useCallback(
+    (ids: string[]) => {
+      Promise.allSettled(ids.map((id) => api.deleteTask(id, false))).then(() => {
+        setSelectedTaskId((cur) => (cur && ids.includes(cur) ? null : cur));
+        showToast(`已移除 ${ids.length} 条任务记录（已保留本地文件）`);
+      });
+    },
+    [showToast]
+  );
   const handleCopySource = useCallback(
     (src: string) => {
       navigator.clipboard
@@ -369,6 +494,7 @@ export const App: React.FC = () => {
   );
   const handleOpenNewTask = useCallback(() => {
     setDroppedTorrent(null);
+    setOsTorrentPayload(null);
     setPrefillSource(undefined);
     setAddModalOpen(true);
   }, []);
@@ -381,7 +507,31 @@ export const App: React.FC = () => {
         max_download_speed_bps: bps,
       });
       setSettings(updated);
-      showToast(bps === 0 ? "已切换为全速不限速模式" : "已更新全局下载限速");
+      showToast(
+        bps === 0
+          ? "已恢复全速不限速模式"
+          : `已切换至限速模式（${formatSpeed(bps)}）`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  const handleChangePostAction = async (action: "none" | "sleep" | "shutdown") => {
+    if (!settings) return;
+    try {
+      const updated = await api.updateSettings({
+        ...settings,
+        post_complete_action: action,
+      });
+      setSettings(updated);
+      const label =
+        action === "shutdown"
+          ? "全部任务完成后自动关机（含 60 秒取消倒计时）"
+          : action === "sleep"
+          ? "全部任务完成后自动睡眠（含 60 秒取消倒计时）"
+          : "已关闭完成后自动电源操作";
+      showToast(label);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -405,6 +555,20 @@ export const App: React.FC = () => {
     try {
       await api.updateTorrentFiles(taskId, onlyFiles);
       showToast(`已更新文件选择（当前下载 ${onlyFiles.length} 个文件）`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+      throw err;
+    }
+  };
+
+  const handleRefreshSource = async (
+    taskId: string,
+    newSource: string,
+    headers?: Record<string, string>
+  ) => {
+    try {
+      await api.refreshTaskSource(taskId, newSource, headers);
+      showToast("新下载地址验证通过，已衔接原有进度继续高速下载！");
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
       throw err;
@@ -485,7 +649,20 @@ export const App: React.FC = () => {
         );
         if (file) {
           setPrefillSource(undefined);
+          setOsTorrentPayload(null);
           setDroppedTorrent(file);
+          setAddModalOpen(true);
+          return;
+        }
+        const droppedText =
+          e.dataTransfer.getData("text/uri-list") ||
+          e.dataTransfer.getData("text/plain") ||
+          "";
+        const links = extractPasteLinks(droppedText);
+        if (links.length > 0) {
+          setDroppedTorrent(null);
+          setOsTorrentPayload(null);
+          setPrefillSource(links.join("\n"));
           setAddModalOpen(true);
         }
       }}
@@ -494,8 +671,8 @@ export const App: React.FC = () => {
         <div className="drop-overlay">
           <div className="drop-overlay-card">
             <Upload size={34} color="var(--accent)" />
-            <h3>松开即可解析 .torrent 种子并勾选文件</h3>
-            <p>PikRush 将通过加密 aria2 + DHT 自动寻源并高速下载</p>
+            <h3>松开即可导入 .torrent 种子或下载链接</h3>
+            <p>支持拖入本地种子文件选文件下载，或直接拖入网页直链 / 磁力链接</p>
           </div>
         </div>
       )}
@@ -515,7 +692,10 @@ export const App: React.FC = () => {
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           speedLimitBps={snapshot.stats.speed_limit_bps}
+          quietModeSpeedBps={settings?.quiet_mode_speed_bps || 2 * 1024 * 1024}
           onQuickSpeedLimit={handleQuickSpeedLimit}
+          postCompleteAction={settings?.post_complete_action || "none"}
+          onChangePostAction={(act) => void handleChangePostAction(act)}
           onPauseAll={() => api.pauseAll().catch((e) => showToast(String(e), true))}
           onResumeAll={() => api.resumeAll().catch((e) => showToast(String(e), true))}
           onClearCompleted={() =>
@@ -598,6 +778,38 @@ export const App: React.FC = () => {
               onCheckUpdates={() => void handleCheckUpdates(false)}
               onInstallUpdate={() => void handleInstallUpdate()}
             />
+          ) : activeNav === "search" ? (
+            <TorrentSearchView
+              settings={settings}
+              onSettingsUpdated={(next) => setSettings(next)}
+              onToast={showToast}
+              onDownloadItem={async (source, name) => {
+                try {
+                  const created = await api.addTasks({
+                    source,
+                    file_name: name,
+                    start_immediately: true,
+                  });
+                  showToast(
+                    created.length > 1
+                      ? `已加入 ${created.length} 个活种下载任务`
+                      : `已加入高速下载队列：${created[0]?.name || name || "磁力任务"}`
+                  );
+                } catch (err) {
+                  showToast(
+                    `添加下载失败: ${err instanceof Error ? err.message : String(err)}`,
+                    true
+                  );
+                  throw err;
+                }
+              }}
+            />
+          ) : activeNav === "webdav" ? (
+            <WebDavView
+              settings={settings}
+              onSettingsUpdated={(next) => setSettings(next)}
+              onToast={showToast}
+            />
           ) : (
             <>
               <TaskList
@@ -607,7 +819,11 @@ export const App: React.FC = () => {
                 onPause={handlePauseTask}
                 onResume={handleResumeTask}
                 onRetry={handleRetryTask}
+                onPrioritize={handlePrioritizeTask}
                 onDelete={handleAskDelete}
+                onBatchPause={handleBatchPause}
+                onBatchResume={handleBatchResume}
+                onBatchDelete={handleBatchDelete}
                 onCopySource={handleCopySource}
                 onRevealFile={handleRevealFile}
                 onOpenNewTask={handleOpenNewTask}
@@ -615,8 +831,11 @@ export const App: React.FC = () => {
 
               <TaskDetailDrawer
                 task={selectedTask}
+                speedHistory={selectedTaskSpeedHistory}
                 onClose={() => setSelectedTaskId(null)}
                 onUpdateTorrentFiles={handleUpdateTorrentFiles}
+                onRefreshSource={handleRefreshSource}
+                onToast={showToast}
               />
             </>
           )}
@@ -626,11 +845,13 @@ export const App: React.FC = () => {
       <AddTaskModal
         open={addModalOpen}
         initialFile={droppedTorrent}
+        initialTorrentPayload={osTorrentPayload}
         initialSource={prefillSource}
         settings={settings}
         onClose={() => {
           setAddModalOpen(false);
           setDroppedTorrent(null);
+          setOsTorrentPayload(null);
           setPrefillSource(undefined);
         }}
         onSubmitted={(msg) => showToast(msg)}
@@ -647,6 +868,7 @@ export const App: React.FC = () => {
         onDownloadNow={handleClipboardDownloadNow}
         onOpenAdvanced={(source) => {
           setDroppedTorrent(null);
+          setOsTorrentPayload(null);
           setPrefillSource(source);
           setAddModalOpen(true);
         }}
@@ -657,6 +879,39 @@ export const App: React.FC = () => {
         onClose={() => setDuplicatePrompt(null)}
         onResolve={handleResolveDuplicate}
       />
+
+      {powerCountdown && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: 420 }}>
+            <div className="modal-header">
+              <h2 style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Power size={18} color="var(--accent-bright)" />
+                <span>
+                  全部下载已完成 · 即将自动{powerCountdown.action === "shutdown" ? "关机" : "睡眠"}
+                </span>
+              </h2>
+            </div>
+            <div className="modal-body" style={{ textAlign: "center", padding: "18px 20px" }}>
+              <div className="power-countdown-num mono">{powerCountdown.secondsLeft}s</div>
+              <p style={{ margin: "10px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
+                所有队列任务已全部下载完成。倒计时结束后系统将自动
+                {powerCountdown.action === "shutdown" ? "关机" : "进入睡眠"}，如需继续使用请点击下方取消。
+              </p>
+            </div>
+            <div className="modal-footer" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button
+                className="primary-btn"
+                onClick={() => {
+                  setPowerCountdown(null);
+                  showToast("已取消本次自动电源操作");
+                }}
+              >
+                取消操作
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {deleteDialogTask && (
         <div className="modal-backdrop" onClick={() => setDeleteDialogTask(null)}>

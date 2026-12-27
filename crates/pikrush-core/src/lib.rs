@@ -6,15 +6,23 @@ pub mod manager;
 pub mod model;
 pub mod ratelimit;
 pub mod storage;
+pub mod sys_utils;
+pub mod torrent_search;
+pub mod tracker_scrape;
 pub mod updater;
+pub mod webdav;
 pub mod ytdlp_engine;
 
 pub use manager::{classify_source, extract_clipboard_download_links, DownloadManager};
 pub use model::{
-    AddTaskRequest, AddTorrentBytesRequest, DownloadTask, DuplicatePolicy, DuplicateTaskMatch,
-    EngineSettings, EngineSnapshot, GlobalStats, SegmentState, TaskKind, TaskStatus,
-    TorrentFileInfo, TorrentPreviewRequest, TorrentPreviewResponse, UpdateCheckResult,
-    UpdateProgressEvent, UpdateTorrentFilesRequest,
+    AddTaskRequest, AddTorrentBytesRequest, CheckMagnetsHealthRequest, DownloadTask,
+    DuplicatePolicy, DuplicateTaskMatch, EngineSettings, EngineSnapshot, ExtractArchiveResult,
+    FileChecksumResult, GlobalStats, MagnetHealthItem, PlaylistEntry, PlaylistInspectResponse,
+    RefreshTaskSourceRequest, SearchSourceKind, SearchSourceStat, SegmentState, TaskKind,
+    TaskStatus, TorrentFileInfo, TorrentPreviewRequest, TorrentPreviewResponse,
+    TorrentSearchRequest, TorrentSearchResponse, TorrentSearchResult, TorrentSearchSource,
+    UpdateCheckResult, UpdateProgressEvent, UpdateTorrentFilesRequest, WebDavDownloadRequest,
+    WebDavEntry, WebDavListRequest, WebDavListResponse, WebDavProfile,
 };
 
 #[cfg(test)]
@@ -147,6 +155,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -358,6 +367,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -575,6 +585,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -724,6 +735,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -893,6 +905,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -938,6 +951,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1087,6 +1101,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1130,6 +1145,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: Some(DuplicatePolicy::Skip),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1149,6 +1165,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: Some(DuplicatePolicy::Overwrite),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1181,6 +1198,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: Some(DuplicatePolicy::Rename),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1213,6 +1231,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1235,6 +1254,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1250,6 +1270,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: Some(DuplicatePolicy::ResumeExisting),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1377,6 +1398,7 @@ mod tests {
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1524,6 +1546,7 @@ exit 0
                 audio_url: None,
                 quality: Some("1080p".to_string()),
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1651,6 +1674,7 @@ exit 0
                 audio_url: None,
                 quality: None,
                 duplicate_policy: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2455,5 +2479,964 @@ sys.exit(2)
             snap4.error
         );
         aria2_restarted.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_keepalive_reuse_across_8mib_subranges_and_streaming_hls_reorder() {
+        use crate::hls_engine::run_hls_download;
+        use crate::http_engine::{
+            build_raw_parallel_client, build_segments, run_http_download_with_chunk_cap,
+            HttpRunOutcome, LiveSegmentProgress, YOUTUBE_MAX_RANGE_CHUNK_BYTES,
+        };
+        use axum::extract::Path as AxumPath;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::watch;
+
+        // 1. Verify HTTP/1.1 Keep-Alive reuses ONE SINGLE TCP connection across 3 consecutive
+        //    8 MiB sub-ranges (18 MiB total = 8 + 8 + 2 MiB) via a counting TCP forwarder!
+        let payload_len = 18 * 1024 * 1024;
+        let payload = Arc::new(
+            (0..payload_len)
+                .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let p_clone = payload.clone();
+        let rc_clone = req_count.clone();
+
+        let app = Router::new()
+            .route(
+                "/stream18",
+                get(move |headers: HeaderMap| {
+                    let data = p_clone.clone();
+                    let rc = rc_clone.clone();
+                    async move {
+                        rc.fetch_add(1, Ordering::Relaxed);
+                        let total = data.len();
+                        let rv = headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let spec = rv.strip_prefix("bytes=").unwrap_or("0-");
+                        let mut parts = spec.split('-');
+                        let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                        let end: usize = parts
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(total - 1)
+                            .min(total - 1);
+                        let slice = data[start..=end].to_vec();
+                        let mut rh = HeaderMap::new();
+                        rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                        rh.insert(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                        );
+                        rh.insert(
+                            header::CONTENT_LENGTH,
+                            slice.len().to_string().parse().unwrap(),
+                        );
+                        (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice))
+                    }
+                }),
+            )
+            .route(
+                "/reorder.m3u8",
+                get(|| async {
+                    let mut m3u8 = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+                    for i in 0..8 {
+                        m3u8.push_str(&format!("#EXTINF:2.0,\nchunk_{i}.m4s\n"));
+                    }
+                    m3u8.push_str("#EXT-X-ENDLIST\n");
+                    m3u8
+                }),
+            )
+            .route(
+                "/chunk_{idx}",
+                get(|AxumPath(name): AxumPath<String>| async move {
+                    let idx: u8 = name
+                        .trim_end_matches(".m4s")
+                        .parse()
+                        .unwrap_or(0);
+                    // Deliberately delay earlier segments so workers finish OUT OF ORDER (7..0)
+                    let delay_ms = (7u64.saturating_sub(idx as u64)) * 20;
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    vec![idx + 1; 4096]
+                }),
+            );
+
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let backend_srv = tokio::spawn(async move {
+            axum::serve(backend_listener, app).await.unwrap();
+        });
+
+        // Transparent TCP proxy counting exact TCP socket handshakes
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let tcp_accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_c = tcp_accepts.clone();
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = proxy_listener.accept().await {
+                accepts_c.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(backend_addr).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let out_file = tmp.path().join("keepalive_18mib.bin");
+        let part_file = tmp.path().join("keepalive_18mib.bin.part");
+        let segs = build_segments(payload_len as u64, 1, true);
+        let prog = Arc::new(LiveSegmentProgress::new(segs, payload_len as u64));
+        let (_tx, rx) = watch::channel(false);
+
+        let client = build_raw_parallel_client("PikRushKeepAliveTest/1.0", None).unwrap();
+        let res = run_http_download_with_chunk_cap(
+            client.clone(),
+            format!("http://{proxy_addr}/stream18"),
+            out_file.clone(),
+            part_file,
+            payload_len as u64,
+            true,
+            2,
+            64,
+            HashMap::new(),
+            prog,
+            Arc::new(crate::ratelimit::RateLimiter::new(0)),
+            rx.clone(),
+            Some(YOUTUBE_MAX_RANGE_CHUNK_BYTES),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, HttpRunOutcome::Completed { .. }));
+        assert_eq!(req_count.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            tcp_accepts.load(Ordering::Relaxed),
+            1,
+            "all 3 consecutive 8 MiB sub-ranges MUST reuse ONE persistent HTTP/1.1 Keep-Alive TCP socket"
+        );
+        assert_eq!(tokio::fs::read(&out_file).await.unwrap(), *payload);
+
+        // 2. Verify out-of-order streaming HLS RAM stitcher produces exact sequential bytes
+        let hls_dir = tmp.path().join("hls_out");
+        let hls_prog = Arc::new(LiveSegmentProgress::new(Vec::new(), 0));
+        let mut settings = EngineSettings::default();
+        settings.download_dir = hls_dir.to_string_lossy().to_string();
+        let hls_res = run_hls_download(
+            client,
+            format!("http://{backend_addr}/reorder.m3u8"),
+            hls_dir,
+            "reordered.mp4".to_string(),
+            8,
+            2,
+            HashMap::new(),
+            settings,
+            None,
+            hls_prog,
+            Arc::new(crate::ratelimit::RateLimiter::new(0)),
+            rx,
+        )
+        .await
+        .unwrap();
+        match hls_res {
+            HttpRunOutcome::Completed {
+                file_path,
+                total_bytes,
+            } => {
+                assert_eq!(total_bytes, 8 * 4096);
+                let stitched = tokio::fs::read(&file_path).await.unwrap();
+                assert_eq!(stitched.len(), 8 * 4096);
+                for i in 0..8usize {
+                    let expected = vec![(i as u8) + 1; 4096];
+                    assert_eq!(
+                        &stitched[i * 4096..(i + 1) * 4096],
+                        &expected[..],
+                        "HLS segment #{i} must be stitched in exact sequential order"
+                    );
+                }
+            }
+            HttpRunOutcome::Paused => panic!("expected HLS Completed"),
+        }
+
+        proxy_srv.abort();
+        backend_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_torrent_search_bep15_udp_bep48_http_scrape_and_dead_filter() {
+        use crate::model::{SearchSourceKind, TorrentSearchRequest, TorrentSearchSource};
+        use crate::torrent_search::{check_magnets_health, search_torrents};
+        use tokio::net::UdpSocket;
+
+        let hash_hot_hex = "1111111111111111111111111111111111111111";
+        let hash_alive_hex = "2222222222222222222222222222222222222222";
+        let hash_dead_hex = "deaddeaddeaddeaddeaddeaddeaddeaddeaddead";
+
+        let hash_hot_bytes = [0x11u8; 20];
+        let hash_alive_bytes = [0x22u8; 20];
+        let hash_dead_bytes = [0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad];
+
+        // 1. Real local BEP-15 UDP Tracker (reports HASH_HOT = 85 seeders, HASH_DEAD = 0 seeders)
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_sock.local_addr().unwrap();
+        let udp_srv = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+                if n < 16 {
+                    continue;
+                }
+                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let tx = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+                if action == 0 {
+                    let mut resp = [0u8; 16];
+                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(&tx.to_be_bytes());
+                    resp[8..16].copy_from_slice(&0x1234_5678_9abc_def0u64.to_be_bytes());
+                    let _ = udp_sock.send_to(&resp, peer).await;
+                } else if action == 2 {
+                    let count = (n - 16) / 20;
+                    let mut resp = Vec::with_capacity(8 + count * 12);
+                    resp.extend_from_slice(&2u32.to_be_bytes());
+                    resp.extend_from_slice(&tx.to_be_bytes());
+                    for i in 0..count {
+                        let h = &buf[16 + i * 20..16 + (i + 1) * 20];
+                        let (seeds, completed, leech) = if h == hash_hot_bytes {
+                            (85u32, 900u32, 14u32)
+                        } else {
+                            (0u32, 0u32, 0u32)
+                        };
+                        resp.extend_from_slice(&seeds.to_be_bytes());
+                        resp.extend_from_slice(&completed.to_be_bytes());
+                        resp.extend_from_slice(&leech.to_be_bytes());
+                    }
+                    let _ = udp_sock.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        // 2. Real local BEP-48 HTTP `/scrape` + Torznab XML + Generic JSON + Archive.org JSON server
+        let app = Router::new()
+            .route(
+                "/scrape",
+                get(move || async move {
+                    // Build valid bencode: d5:filesd20:<alive>d8:completei12e10:downloadedi45e10:incompletei3ee20:<dead>d8:completei0e10:downloadedi2e10:incompletei0eeee
+                    let mut b = Vec::new();
+                    b.extend_from_slice(b"d5:filesd");
+                    b.extend_from_slice(b"20:");
+                    b.extend_from_slice(&hash_alive_bytes);
+                    b.extend_from_slice(b"d8:completei12e10:downloadedi45e10:incompletei3ee");
+                    b.extend_from_slice(b"20:");
+                    b.extend_from_slice(&hash_dead_bytes);
+                    b.extend_from_slice(b"d8:completei0e10:downloadedi2e10:incompletei0ee");
+                    b.extend_from_slice(b"ee");
+                    (StatusCode::OK, Body::from(b))
+                }),
+            )
+            .route(
+                "/torznab",
+                get(move || async move {
+                    format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+                        <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+                          <channel>
+                            <item>
+                              <title>Ubuntu 24.04.2 LTS Desktop amd64</title>
+                              <pubDate>2026-12-20</pubDate>
+                              <size>6291456000</size>
+                              <torznab:attr name="infohash" value="{hash_hot_hex}"/>
+                              <torznab:attr name="seeders" value="5"/>
+                              <torznab:attr name="peers" value="7"/>
+                            </item>
+                            <item>
+                              <title>Stale Dead Archive ISO</title>
+                              <pubDate>2020-01-01</pubDate>
+                              <size>104857600</size>
+                              <torznab:attr name="infohash" value="{hash_dead_hex}"/>
+                              <torznab:attr name="seeders" value="3"/>
+                            </item>
+                          </channel>
+                        </rss>"#
+                    )
+                }),
+            )
+            .route(
+                "/json",
+                get(move || async move {
+                    serde_json::json!({
+                        "results": [
+                            {
+                                "title": "Ubuntu 24.04.2 LTS Desktop amd64 (Official Mirror)",
+                                "info_hash": hash_hot_hex,
+                                "size": "6.0 GB",
+                                "seeders": 10
+                            },
+                            {
+                                "title": "Blender Open Movie 4K Pack",
+                                "info_hash": hash_alive_hex,
+                                "size": "2.5 GB",
+                                "seeders": 2
+                            }
+                        ]
+                    })
+                    .to_string()
+                }),
+            )
+            .route(
+                "/archive",
+                get(|| async {
+                    serde_json::json!({
+                        "response": {
+                            "docs": [
+                                {
+                                    "identifier": "blender-open-movie-demo",
+                                    "title": "Big Buck Bunny 4K Open Movie",
+                                    "item_size": 734003200u64,
+                                    "downloads": 50000,
+                                    "publicdate": "2025-05-01T00:00:00Z",
+                                    "mediatype": "movies"
+                                }
+                            ]
+                        }
+                    })
+                    .to_string()
+                }),
+            );
+
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_srv = tokio::spawn(async move {
+            axum::serve(http_listener, app).await.unwrap();
+        });
+
+        let sources = vec![
+            TorrentSearchSource {
+                id: "mock-torznab".into(),
+                name: "Mock Torznab".into(),
+                kind: SearchSourceKind::Torznab,
+                url_template: format!("http://{http_addr}/torznab?q={{query}}"),
+                api_key: "secret".into(),
+                enabled: true,
+                builtin: false,
+            },
+            TorrentSearchSource {
+                id: "mock-json".into(),
+                name: "Mock JSON".into(),
+                kind: SearchSourceKind::Json,
+                url_template: format!("http://{http_addr}/json?q={{query}}"),
+                api_key: String::new(),
+                enabled: true,
+                builtin: false,
+            },
+            TorrentSearchSource {
+                id: "mock-archive".into(),
+                name: "Mock Archive".into(),
+                kind: SearchSourceKind::ArchiveOrg,
+                url_template: format!("http://{http_addr}/archive?q={{query}}"),
+                api_key: String::new(),
+                enabled: true,
+                builtin: true,
+            },
+        ];
+
+        let trackers = vec![
+            format!("udp://{udp_addr}/announce"),
+            format!("http://{http_addr}/announce"),
+        ];
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let res = search_torrents(
+            &client,
+            &sources,
+            &TorrentSearchRequest {
+                query: "ubuntu".into(),
+                filter_dead: true,
+                verify_live_trackers: true,
+                min_seeders: 1,
+                sort_by: "seeders".into(),
+                source_ids: None,
+            },
+            &trackers,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.total_found, 4, "4 unique items across 3 sources after deduplicating HASH_HOT");
+        assert_eq!(res.filtered_dead_count, 1, "HASH_DEAD verified 0 seeders must be auto-filtered");
+        assert_eq!(res.results.len(), 3);
+        assert!(
+            !res.results.iter().any(|r| r.info_hash == hash_dead_hex),
+            "dead torrent must NOT appear in filtered results"
+        );
+
+        let top = &res.results[0];
+        assert_eq!(top.info_hash, hash_hot_hex);
+        assert_eq!(top.seeders, 85, "live BEP-15 UDP scrape must override stale source seeders");
+        assert_eq!(top.health, "hot");
+        assert!(top.swarm_verified);
+        assert!(top.source_name.contains("Mock Torznab") && top.source_name.contains("Mock JSON"));
+        assert!(top.magnet.contains("127.0.0.1"), "live responding tracker must be injected into magnet");
+
+        let alive = res
+            .results
+            .iter()
+            .find(|r| r.info_hash == hash_alive_hex)
+            .expect("HASH_ALIVE must be present");
+        assert_eq!(alive.seeders, 12, "live BEP-48 HTTP bencode scrape must populate seeders=12");
+        assert_eq!(alive.health, "alive");
+        assert!(alive.size_bytes > 2 * 1024 * 1024 * 1024);
+
+        // 3. Batch Magnet Health Check API
+        let batch = check_magnets_health(
+            &client,
+            &format!("magnet:?xt=urn:btih:{hash_dead_hex}&dn=DeadOne\n{hash_hot_hex}\n"),
+            &trackers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].info_hash, hash_hot_hex);
+        assert_eq!(batch[0].health, "hot");
+        assert_eq!(batch[0].seeders, 85);
+        assert_eq!(batch[1].info_hash, hash_dead_hex);
+        assert_eq!(batch[1].health, "dead");
+        assert_eq!(batch[1].seeders, 0);
+        assert!(batch[1].verified);
+
+        udp_srv.abort();
+        http_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_torrent_only_rss_enrichment_and_webseed_health() {
+        use crate::model::{SearchSourceKind, TorrentSearchRequest, TorrentSearchSource};
+        use crate::torrent_search::search_torrents;
+        use tokio::net::UdpSocket;
+
+        // Helper to build a valid minimal single-file bencoded `.torrent`
+        fn make_torrent(name: &str, length: u64, announce: &str, webseed: Option<&str>) -> Vec<u8> {
+            let piece_hash = [0xABu8; 20];
+            let mut out = Vec::new();
+            out.extend_from_slice(b"d");
+            out.extend_from_slice(format!("8:announce{}:{}", announce.len(), announce).as_bytes());
+            out.extend_from_slice(b"4:infod");
+            out.extend_from_slice(format!("6:lengthi{}e", length).as_bytes());
+            out.extend_from_slice(format!("4:name{}:{}", name.len(), name).as_bytes());
+            out.extend_from_slice(b"12:piece lengthi262144e6:pieces20:");
+            out.extend_from_slice(&piece_hash);
+            out.extend_from_slice(b"e");
+            if let Some(ws) = webseed {
+                out.extend_from_slice(format!("8:url-listl{}:{}e", ws.len(), ws).as_bytes());
+            }
+            out.extend_from_slice(b"e");
+            out
+        }
+
+        // Start a mock BEP-15 UDP tracker that is ONLY referenced inside the `.torrent` files (NOT in caller trackers!)
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_sock.local_addr().unwrap();
+        let announce_url = format!("udp://{udp_addr}/announce");
+
+        let t_hot = make_torrent(
+            "blender-5.2.6-windows-x64.msi",
+            365_000_000,
+            &announce_url,
+            Some("https://mirror.example.org/blender.msi"),
+        );
+        let t_webseed_only = make_torrent(
+            "blender-5.2.6-portable.zip",
+            410_000_000,
+            &announce_url,
+            Some("https://mirror.example.org/blender.zip"),
+        );
+        let t_dead_no_webseed = make_torrent(
+            "blender-1.0-dead.tar.gz",
+            50_000_000,
+            &announce_url,
+            None,
+        );
+
+        let hash_hot_meta = librqbit::torrent_from_bytes(&t_hot).unwrap();
+        let hash_hot_bytes = hash_hot_meta.info_hash.0;
+        let hash_hot_hex = hash_hot_meta.info_hash.as_string().to_ascii_lowercase();
+
+        let hash_ws_meta = librqbit::torrent_from_bytes(&t_webseed_only).unwrap();
+        let hash_ws_bytes = hash_ws_meta.info_hash.0;
+        let hash_ws_hex = hash_ws_meta.info_hash.as_string().to_ascii_lowercase();
+
+        let hash_dead_meta = librqbit::torrent_from_bytes(&t_dead_no_webseed).unwrap();
+        let hash_dead_bytes = hash_dead_meta.info_hash.0;
+        let hash_dead_hex = hash_dead_meta.info_hash.as_string().to_ascii_lowercase();
+
+        let udp_srv = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let conn_id: u64 = 0xCAFE_BABE_1122_3344;
+            for _ in 0..8 {
+                let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                if n < 16 {
+                    continue;
+                }
+                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let tx_id = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+                if action == 0 {
+                    let mut resp = [0u8; 16];
+                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(&tx_id.to_be_bytes());
+                    resp[8..16].copy_from_slice(&conn_id.to_be_bytes());
+                    let _ = udp_sock.send_to(&resp, peer).await;
+                } else if action == 2 {
+                    let count = (n - 16) / 20;
+                    let mut resp = Vec::with_capacity(8 + count * 12);
+                    resp.extend_from_slice(&2u32.to_be_bytes());
+                    resp.extend_from_slice(&tx_id.to_be_bytes());
+                    for i in 0..count {
+                        let h = &buf[16 + i * 20..16 + (i + 1) * 20];
+                        let (s, c, l): (u32, u32, u32) = if h == hash_hot_bytes {
+                            (42, 999, 6)
+                        } else if h == hash_ws_bytes || h == hash_dead_bytes {
+                            (0, 10, 0)
+                        } else {
+                            (0, 0, 0)
+                        };
+                        resp.extend_from_slice(&s.to_be_bytes());
+                        resp.extend_from_slice(&c.to_be_bytes());
+                        resp.extend_from_slice(&l.to_be_bytes());
+                    }
+                    let _ = udp_sock.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let t_hot_c = t_hot.clone();
+        let t_ws_c = t_webseed_only.clone();
+        let t_dead_c = t_dead_no_webseed.clone();
+
+        let app = Router::new()
+            .route(
+                "/feed.xml",
+                get(move || async move {
+                    format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+                        <rss version="2.0"><channel>
+                          <item>
+                            <title>Blender 5.2.6 - Windows (Installer - msi)</title>
+                            <link>http://{http_addr}/hot.torrent</link>
+                          </item>
+                          <item>
+                            <title>Blender 5.2.6 - Windows (Portable)</title>
+                            <link>http://{http_addr}/webseed.torrent</link>
+                          </item>
+                          <item>
+                            <title>Blender 1.0 - Dead Legacy Archive</title>
+                            <link>http://{http_addr}/dead.torrent</link>
+                          </item>
+                        </channel></rss>"#
+                    )
+                }),
+            )
+            .route("/hot.torrent", get(move || async move { t_hot_c.clone() }))
+            .route("/webseed.torrent", get(move || async move { t_ws_c.clone() }))
+            .route("/dead.torrent", get(move || async move { t_dead_c.clone() }));
+
+        let http_srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let sources = vec![TorrentSearchSource {
+            id: "mock-foss".into(),
+            name: "Mock FOSS RSS".into(),
+            kind: SearchSourceKind::Rss,
+            url_template: format!("http://{http_addr}/feed.xml"),
+            api_key: String::new(),
+            enabled: true,
+            builtin: true,
+        }];
+
+        // Pass an unused non-listening tracker in caller list so ONLY the tracker discovered inside `.torrent` responds!
+        let caller_trackers = vec!["http://127.0.0.1:1/announce".to_string()];
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let res = search_torrents(
+            &client,
+            &sources,
+            &TorrentSearchRequest {
+                query: "blender".into(),
+                filter_dead: true,
+                verify_live_trackers: true,
+                min_seeders: 1,
+                sort_by: "seeders".into(),
+                source_ids: None,
+            },
+            &caller_trackers,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.total_found, 3);
+        assert_eq!(res.filtered_dead_count, 1, "0-seeder torrent without WebSeed must be filtered out");
+        assert_eq!(res.results.len(), 2);
+        assert!(!res.results.iter().any(|r| r.info_hash == hash_dead_hex));
+
+        // Top result: enriched from `.torrent` with exact info_hash, size, embedded tracker, and 42 live seeders!
+        let hot = &res.results[0];
+        assert_eq!(hot.info_hash, hash_hot_hex);
+        assert_eq!(hot.size_bytes, 365_000_000);
+        assert_eq!(hot.seeders, 42);
+        assert_eq!(hot.health, "hot");
+        assert!(hot.swarm_verified);
+        assert!(hot.magnet.contains(&hash_hot_hex));
+        assert!(hot.magnet.contains("127.0.0.1"));
+
+        // Second result: 0 BT seeders, BUT confirmed BEP-19 `url-list` WebSeed keeps it alive & downloadable!
+        let ws = &res.results[1];
+        assert_eq!(ws.info_hash, hash_ws_hex);
+        assert_eq!(ws.size_bytes, 410_000_000);
+        assert_eq!(ws.seeders, 0);
+        assert_eq!(ws.health, "alive");
+
+        udp_srv.abort();
+        http_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_expired_link_refresh_resume_checksum_zip_and_categorize() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Build a real in-memory ZIP payload (> 1.5 MiB so pause captures partial `.pikrush.part`)
+        let raw_inner: Vec<u8> = (0..(1_800_000usize))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let zip_bytes: Vec<u8> = {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                zw.start_file("hello.bin", opts).unwrap();
+                zw.write_all(&raw_inner).unwrap();
+                zw.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        let payload = Arc::new(zip_bytes);
+        let expired_flag = Arc::new(AtomicBool::new(false));
+        let wrong_size = Arc::new(vec![0x11u8; 4096]);
+
+        let p_old = payload.clone();
+        let exp_c = expired_flag.clone();
+        let p_new = payload.clone();
+        let p_wrong = wrong_size.clone();
+
+        let app = Router::new()
+            .route(
+                "/old/bundle.zip",
+                get(move |headers: HeaderMap| {
+                    let data = p_old.clone();
+                    let exp = exp_c.clone();
+                    async move {
+                        if exp.load(Ordering::Relaxed) {
+                            return (StatusCode::FORBIDDEN, HeaderMap::new(), Body::from("expired"))
+                                .into_response();
+                        }
+                        let total = data.len();
+                        if let Some(rv) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                            if let Some(spec) = rv.strip_prefix("bytes=") {
+                                let mut parts = spec.split('-');
+                                let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                                let end: usize = parts
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(total - 1)
+                                    .min(total - 1);
+                                // Throttle slightly so pause catches mid-flight bytes
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                let slice = data[start..=end].to_vec();
+                                let mut rh = HeaderMap::new();
+                                rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                                rh.insert(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                                );
+                                rh.insert(
+                                    header::CONTENT_LENGTH,
+                                    slice.len().to_string().parse().unwrap(),
+                                );
+                                return (StatusCode::PARTIAL_CONTENT, rh, Body::from(slice))
+                                    .into_response();
+                            }
+                        }
+                        let mut rh = HeaderMap::new();
+                        rh.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                        rh.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+                        (StatusCode::OK, rh, Body::from((*data).clone())).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/fresh/bundle.zip",
+                get(move |headers: HeaderMap| {
+                    let data = p_new.clone();
+                    async move { serve_range_file(State(data), headers).await }
+                }),
+            )
+            .route(
+                "/wrong/bundle.zip",
+                get(move |headers: HeaderMap| {
+                    let data = p_wrong.clone();
+                    async move { serve_range_file(State(data), headers).await }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = dl_dir.to_string_lossy().to_string();
+        settings.auto_categorize = true;
+        settings.auto_extract_zip = false;
+        settings.disk_space_check = true;
+        mgr.update_settings(settings).await.unwrap();
+
+        let created = mgr
+            .add_tasks(AddTaskRequest {
+                source: format!("http://{addr}/old/bundle.zip"),
+                threads: Some(4),
+                start_immediately: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tid = created[0].id.clone();
+
+        // Wait until `.pikrush.part` is created and at least one chunk is written, then pause
+        for _ in 0..80 {
+            let t = mgr.list_tasks().await.into_iter().find(|x| x.id == tid).unwrap();
+            if t.status == TaskStatus::Downloading && t.temp_path.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        mgr.pause_task(&tid).await.unwrap();
+        // Now expire the old URL!
+        expired_flag.store(true, Ordering::Relaxed);
+
+        // 1. Mismatched-size URL must be safely rejected
+        let bad = mgr
+            .refresh_task_source(RefreshTaskSourceRequest {
+                task_id: tid.clone(),
+                new_source: format!("http://{addr}/wrong/bundle.zip"),
+                headers: None,
+            })
+            .await;
+        assert!(bad.is_err(), "mismatched Content-Length refresh URL must be rejected");
+
+        // 2. Refresh with fresh valid URL & resume to byte-exact completion!
+        mgr.refresh_task_source(RefreshTaskSourceRequest {
+            task_id: tid.clone(),
+            new_source: format!("http://{addr}/fresh/bundle.zip"),
+            headers: None,
+        })
+        .await
+        .unwrap();
+
+        let mut completed_task = None;
+        for _ in 0..120 {
+            let t = mgr.list_tasks().await.into_iter().find(|x| x.id == tid).unwrap();
+            if t.status == TaskStatus::Completed {
+                completed_task = Some(t);
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("refreshed task failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let done = completed_task.expect("refreshed task did not complete");
+        let fp = std::path::PathBuf::from(done.file_path.as_ref().unwrap());
+        assert!(
+            fp.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("压缩包"),
+            "auto_categorize must place .zip inside 压缩包/ subfolder (got {:?})",
+            fp
+        );
+        assert_eq!(tokio::fs::read(&fp).await.unwrap(), *payload);
+
+        // 3. Verify SHA-256 & MD5 checksum calculation + matching
+        let csum = mgr.verify_task_checksum(&tid, None).await.unwrap();
+        assert_eq!(csum.file_size, payload.len() as u64);
+        assert_eq!(csum.sha256.len(), 64);
+        assert_eq!(csum.md5.len(), 32);
+        let verified = mgr
+            .verify_task_checksum(&tid, Some(csum.sha256.to_uppercase()))
+            .await
+            .unwrap();
+        assert_eq!(verified.matched, Some(true));
+        assert_eq!(verified.matched_algorithm.as_deref(), Some("SHA-256"));
+
+        // 4. Verify safe ZIP extraction
+        let ex = mgr.extract_task_archive(&tid).await.unwrap();
+        assert_eq!(ex.extracted_files, 1);
+        let extracted_bin = std::path::PathBuf::from(&ex.output_dir).join("hello.bin");
+        assert_eq!(tokio::fs::read(&extracted_bin).await.unwrap(), raw_inner);
+
+        // 5. Verify disk_free_bytes is populated in snapshot
+        let snap = mgr.snapshot().await;
+        assert!(snap.stats.disk_free_bytes > 0);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_webdav_propfind_listing_and_authenticated_download() {
+        use axum::routing::any;
+        use base64::Engine as _;
+
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("alice:secret123")
+        );
+        let dav_file_bytes = Arc::new(vec![0x42u8; 512 * 1024]);
+
+        let auth_c1 = expected_auth.clone();
+        let auth_c2 = expected_auth.clone();
+        let file_c = dav_file_bytes.clone();
+
+        let app = Router::new()
+            .route(
+                "/dav/",
+                any(move |req: axum::http::Request<Body>| {
+                    let auth = auth_c1.clone();
+                    async move {
+                        let got = req
+                            .headers()
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if got != auth {
+                            return (StatusCode::UNAUTHORIZED, "auth required").into_response();
+                        }
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+                        <D:multistatus xmlns:D="DAV:">
+                          <D:response>
+                            <D:href>/dav/</D:href>
+                            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+                          </D:response>
+                          <D:response>
+                            <D:href>/dav/Movies/</D:href>
+                            <D:propstat><D:prop>
+                              <D:displayname>Movies</D:displayname>
+                              <D:resourcetype><D:collection/></D:resourcetype>
+                            </D:prop></D:propstat>
+                          </D:response>
+                          <D:response>
+                            <D:href>/dav/sample.bin</D:href>
+                            <D:propstat><D:prop>
+                              <D:displayname>sample.bin</D:displayname>
+                              <D:resourcetype/>
+                              <D:getcontentlength>524288</D:getcontentlength>
+                              <D:getlastmodified>Sat, 26 Dec 2026 10:00:00 GMT</D:getlastmodified>
+                            </D:prop></D:propstat>
+                          </D:response>
+                        </D:multistatus>"#;
+                        (StatusCode::MULTI_STATUS, xml).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/dav/sample.bin",
+                get(move |headers: HeaderMap| {
+                    let auth = auth_c2.clone();
+                    let data = file_c.clone();
+                    async move {
+                        let got = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if got != auth {
+                            return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Body::empty())
+                                .into_response();
+                        }
+                        serve_range_file(State(data), headers).await.into_response()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.download_dir = dl_dir.to_string_lossy().to_string();
+        settings.webdav_profiles = vec![WebDavProfile {
+            id: "nas-1".into(),
+            name: "测试 Alist NAS".into(),
+            base_url: format!("http://{addr}/dav"),
+            username: "alice".into(),
+            password: "secret123".into(),
+            root_path: String::new(),
+        }];
+        mgr.update_settings(settings).await.unwrap();
+
+        let listed = mgr
+            .list_webdav(WebDavListRequest {
+                profile_id: "nas-1".into(),
+                path: "/".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.entries.len(), 2);
+        assert!(listed.entries[0].is_dir && listed.entries[0].name == "Movies");
+        assert!(!listed.entries[1].is_dir && listed.entries[1].name == "sample.bin");
+        assert_eq!(listed.entries[1].size_bytes, 524_288);
+
+        let tasks = mgr
+            .download_webdav_files(WebDavDownloadRequest {
+                profile_id: "nas-1".into(),
+                paths: vec!["/sample.bin".into()],
+                save_dir: None,
+            })
+            .await
+            .unwrap();
+        let tid = tasks[0].id.clone();
+
+        let mut done_path = None;
+        for _ in 0..100 {
+            let t = mgr.list_tasks().await.into_iter().find(|x| x.id == tid).unwrap();
+            if t.status == TaskStatus::Completed {
+                done_path = t.file_path;
+                break;
+            }
+            if t.status == TaskStatus::Error {
+                panic!("webdav download failed: {:?}", t.error_message);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let fp = done_path.expect("webdav download did not complete");
+        assert_eq!(tokio::fs::read(fp).await.unwrap(), *dav_file_bytes);
+
+        mgr.shutdown().await;
     }
 }

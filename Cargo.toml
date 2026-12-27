@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.7"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 
@@ -32,3 +32,9 @@ percent-encoding = "2.3"
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tower-http = { version = "0.6", features = ["fs", "cors"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -106,6 +106,15 @@ pub struct DownloadTask {
     /// Optional non-error transient stage note (e.g., auto-provisioning yt-dlp/ffmpeg or lossless merging).
     #[serde(default)]
     pub status_note: Option<String>,
+    /// Queue priority (higher number runs first; default 0).
+    #[serde(default)]
+    pub priority: i32,
+    /// Download subtitles alongside YouTube/yt-dlp videos.
+    #[serde(default)]
+    pub download_subtitles: bool,
+    /// Save or embed cover thumbnail alongside YouTube/yt-dlp videos.
+    #[serde(default)]
+    pub embed_thumbnail: bool,
     pub retry_count: u32,
     pub max_retries: u32,
     pub error_message: Option<String>,
@@ -141,7 +150,7 @@ fn default_true() -> bool {
 }
 
 fn default_disk_cache_mb() -> u32 {
-    64
+    128
 }
 
 fn default_cf_mode() -> String {
@@ -156,6 +165,14 @@ fn default_update_repo() -> String {
     "kaiyang-gif/pikrush".to_string()
 }
 
+fn default_post_complete_action() -> String {
+    "none".to_string()
+}
+
+fn default_quiet_mode_speed_bps() -> u64 {
+    2 * 1024 * 1024 // 2 MB/s low-interference gaming/streaming mode
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     pub download_dir: String,
@@ -163,7 +180,7 @@ pub struct EngineSettings {
     /// When empty, temporary cache files are placed next to target files in `download_dir`.
     #[serde(default)]
     pub cache_dir: String,
-    /// Total in-memory disk write cache budget in MiB (8..=512, default 64 MiB).
+    /// Total in-memory disk write cache budget in MiB (8..=512, default 128 MiB).
     /// Distributed across HTTP segment workers and passed to aria2c `--disk-cache`.
     #[serde(default = "default_disk_cache_mb")]
     pub disk_cache_mb: u32,
@@ -194,7 +211,7 @@ pub struct EngineSettings {
     /// Optional SOCKS5/HTTP proxy for BitTorrent peer/tracker traffic, e.g. socks5://127.0.0.1:7890
     #[serde(default)]
     pub bt_proxy_url: String,
-    /// Prefer embedded aria2c BitTorrent engine with forced RC4 encryption and dual-stack DHT.
+    /// Prefer embedded aria2c BitTorrent engine with compatible MSE/PE encryption and dual-stack DHT.
     #[serde(default = "default_true")]
     pub use_aria2_bt: bool,
     /// Force BitTorrent protocol encryption (MSE/PE) to bypass ISP DPI throttling.
@@ -224,10 +241,84 @@ pub struct EngineSettings {
     /// Browser cookie auto-import policy for YouTube: "auto" | "none" | "firefox" | "edge" | "chrome".
     #[serde(default = "default_youtube_cookies_browser")]
     pub youtube_cookies_browser: String,
+    /// Configured torrent/magnet search engines (built-in legal open archives + user custom Torznab/Jackett/Prowlarr/RSS/JSON sources).
+    #[serde(default = "default_search_sources")]
+    pub search_sources: Vec<TorrentSearchSource>,
+    /// Automatically sort downloaded files into category subfolders (安装包/视频/音频/压缩包/文档/图片).
+    #[serde(default)]
+    pub auto_categorize: bool,
+    /// Verify target & cache drive free space before starting large downloads.
+    #[serde(default = "default_true")]
+    pub disk_space_check: bool,
+    /// Automatically extract completed `.zip` archives into a sibling folder.
+    #[serde(default)]
+    pub auto_extract_zip: bool,
+    /// Show notification when downloads finish.
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
+    /// Play subtle obsidian-gold completion chime when downloads finish.
+    #[serde(default = "default_true")]
+    pub sound_on_complete: bool,
+    /// Action after all active downloads finish: "none" | "sleep" | "shutdown".
+    #[serde(default = "default_post_complete_action")]
+    pub post_complete_action: String,
+    /// Target speed limit (bytes/s) when one-click Quiet Mode is toggled on in HeaderBar.
+    #[serde(default = "default_quiet_mode_speed_bps")]
+    pub quiet_mode_speed_bps: u64,
+    /// Launch PikRush silently in system tray on Windows sign-in (`HKCU\...\Run`).
+    #[serde(default)]
+    pub auto_start_windows: bool,
+    /// Associate `magnet:` links and `.torrent` files with PikRush on Windows (`HKCU\Software\Classes`).
+    #[serde(default)]
+    pub register_bt_protocols: bool,
+    /// Default: download Chinese/English subtitles (`.srt`) alongside YouTube videos.
+    #[serde(default)]
+    pub download_subtitles: bool,
+    /// Default: save cover thumbnail alongside YouTube videos.
+    #[serde(default)]
+    pub embed_thumbnail: bool,
+    /// Saved WebDAV / Alist / NAS personal cloud mount profiles.
+    #[serde(default)]
+    pub webdav_profiles: Vec<WebDavProfile>,
 }
 
 fn default_youtube_cookies_browser() -> String {
     "auto".to_string()
+}
+
+pub const ARCHIVE_ORG_URL_LEGACY: &str = "https://archive.org/advancedsearch.php?q=({query})+AND+format:BitTorrent&fl[]=identifier,title,item_size,downloads,publicdate,mediatype,btih&sort[]=downloads+desc&rows=35&output=json";
+pub const ARCHIVE_ORG_URL_V2: &str = "https://archive.org/advancedsearch.php?q=(title:({query})+OR+identifier:({query})+OR+creator:({query}))+AND+format:BitTorrent&fl[]=identifier,title,item_size,downloads,publicdate,mediatype,btih&sort[]=downloads+desc&rows=40&output=json";
+
+pub fn default_search_sources() -> Vec<TorrentSearchSource> {
+    vec![
+        TorrentSearchSource {
+            id: "archive-org".to_string(),
+            name: "Internet Archive 公开档案库".to_string(),
+            kind: SearchSourceKind::ArchiveOrg,
+            url_template: ARCHIVE_ORG_URL_V2.to_string(),
+            api_key: String::new(),
+            enabled: true,
+            builtin: true,
+        },
+        TorrentSearchSource {
+            id: "academic-torrents".to_string(),
+            name: "Academic Torrents 开源数据集".to_string(),
+            kind: SearchSourceKind::Rss,
+            url_template: "https://academictorrents.com/browse.php?search={query}&format=rss".to_string(),
+            api_key: String::new(),
+            enabled: true,
+            builtin: true,
+        },
+        TorrentSearchSource {
+            id: "foss-torrents".to_string(),
+            name: "FOSS Torrents 开源镜像".to_string(),
+            kind: SearchSourceKind::Rss,
+            url_template: "https://fosstorrents.com/feed/torrents.xml".to_string(),
+            api_key: String::new(),
+            enabled: true,
+            builtin: true,
+        },
+    ]
 }
 
 impl Default for EngineSettings {
@@ -267,8 +358,126 @@ impl Default for EngineSettings {
             update_repo: default_update_repo(),
             youtube_cookies_path: String::new(),
             youtube_cookies_browser: default_youtube_cookies_browser(),
+            search_sources: default_search_sources(),
+            auto_categorize: false,
+            disk_space_check: true,
+            auto_extract_zip: false,
+            notify_on_complete: true,
+            sound_on_complete: true,
+            post_complete_action: default_post_complete_action(),
+            quiet_mode_speed_bps: default_quiet_mode_speed_bps(),
+            auto_start_windows: false,
+            register_bt_protocols: false,
+            download_subtitles: false,
+            embed_thumbnail: false,
+            webdav_profiles: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSourceKind {
+    ArchiveOrg,
+    Torznab,
+    Rss,
+    Json,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentSearchSource {
+    pub id: String,
+    pub name: String,
+    pub kind: SearchSourceKind,
+    pub url_template: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentSearchRequest {
+    pub query: String,
+    #[serde(default = "default_true")]
+    pub filter_dead: bool,
+    #[serde(default = "default_true")]
+    pub verify_live_trackers: bool,
+    #[serde(default = "default_min_seeders")]
+    pub min_seeders: u32,
+    #[serde(default = "default_sort_seeders")]
+    pub sort_by: String,
+    #[serde(default)]
+    pub source_ids: Option<Vec<String>>,
+}
+
+fn default_min_seeders() -> u32 {
+    1
+}
+
+fn default_sort_seeders() -> String {
+    "seeders".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentSearchResult {
+    pub title: String,
+    pub info_hash: String,
+    pub magnet: String,
+    #[serde(default)]
+    pub torrent_url: Option<String>,
+    pub size_bytes: u64,
+    pub seeders: u32,
+    pub leechers: u32,
+    pub completed: u32,
+    pub swarm_verified: bool,
+    /// "hot" (>=20 seeders) | "alive" (>=1 seeder) | "dead" (0 seeders) | "unknown"
+    pub health: String,
+    pub source_name: String,
+    pub category: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchSourceStat {
+    pub source_id: String,
+    pub source_name: String,
+    pub count: usize,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentSearchResponse {
+    pub query: String,
+    pub results: Vec<TorrentSearchResult>,
+    pub total_found: usize,
+    pub filtered_dead_count: usize,
+    pub verified_swarm_count: usize,
+    pub elapsed_ms: u64,
+    pub source_stats: Vec<SearchSourceStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckMagnetsHealthRequest {
+    /// One or more magnet URIs or 40-char info hashes separated by newlines.
+    pub sources: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MagnetHealthItem {
+    pub title: String,
+    pub info_hash: String,
+    pub magnet: String,
+    pub seeders: u32,
+    pub leechers: u32,
+    pub completed: u32,
+    pub verified: bool,
+    pub health: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,7 +526,7 @@ pub struct UpdateProgressEvent {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddTaskRequest {
     /// One or more URLs / Magnet links separated by newlines.
     pub source: String,
@@ -337,6 +546,116 @@ pub struct AddTaskRequest {
     /// How to handle links that duplicate an existing task (None defaults to Rename for API compat).
     #[serde(default)]
     pub duplicate_policy: Option<DuplicatePolicy>,
+    /// Optional override: download Chinese/English subtitles (`.srt`) alongside video.
+    #[serde(default)]
+    pub download_subtitles: Option<bool>,
+    /// Optional override: save cover thumbnail alongside video.
+    #[serde(default)]
+    pub embed_thumbnail: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshTaskSourceRequest {
+    pub task_id: String,
+    pub new_source: String,
+    #[serde(default)]
+    pub headers: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChecksumResult {
+    pub file_path: String,
+    pub file_size: u64,
+    pub sha256: String,
+    pub md5: String,
+    #[serde(default)]
+    pub expected: Option<String>,
+    #[serde(default)]
+    pub matched: Option<bool>,
+    #[serde(default)]
+    pub matched_algorithm: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractArchiveResult {
+    pub archive_path: String,
+    pub output_dir: String,
+    pub extracted_files: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDavProfile {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDavEntry {
+    pub name: String,
+    pub path: String,
+    pub download_url: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub modified_at: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDavListRequest {
+    pub profile_id: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDavListResponse {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub current_path: String,
+    pub entries: Vec<WebDavEntry>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDavDownloadRequest {
+    pub profile_id: String,
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub save_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistEntry {
+    pub index: usize,
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub duration_sec: Option<u64>,
+    #[serde(default)]
+    pub uploader: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistInspectResponse {
+    pub title: String,
+    #[serde(default)]
+    pub uploader: Option<String>,
+    pub webpage_url: String,
+    pub entries: Vec<PlaylistEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,6 +708,12 @@ pub struct GlobalStats {
     /// Whether Cloudflare Worker direct-link acceleration is configured and active
     #[serde(default)]
     pub cf_worker_active: bool,
+    /// Available free space on default `download_dir` drive (bytes; 0 if unavailable).
+    #[serde(default)]
+    pub disk_free_bytes: u64,
+    /// Available free space on `cache_dir` drive (bytes; 0 if using default download_dir).
+    #[serde(default)]
+    pub cache_disk_free_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

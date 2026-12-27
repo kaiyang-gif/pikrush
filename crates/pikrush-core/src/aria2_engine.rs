@@ -246,10 +246,15 @@ impl Aria2BtEngine {
             .arg("--enable-peer-exchange=true")
             .arg("--bt-enable-lpd=true")
             .arg("--bt-max-peers=512")
-            .arg("--bt-request-peer-speed-limit=20M")
+            .arg("--bt-request-peer-speed-limit=100M")
+            .arg("--bt-detach-seed-only=true")
+            .arg("--max-concurrent-downloads=16")
+            .arg("--max-connection-per-server=16")
+            .arg("--split=16")
+            .arg("--min-split-size=1M")
             .arg("--bt-max-open-files=256")
-            .arg("--bt-tracker-connect-timeout=15")
-            .arg("--bt-tracker-timeout=15")
+            .arg("--bt-tracker-connect-timeout=10")
+            .arg("--bt-tracker-timeout=10")
             .arg("--listen-port=51413-52413")
             .arg("--dht-listen-port=51413-52413")
             .arg("--peer-agent=qBittorrent/4.6.7")
@@ -1232,6 +1237,56 @@ async fn fetch_verified_torrent_from_caches(
     None
 }
 
+/// Fetches a direct `http(s)://.../*.torrent` URL via reqwest (inheriting system/custom proxy and
+/// modern browser User-Agent) and verifies its bencoded metainfo so aria2 starts immediately via
+/// `aria2.addTorrent` without leaving a stray `.torrent` file on disk or hitting proxy mismatches.
+async fn fetch_direct_torrent_url(
+    url: &str,
+    custom_proxy: Option<&str>,
+) -> Option<(Vec<u8>, String)> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let path_is_torrent = Url::parse(trimmed)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase().ends_with(".torrent"))
+        .unwrap_or(false);
+    if !path_is_torrent {
+        return None;
+    }
+
+    let client = build_http_client_with_proxy(crate::model::DEFAULT_BROWSER_USER_AGENT, custom_proxy).ok()?;
+    let resp = tokio::time::timeout(Duration::from_secs(8), client.get(trimmed).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(8), resp.bytes())
+        .await
+        .ok()?
+        .ok()?
+        .to_vec();
+    if bytes.len() < 40 || bytes.len() > 16 * 1024 * 1024 || bytes[0] != b'd' {
+        return None;
+    }
+    let meta = librqbit::torrent_from_bytes(&bytes).ok()?;
+    let info_hash = meta.info_hash.as_string().to_ascii_lowercase();
+    if info_hash.len() != 40 {
+        return None;
+    }
+    info!(
+        url = %trimmed,
+        info_hash = %info_hash,
+        size = bytes.len(),
+        "Pre-fetched direct HTTP(S) .torrent metainfo for instant aria2 startup"
+    );
+    Some((bytes, info_hash))
+}
+
 /// Unified BT backend facade: runs aria2c (compatible MSE/PE encryption + dual-stack DHT + auto trackers
 /// + verified HTTPS `.torrent` cache instant magnet resolution) when available and enabled,
 /// with seamless fallback to pure-Rust librqbit.
@@ -1327,7 +1382,31 @@ impl BtBackend {
                 preview_only,
                 custom_proxy,
             } => {
-                // Fast-path: race verified local/online `.torrent` metadata caches (<2.5s over system proxy)
+                // Fast-path 1: direct HTTP(S) `.torrent` URLs (e.g. FOSS Torrents, Archive.org, RSS feeds)
+                // fetched via reqwest (inheriting system/custom proxy) and handed straight to `aria2.addTorrent`!
+                if let Some((torrent_bytes, ih)) =
+                    fetch_direct_torrent_url(source, custom_proxy.as_deref()).await
+                {
+                    match aria2
+                        .add_torrent_bytes(
+                            task_id,
+                            torrent_bytes,
+                            save_dir,
+                            paused,
+                            None,
+                            Some(&ih),
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(snap) => return Ok(snap),
+                        Err(e) => {
+                            warn!(task_id, err = %e, "addTorrent from direct .torrent URL failed; falling back to addUri");
+                        }
+                    }
+                }
+
+                // Fast-path 2: race verified local/online `.torrent` metadata caches (<2.5s over system proxy)
                 // so magnets resolve instantly with full file list instead of waiting on UDP DHT!
                 if let Some(ih) = extract_magnet_info_hash(source) {
                     if let Some(torrent_bytes) = fetch_verified_torrent_from_caches(

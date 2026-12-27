@@ -1,9 +1,9 @@
 use crate::hls_engine::try_ffmpeg_merge_av;
 use crate::http_engine::{
     apply_custom_headers, build_parallel_download_client, build_raw_parallel_client,
-    build_segments, ensure_unique_file_path, probe_http_target, resolve_accelerated_url,
-    run_http_download, run_http_download_with_chunk_cap, sanitize_filename, HttpRunOutcome,
-    LiveSegmentProgress, YOUTUBE_MAX_RANGE_CHUNK_BYTES,
+    build_segments, ensure_unique_file_path, is_youtube_googlevideo_url, probe_http_target,
+    resolve_accelerated_url, run_http_download, run_http_download_with_chunk_cap,
+    sanitize_filename, HttpRunOutcome, LiveSegmentProgress, YOUTUBE_MAX_RANGE_CHUNK_BYTES,
 };
 use crate::model::{EngineSettings, SegmentState};
 use crate::ratelimit::RateLimiter;
@@ -21,11 +21,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tracing::{info, warn};
 use url::Url;
 
 static TOOLCHAIN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static PREWARM_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const RESOLVE_CACHE_MAX_ENTRIES: usize = 32;
@@ -1867,6 +1868,13 @@ pub async fn prewarm_youtube_stream(
         return true;
     }
 
+    // Bound background auto-prewarms to at most 2 concurrent yt-dlp invocations so rapid
+    // Shorts/watch tab switching never saturates CPU or proxy connections.
+    let sem = PREWARM_SEMAPHORE.get_or_init(|| Semaphore::new(2));
+    let Ok(_prewarm_permit) = sem.try_acquire() else {
+        return false;
+    };
+
     let ytdlp_cache_dir = data_dir.join("ytdlp-cache");
     let _ = tokio::fs::create_dir_all(&ytdlp_cache_dir).await;
 
@@ -1988,11 +1996,38 @@ async fn try_ffmpeg_extract_m4a(input: &Path, output: &Path, ffmpeg_bin: Option<
     matches!(status, Ok(s) if s.success())
 }
 
-/// PikRush 16-Thread Rust Parallel YouTube Downloader!
+async fn resolve_direct_stream_meta(
+    client: &Client,
+    stream: &ResolvedStream,
+) -> Result<(String, u64, bool, HashMap<String, String>)> {
+    // Zero-RTT fast path for YouTube `googlevideo.com/videoplayback`:
+    // yt-dlp already extracted exact `filesize` (from `clen=`) and googlevideo always supports Range 206,
+    // so skipping the extra probe RTT launches all parallel TCP download sockets in 0ms!
+    if is_youtube_googlevideo_url(&stream.url) {
+        if let Some(len) = stream.filesize.filter(|&n| n > 0) {
+            return Ok((stream.url.clone(), len, true, stream.http_headers.clone()));
+        }
+    }
+    let probe = probe_http_target(client, &stream.url, None, &stream.http_headers).await?;
+    let total = if probe.total_bytes > 0 {
+        probe.total_bytes
+    } else {
+        stream.filesize.unwrap_or(0)
+    };
+    Ok((
+        probe.final_url,
+        total,
+        probe.supports_range,
+        probe.effective_headers,
+    ))
+}
+
+/// PikRush Multi-TCP Rust Parallel YouTube Downloader!
 /// Downloads `yt-dlp`-resolved YouTube Video + Audio streams concurrently using PikRush's
 /// multi-TCP HTTP/1.1 Range engine with an 8 MiB per-request burst cap (staying under
-/// YouTube's 10 MiB throttle cliff), Dynamic Work Stealing, Slow-Socket Rotation, live
-/// 16-segment Black-Gold progress bars, pause/resume checkpoints, and lossless `ffmpeg` muxing.
+/// YouTube's 10 MiB throttle cliff), HTTP/1.1 Keep-Alive socket reuse across sub-ranges,
+/// decoupled double-buffered disk writes, Dynamic Work Stealing, Slow-Socket Rotation,
+/// pause/resume checkpoints, and lossless `ffmpeg` muxing.
 #[allow(clippy::too_many_arguments)]
 async fn download_resolved_youtube_parallel<F>(
     media: &ResolvedYtDlpMedia,
@@ -2040,34 +2075,29 @@ where
     let safe_id = sanitize_filename(&media.id);
     let stem_key = format!(".pikrush_yt_{safe_id}_{qkey}");
     let limiter = Arc::new(RateLimiter::new(settings.max_download_speed_bps));
-    let video_threads = settings.http_threads.clamp(4, 16);
+    let video_threads = settings.http_threads.clamp(4, 32);
 
     if media.streams.len() == 2 {
         let v_stream = &media.streams[0];
         let a_stream = &media.streams[1];
 
-        on_status("已解析真实高清流，正在建立 16 线程极速连接...");
-        let (v_probe_res, a_probe_res) = tokio::join!(
-            probe_http_target(&client, &v_stream.url, None, &v_stream.http_headers),
-            probe_http_target(&client, &a_stream.url, None, &a_stream.http_headers),
+        on_status(&format!(
+            "已解析真实高清流，正在建立 {} 线程极速连接...",
+            video_threads
+        ));
+        let (v_meta_res, a_meta_res) = tokio::join!(
+            resolve_direct_stream_meta(&client, v_stream),
+            resolve_direct_stream_meta(&client, a_stream),
         );
-        let v_probe = v_probe_res.context("视频流探测失败")?;
-        let a_probe = a_probe_res.context("音频流探测失败")?;
+        let (v_final_url, v_total, v_supports_range, v_effective_headers) =
+            v_meta_res.context("视频流探测失败")?;
+        let (a_final_url, a_total, a_supports_range, a_effective_headers) =
+            a_meta_res.context("音频流探测失败")?;
 
-        let v_total = if v_probe.total_bytes > 0 {
-            v_probe.total_bytes
-        } else {
-            v_stream.filesize.unwrap_or(0)
-        };
-        let a_total = if a_probe.total_bytes > 0 {
-            a_probe.total_bytes
-        } else {
-            a_stream.filesize.unwrap_or(0)
-        };
         if v_total == 0 || a_total == 0 {
             return Err(anyhow!("YouTube stream length unknown; fallback to yt-dlp"));
         }
-        if v_total >= 512 * 1024 && !v_probe.supports_range {
+        if v_total >= 512 * 1024 && !v_supports_range {
             return Err(anyhow!("YouTube video stream does not support Range 206"));
         }
 
@@ -2101,7 +2131,7 @@ where
             }]
         } else {
             load_track_checkpoint(&v_meta, &v_part, v_total)
-                .unwrap_or_else(|| build_segments(v_total, video_threads, v_probe.supports_range))
+                .unwrap_or_else(|| build_segments(v_total, video_threads, v_supports_range))
         };
         let a_segs = if a_already_done {
             vec![SegmentState {
@@ -2112,13 +2142,15 @@ where
                 completed: true,
             }]
         } else {
-            let a_threads = if a_total >= 2 * 1024 * 1024 && a_probe.supports_range {
+            let a_threads = if a_total >= 4 * 1024 * 1024 && a_supports_range {
+                6
+            } else if a_total >= 1024 * 1024 && a_supports_range {
                 4
             } else {
                 1
             };
             load_track_checkpoint(&a_meta, &a_part, a_total)
-                .unwrap_or_else(|| build_segments(a_total, a_threads, a_probe.supports_range))
+                .unwrap_or_else(|| build_segments(a_total, a_threads, a_supports_range))
         };
 
         let v_prog = Arc::new(LiveSegmentProgress::new(v_segs, v_total));
@@ -2138,27 +2170,25 @@ where
         let (child_cancel_tx, child_cancel_rx) = watch::channel(*cancel_rx.borrow());
 
         let v_client = client.clone();
-        let v_url = v_probe.final_url.clone();
-        let v_headers = v_probe.effective_headers.clone();
+        let v_url = v_final_url;
+        let v_headers = v_effective_headers;
         let v_done_c = v_done.clone();
         let v_part_c = v_part.clone();
         let v_prog_c = v_prog.clone();
         let v_lim = limiter.clone();
         let v_rx = child_cancel_rx.clone();
         let v_tx = child_cancel_tx.clone();
-        let v_cache_mb = settings.disk_cache_mb.max(16);
-        let v_supports_range = v_probe.supports_range;
+        let v_cache_mb = settings.disk_cache_mb.max(32);
 
         let a_client = client.clone();
-        let a_url = a_probe.final_url.clone();
-        let a_headers = a_probe.effective_headers.clone();
+        let a_url = a_final_url;
+        let a_headers = a_effective_headers;
         let a_done_c = a_done.clone();
         let a_part_c = a_part.clone();
         let a_prog_c = a_prog.clone();
         let a_lim = limiter.clone();
         let a_rx = child_cancel_rx.clone();
         let a_tx = child_cancel_tx.clone();
-        let a_supports_range = a_probe.supports_range;
 
         let v_task = async move {
             if v_already_done {
@@ -2312,14 +2342,10 @@ where
     // Single-stream (audio-only or muxed progressive MP4)
     let stream = &media.streams[0];
     on_status("已解析真实流，正在建立多线程极速连接...");
-    let probe = probe_http_target(&client, &stream.url, None, &stream.http_headers)
-        .await
-        .context("流探测失败")?;
-    let total = if probe.total_bytes > 0 {
-        probe.total_bytes
-    } else {
-        stream.filesize.unwrap_or(0)
-    };
+    let (s_final_url, total, s_supports_range, s_effective_headers) =
+        resolve_direct_stream_meta(&client, stream)
+            .await
+            .context("流探测失败")?;
     if total == 0 {
         return Err(anyhow!("YouTube single stream length unknown; fallback to yt-dlp"));
     }
@@ -2333,15 +2359,15 @@ where
     let s_done = work_dir.join(format!("{stem_key}.s.{raw_ext}"));
     let s_meta = work_dir.join(format!("{stem_key}.s.seg.json"));
 
-    let threads = if total >= 2 * 1024 * 1024 && probe.supports_range {
+    let threads = if total >= 2 * 1024 * 1024 && s_supports_range {
         video_threads
-    } else if probe.supports_range {
+    } else if s_supports_range {
         4
     } else {
         1
     };
     let segs = load_track_checkpoint(&s_meta, &s_part, total)
-        .unwrap_or_else(|| build_segments(total, threads, probe.supports_range));
+        .unwrap_or_else(|| build_segments(total, threads, s_supports_range));
     let s_prog = Arc::new(LiveSegmentProgress::new(segs, total));
 
     progress.override_speed_bps.store(0, Ordering::Relaxed);
@@ -2353,14 +2379,14 @@ where
 
     let dl_fut = run_http_download_with_chunk_cap(
         client,
-        probe.final_url,
+        s_final_url,
         s_done.clone(),
         s_part.clone(),
         total,
-        probe.supports_range,
+        s_supports_range,
         2,
-        settings.disk_cache_mb.max(16),
-        probe.effective_headers,
+        settings.disk_cache_mb.max(32),
+        s_effective_headers,
         s_prog.clone(),
         limiter,
         cancel_rx.clone(),
@@ -2752,7 +2778,24 @@ where
             )
             .await
             {
-                Ok(outcome) => return Ok(outcome),
+                Ok(outcome) => {
+                    if let YtDlpRunOutcome::Completed { ref file_path, .. } = outcome {
+                        if settings.download_subtitles || settings.embed_thumbnail {
+                            on_status("正在顺带获取字幕与高清封面...");
+                            fetch_ytdlp_extras(
+                                &toolchain,
+                                &canonical_url,
+                                file_path,
+                                &settings,
+                                &ytdlp_cache_dir,
+                                cookies_file.as_deref(),
+                                explicit_browser.as_deref(),
+                            )
+                            .await;
+                        }
+                    }
+                    return Ok(outcome);
+                }
                 Err(e) => {
                     warn!(
                         video_id = %video_id,
@@ -2935,6 +2978,20 @@ where
         }
     };
 
+    if settings.download_subtitles || settings.embed_thumbnail {
+        on_status("正在顺带获取字幕与高清封面...");
+        fetch_ytdlp_extras(
+            &toolchain,
+            &canonical_url,
+            &resolved_path,
+            &settings,
+            &ytdlp_cache_dir,
+            cookies_file.as_deref(),
+            explicit_browser.as_deref(),
+        )
+        .await;
+    }
+
     let total_bytes = tokio::fs::metadata(&resolved_path)
         .await
         .map(|m| m.len())
@@ -2945,5 +3002,266 @@ where
     Ok(YtDlpRunOutcome::Completed {
         file_path: resolved_path,
         total_bytes,
+    })
+}
+
+/// Fetches Chinese/English `.srt` subtitles and/or cover thumbnail alongside a downloaded video
+/// using `yt-dlp --skip-download` so the main 32-thread video transfer runs at full line speed.
+async fn fetch_ytdlp_extras(
+    toolchain: &YtDlpToolchain,
+    url: &str,
+    video_file_path: &Path,
+    settings: &EngineSettings,
+    ytdlp_cache_dir: &Path,
+    cookies_file: Option<&Path>,
+    cookies_browser: Option<&str>,
+) {
+    let Some(parent) = video_file_path.parent() else {
+        return;
+    };
+    let stem = video_file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("video");
+    let out_tmpl = parent.join(format!("{stem}.%(ext)s"));
+
+    let mut cmd = tokio::process::Command::new(&toolchain.ytdlp);
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .arg("--encoding")
+        .arg("utf-8")
+        .arg("--skip-download")
+        .arg("--no-playlist")
+        .arg("--no-warnings")
+        .arg("--cache-dir")
+        .arg(ytdlp_cache_dir)
+        .arg("-o")
+        .arg(&out_tmpl);
+
+    if let Some(ref ff) = toolchain.ffmpeg {
+        if let Some(ff_dir) = ff.parent() {
+            cmd.arg("--ffmpeg-location").arg(ff_dir);
+        }
+    }
+    if settings.download_subtitles {
+        cmd.arg("--write-subs")
+            .arg("--write-auto-subs")
+            .arg("--sub-langs")
+            .arg("zh-Hans,zh-Hant,zh,en")
+            .arg("--convert-subs")
+            .arg("srt");
+    }
+    if settings.embed_thumbnail {
+        cmd.arg("--write-thumbnail")
+            .arg("--convert-thumbnails")
+            .arg("jpg");
+    }
+    if !settings.bt_proxy_url.trim().is_empty() {
+        cmd.arg("--proxy").arg(settings.bt_proxy_url.trim());
+    }
+    if let Some(cf) = cookies_file {
+        cmd.arg("--cookies").arg(cf);
+    } else if let Some(br) = cookies_browser {
+        cmd.arg("--cookies-from-browser").arg(br);
+    }
+    cmd.arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let _ = tokio::time::timeout(Duration::from_secs(25), cmd.status()).await;
+}
+
+/// Rapidly inspects a YouTube / video-site playlist or channel collection via `yt-dlp --flat-playlist -J`
+/// and returns selectable video entries for batch downloading.
+pub async fn inspect_playlist(
+    http_client: &Client,
+    url: &str,
+    settings: &EngineSettings,
+    data_dir: &Path,
+    bundled_hint: Option<&Path>,
+) -> Result<crate::model::PlaylistInspectResponse> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(anyhow!("请输入有效的 HTTP/HTTPS 播放列表链接"));
+    }
+
+    let progress = Arc::new(LiveSegmentProgress::new(Vec::new(), 0));
+    let (_tx, mut cancel_rx) = watch::channel(false);
+    let toolchain = ensure_ytdlp_toolchain(
+        http_client,
+        settings,
+        data_dir,
+        bundled_hint,
+        &progress,
+        &mut cancel_rx,
+        &|_: &str| {},
+    )
+    .await?;
+
+    let ytdlp_cache_dir = data_dir.join("ytdlp-cache");
+    tokio::fs::create_dir_all(&ytdlp_cache_dir).await.ok();
+
+    let mut cmd = tokio::process::Command::new(&toolchain.ytdlp);
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .arg("--encoding")
+        .arg("utf-8")
+        .arg("--flat-playlist")
+        .arg("--dump-single-json")
+        .arg("--playlist-end")
+        .arg("100")
+        .arg("--no-warnings")
+        .arg("--skip-download")
+        .arg("--cache-dir")
+        .arg(&ytdlp_cache_dir);
+
+    if !settings.bt_proxy_url.trim().is_empty() {
+        cmd.arg("--proxy").arg(settings.bt_proxy_url.trim());
+    }
+    let cookie_path = settings.youtube_cookies_path.trim();
+    if !cookie_path.is_empty() && Path::new(cookie_path).exists() {
+        cmd.arg("--cookies").arg(cookie_path);
+    }
+    cmd.arg(trimmed)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| anyhow!("解析播放列表超时，请检查网络连接或代理设置"))?
+        .context("启动 yt-dlp 解析播放列表失败")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<String> = stderr.lines().map(str::to_string).collect();
+        return Err(anyhow!("{}", friendly_ytdlp_error(&lines, output.status.code())));
+    }
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .context("解析播放列表 JSON 返回失败")?;
+
+    let title = json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("视频播放列表")
+        .to_string();
+    let uploader = json
+        .get("uploader")
+        .or_else(|| json.get("channel"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let webpage_url = json
+        .get("webpage_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(trimmed)
+        .to_string();
+
+    let mut entries = Vec::new();
+    if let Some(arr) = json.get("entries").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let entry_title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty() && *s != "[Deleted video]" && *s != "[Private video]")
+                .map(str::to_string);
+            let Some(entry_title) = entry_title else {
+                continue;
+            };
+            let entry_url = item
+                .get("url")
+                .or_else(|| item.get("webpage_url"))
+                .and_then(|v| v.as_str())
+                .map(|u| {
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        u.to_string()
+                    } else if !id.is_empty() {
+                        format!("https://www.youtube.com/watch?v={id}")
+                    } else {
+                        u.to_string()
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if !id.is_empty() {
+                        format!("https://www.youtube.com/watch?v={id}")
+                    } else {
+                        String::new()
+                    }
+                });
+            if entry_url.is_empty() {
+                continue;
+            }
+            let duration_sec = item
+                .get("duration")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)));
+            let entry_uploader = item
+                .get("uploader")
+                .or_else(|| item.get("channel"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let thumbnail = item
+                .get("thumbnail")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    item.get("thumbnails")
+                        .and_then(|v| v.as_array())
+                        .and_then(|t| t.first())
+                        .and_then(|t| t.get("url"))
+                        .and_then(|u| u.as_str())
+                        .map(str::to_string)
+                });
+
+            entries.push(crate::model::PlaylistEntry {
+                index: idx + 1,
+                id,
+                title: entry_title,
+                url: entry_url,
+                duration_sec,
+                uploader: entry_uploader,
+                thumbnail,
+            });
+        }
+    } else if let Some(id) = json.get("id").and_then(|v| v.as_str()) {
+        // Single video URL passed to inspect_playlist — still return a clean 1-entry list
+        entries.push(crate::model::PlaylistEntry {
+            index: 1,
+            id: id.to_string(),
+            title: title.clone(),
+            url: webpage_url.clone(),
+            duration_sec: json
+                .get("duration")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))),
+            uploader: uploader.clone(),
+            thumbnail: json
+                .get("thumbnail")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        });
+    }
+
+    if entries.is_empty() {
+        return Err(anyhow!("未在该链接中解析到可下载的视频条目"));
+    }
+
+    Ok(crate::model::PlaylistInspectResponse {
+        title,
+        uploader,
+        webpage_url,
+        entries,
     })
 }

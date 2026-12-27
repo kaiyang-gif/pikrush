@@ -4,17 +4,22 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use pikrush_core::{
-    extract_clipboard_download_links, AddTaskRequest, AddTorrentBytesRequest, DownloadManager,
-    DownloadTask, DuplicateTaskMatch, EngineSettings, EngineSnapshot, TorrentPreviewRequest,
-    TorrentPreviewResponse, UpdateTorrentFilesRequest,
+    extract_clipboard_download_links, AddTaskRequest, AddTorrentBytesRequest,
+    CheckMagnetsHealthRequest, DownloadManager, DownloadTask, DuplicateTaskMatch, EngineSettings,
+    EngineSnapshot, ExtractArchiveResult, FileChecksumResult, MagnetHealthItem,
+    PlaylistInspectResponse, RefreshTaskSourceRequest, TaskStatus, TorrentPreviewRequest,
+    TorrentPreviewResponse, TorrentSearchRequest, TorrentSearchResponse, UpdateTorrentFilesRequest,
+    WebDavDownloadRequest, WebDavListRequest, WebDavListResponse, WebDavProfile,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tower_http::cors::{Any, CorsLayer};
@@ -189,9 +194,144 @@ async fn update_settings(
     state: State<'_, AppState>,
     settings: EngineSettings,
 ) -> Result<EngineSettings, String> {
-    state
+    let saved = state
         .manager
         .update_settings(settings)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Err(e) = pikrush_core::sys_utils::apply_windows_autostart(saved.auto_start_windows, &exe) {
+            warn!("failed to update Windows autostart registry: {e}");
+        }
+        if let Err(e) = pikrush_core::sys_utils::apply_windows_protocol_associations(saved.register_bt_protocols, &exe) {
+            warn!("failed to update Windows protocol associations: {e}");
+        }
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn refresh_task_source(
+    state: State<'_, AppState>,
+    request: RefreshTaskSourceRequest,
+) -> Result<DownloadTask, String> {
+    state
+        .manager
+        .refresh_task_source(request)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn prioritize_task(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<DownloadTask, String> {
+    state
+        .manager
+        .prioritize_task(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn verify_task_checksum(
+    state: State<'_, AppState>,
+    task_id: String,
+    expected: Option<String>,
+) -> Result<FileChecksumResult, String> {
+    state
+        .manager
+        .verify_task_checksum(&task_id, expected)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn extract_task_archive(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<ExtractArchiveResult, String> {
+    state
+        .manager
+        .extract_task_archive(&task_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_webdav(
+    state: State<'_, AppState>,
+    request: WebDavListRequest,
+) -> Result<WebDavListResponse, String> {
+    state
+        .manager
+        .list_webdav(request)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn test_webdav_profile(
+    state: State<'_, AppState>,
+    profile: WebDavProfile,
+) -> Result<WebDavListResponse, String> {
+    state
+        .manager
+        .test_webdav_profile(profile)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_webdav_files(
+    state: State<'_, AppState>,
+    request: WebDavDownloadRequest,
+) -> Result<Vec<DownloadTask>, String> {
+    state
+        .manager
+        .download_webdav_files(request)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_playlist(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<PlaylistInspectResponse, String> {
+    state
+        .manager
+        .inspect_playlist(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn execute_power_action(action: String) -> Result<(), String> {
+    pikrush_core::sys_utils::execute_system_power_action(&action).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn search_torrents(
+    state: State<'_, AppState>,
+    request: TorrentSearchRequest,
+) -> Result<TorrentSearchResponse, String> {
+    state
+        .manager
+        .search_torrents(request)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_magnets_health(
+    state: State<'_, AppState>,
+    request: CheckMagnetsHealthRequest,
+) -> Result<Vec<MagnetHealthItem>, String> {
+    state
+        .manager
+        .check_magnets_health(&request.sources)
         .await
         .map_err(|e| e.to_string())
 }
@@ -344,6 +484,7 @@ fn spawn_extension_bridge(app: AppHandle, manager: Arc<DownloadManager>) {
             .route("/api/snapshot", get(bridge_snapshot))
             .route("/api/tasks", post(bridge_add_task))
             .route("/api/yt-prewarm", post(bridge_yt_prewarm))
+            .route("/api/open-args", post(bridge_open_args))
             .with_state(state)
             .layer(cors)
             .layer(axum::middleware::map_response(
@@ -369,6 +510,115 @@ fn spawn_extension_bridge(app: AppHandle, manager: Arc<DownloadManager>) {
             }
         }
     });
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct OpenArgsRequest {
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenTorrentFilePayload {
+    file_name: String,
+    content_base64: String,
+}
+
+async fn bridge_open_args(
+    AxumState(state): AxumState<BridgeState>,
+    Json(req): Json<OpenArgsRequest>,
+) -> impl IntoResponse {
+    handle_external_args(&state.app, &req.args);
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+}
+
+/// Processes CLI / OS-associated arguments (`.torrent` files or `magnet:` / HTTP links) by
+/// waking the main PikRush window and emitting the appropriate quick-open event to the UI.
+fn handle_external_args(app: &AppHandle, args: &[String]) {
+    use base64::Engine as _;
+
+    show_and_focus_main(app);
+    let mut links = Vec::new();
+    for raw in args {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() || trimmed.starts_with("--") {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("torrent"))
+                .unwrap_or(false)
+        {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let file_name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "download.torrent".to_string());
+                let payload = OpenTorrentFilePayload {
+                    file_name,
+                    content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                };
+                let _ = app.emit("open-torrent-file", &payload);
+            }
+            continue;
+        }
+        let extracted = extract_clipboard_download_links(trimmed);
+        for l in extracted {
+            if !links.contains(&l) {
+                links.push(l);
+            }
+        }
+    }
+
+    if !links.is_empty() {
+        let payload = ClipboardDetectedPayload {
+            raw: links.join("\n"),
+            links,
+            file_name: None,
+            file_size: None,
+            headers: None,
+            source_label: Some("系统协议接管".to_string()),
+        };
+        let _ = app.emit("clipboard-link-detected", &payload);
+    }
+}
+
+/// Single-instance check: if an existing PikRush desktop process is already listening on
+/// `127.0.0.1:16889`, forwards CLI arguments (`.torrent` / `magnet:`) to it and wakes its window.
+fn try_forward_to_running_instance(args: &[String]) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], EXTENSION_BRIDGE_PORT));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+    let body = serde_json::to_string(&OpenArgsRequest {
+        args: args.to_vec(),
+    })
+    .unwrap_or_else(|_| "{\"args\":[]}".to_string());
+    let req = format!(
+        "POST /api/open-args HTTP/1.1\r\nHost: 127.0.0.1:{EXTENSION_BRIDGE_PORT}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = [0u8; 64];
+    match stream.read(&mut resp) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&resp[..n]);
+            head.contains("200 OK")
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,11 +880,25 @@ pub fn run() {
         )
         .init();
 
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+    let start_silent = launch_args.iter().any(|a| a == "--silent" || a == "--minimized");
+    let openable_args: Vec<String> = launch_args
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .cloned()
+        .collect();
+
+    // Single-instance check: if PikRush is already running, wake its window & hand off .torrent/magnet args
+    if try_forward_to_running_instance(&openable_args) {
+        info!("Forwarded launch args to existing PikRush instance; exiting duplicate process");
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .setup(|app| {
+        .setup(move |app| {
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -650,15 +914,41 @@ pub fn run() {
                 warn!("failed to initialize system tray: {e}");
             }
 
-            // Start built-in browser extension bridge on 127.0.0.1:16889
+            // Honor silent autostart into system tray when launched with `--silent`
+            if start_silent && openable_args.is_empty() {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
+            // Start built-in browser extension & single-instance RPC bridge on 127.0.0.1:16889
             spawn_extension_bridge(app.handle().clone(), manager.clone());
 
-            // Forward live snapshots to frontend and update tray tooltip speed
+            // If launched directly by double-clicking a `.torrent` or clicking a `magnet:` link,
+            // forward those arguments right after the WebView mounts
+            if !openable_args.is_empty() {
+                let app_init = app.handle().clone();
+                let args_init = openable_args.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1400)).await;
+                    handle_external_args(&app_init, &args_init);
+                });
+            }
+
+            // Forward live snapshots to frontend, update tray tooltip speed, drive Windows taskbar
+            // progress bar, and emit task-completed / all-downloads-completed notifications
             let mut rx = manager.subscribe();
             let app_handle = app.handle().clone();
+            let mgr_watch = manager.clone();
             tauri::async_runtime::spawn(async move {
+                let mut prev_statuses: HashMap<String, TaskStatus> = HashMap::new();
+                let mut prev_in_flight: u32 = 0;
+                let mut initialized = false;
+                let mut last_bar_active = false;
+
                 while let Ok(snapshot) = rx.recv().await {
                     let _ = app_handle.emit("download-snapshot", &snapshot);
+
                     if let Some(tray) = app_handle.tray_by_id("pikrush-tray") {
                         let tip = if snapshot.stats.active_count > 0 {
                             format!(
@@ -679,6 +969,88 @@ pub fn run() {
                         };
                         let _ = tray.set_tooltip(Some(tip));
                     }
+
+                    // Update Windows taskbar progress bar
+                    if let Some(window) = app_handle.get_webview_window("main") {
+                        if snapshot.stats.active_count > 0 {
+                            let active_tasks: Vec<&DownloadTask> = snapshot
+                                .tasks
+                                .iter()
+                                .filter(|t| {
+                                    matches!(
+                                        t.status,
+                                        TaskStatus::Downloading | TaskStatus::FetchingMeta
+                                    )
+                                })
+                                .collect();
+                            let total_b: u64 = active_tasks.iter().map(|t| t.total_bytes).sum();
+                            let done_b: u64 =
+                                active_tasks.iter().map(|t| t.downloaded_bytes).sum();
+                            let pct = if total_b > 0 {
+                                ((done_b as f64 / total_b as f64) * 100.0).clamp(0.0, 100.0)
+                                    as u64
+                            } else {
+                                let sum_p: f64 = active_tasks.iter().map(|t| t.progress).sum();
+                                (sum_p / active_tasks.len().max(1) as f64).clamp(0.0, 100.0) as u64
+                            };
+                            let _ = window.set_progress_bar(ProgressBarState {
+                                status: Some(ProgressBarStatus::Normal),
+                                progress: Some(pct),
+                            });
+                            last_bar_active = true;
+                        } else if last_bar_active {
+                            let _ = window.set_progress_bar(ProgressBarState {
+                                status: Some(ProgressBarStatus::None),
+                                progress: None,
+                            });
+                            last_bar_active = false;
+                        }
+                    }
+
+                    // Detect newly completed tasks and queue drain
+                    let mut newly_completed = false;
+                    if initialized {
+                        for t in &snapshot.tasks {
+                            if t.status == TaskStatus::Completed {
+                                let was_done = matches!(
+                                    prev_statuses.get(&t.id),
+                                    Some(TaskStatus::Completed)
+                                );
+                                if !was_done {
+                                    newly_completed = true;
+                                    let _ = app_handle.emit(
+                                        "task-completed",
+                                        serde_json::json!({
+                                            "id": t.id,
+                                            "name": t.name,
+                                            "file_path": t.file_path,
+                                            "total_bytes": t.total_bytes,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    let cur_in_flight =
+                        snapshot.stats.active_count + snapshot.stats.queued_count;
+                    if initialized && prev_in_flight > 0 && cur_in_flight == 0 && newly_completed {
+                        let post_action = mgr_watch.get_settings().await.post_complete_action;
+                        let _ = app_handle.emit(
+                            "all-downloads-completed",
+                            serde_json::json!({
+                                "action": post_action,
+                                "completed_count": snapshot.stats.completed_count,
+                            }),
+                        );
+                    }
+
+                    prev_statuses.clear();
+                    for t in &snapshot.tasks {
+                        prev_statuses.insert(t.id.clone(), t.status);
+                    }
+                    prev_in_flight = cur_in_flight;
+                    initialized = true;
                 }
             });
 
@@ -712,6 +1084,10 @@ pub fn run() {
             get_snapshot,
             check_duplicates,
             add_tasks,
+            refresh_task_source,
+            prioritize_task,
+            verify_task_checksum,
+            extract_task_archive,
             preview_torrent_bytes,
             add_torrent_bytes,
             update_torrent_files,
@@ -724,6 +1100,13 @@ pub fn run() {
             clear_completed,
             get_settings,
             update_settings,
+            search_torrents,
+            check_magnets_health,
+            list_webdav,
+            test_webdav_profile,
+            download_webdav_files,
+            inspect_playlist,
+            execute_power_action,
             open_path,
             reveal_in_folder,
             check_for_updates,

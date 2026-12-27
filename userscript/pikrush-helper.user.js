@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PikRush 黑金视频嗅探与高速下载助手（免开发者模式）
 // @namespace    https://github.com/kaiyang-gif/pikrush
-// @version      0.6.7
+// @version      0.7.0
 // @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A 抗风控解析、抖音无水印、B站 4K、HLS、MP4）；精准接管真实文件直链与磁力链接（绝不误抓网盘 HTML 跳转页）。
 // @author       PikRush
 // @match        *://*/*
@@ -1280,16 +1280,10 @@
     shadow.appendChild(capsule);
     shadow.appendChild(dropdown);
 
-    const prewarmedYoutubeKeys = new Set();
     capsule.addEventListener("mouseenter", () => {
-      if (!/\/watch\b/i.test(location.pathname)) return;
+      if (!/\/(watch|shorts)\b/i.test(location.pathname)) return;
       const { focused } = splitFocusedAndOtherMedia(activeVideo, sortedMedia);
-      const top = focused[0];
-      if (!top || (!top.isYoutube && top.type !== "youtube")) return;
-      const key = `${top.url}|${top.quality || "best"}`;
-      if (prewarmedYoutubeKeys.has(key)) return;
-      prewarmedYoutubeKeys.add(key);
-      prewarmYouTube(top);
+      triggerYoutubePrewarm(focused[0]);
     });
 
     btnMain.addEventListener("click", (e) => {
@@ -1450,6 +1444,35 @@
     }
   }
 
+  const prewarmedYoutubeKeys = new Set();
+  let autoPrewarmTimer = null;
+  let pendingPrewarmKey = "";
+
+  function triggerYoutubePrewarm(top) {
+    if (!top || (!top.isYoutube && top.type !== "youtube")) return;
+    if (!/\/(watch|shorts)\b/i.test(location.pathname)) return;
+    const key = `${top.url}|${top.quality || "best"}`;
+    if (prewarmedYoutubeKeys.has(key)) return;
+    prewarmedYoutubeKeys.add(key);
+    prewarmYouTube(top);
+  }
+
+  function scheduleAutoYoutubePrewarm(top) {
+    if (!top || (!top.isYoutube && top.type !== "youtube")) return;
+    if (!/\/(watch|shorts)\b/i.test(location.pathname)) return;
+    const key = `${top.url}|${top.quality || "best"}`;
+    if (prewarmedYoutubeKeys.has(key) || pendingPrewarmKey === key) return;
+    if (autoPrewarmTimer) clearTimeout(autoPrewarmTimer);
+    pendingPrewarmKey = key;
+    const snapshot = top;
+    autoPrewarmTimer = setTimeout(() => {
+      autoPrewarmTimer = null;
+      if (pendingPrewarmKey === key) {
+        triggerYoutubePrewarm(snapshot);
+      }
+    }, 1400);
+  }
+
   function refreshFloatingUI() {
     if (location.href !== lastHref) handleRouteChange();
     if (!shadow) {
@@ -1458,6 +1481,7 @@
     }
     const { focused } = splitFocusedAndOtherMedia(activeVideo, sortedMedia);
     const best = focused[0];
+    scheduleAutoYoutubePrewarm(best);
     const label = shadow.getElementById("pk-label");
     if (label && !label.textContent.includes("✓") && !label.textContent.includes("发送")) {
       label.textContent = best?.badge ? `下载当前 · ${best.badge}` : "下载当前视频";
@@ -2155,7 +2179,7 @@
       bridgeOnline = Boolean(ping.ok);
       if (ping.ok) {
         const eng = ping.data?.bt_engine === "aria2" ? "aria2 加密引擎" : "DHT 引擎";
-        showToast(`✓ PikRush v${ping.data?.version || "0.6.7"} 已连接（${eng}）`);
+        showToast(`✓ PikRush v${ping.data?.version || "0.7.0"} 已连接（${eng}）`);
       } else {
         showToast("未连接到 PikRush 桌面端，请确认客户端正在运行", true);
       }

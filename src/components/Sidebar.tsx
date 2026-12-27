@@ -4,13 +4,16 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  Cloud,
+  Compass,
   Download,
+  HardDrive,
   Layers,
   PauseCircle,
   Plus,
   Settings,
 } from "lucide-react";
-import { formatSpeed } from "../api";
+import { formatBytes, formatSpeed } from "../api";
 import logoImg from "../assets/logo.png";
 import type { GlobalStats, NavFilter } from "../types";
 
@@ -134,6 +137,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="nav-divider" />
 
         <button
+          id="nav-search"
+          className={`nav-item ${activeNav === "search" ? "active" : ""}`}
+          onClick={() => onSelectNav("search")}
+        >
+          <span className="nav-item-left">
+            <Compass size={16} />
+            <span>磁力搜索</span>
+          </span>
+          <span className="nav-badge nav-badge-gold">活种</span>
+        </button>
+
+        <button
+          id="nav-webdav"
+          className={`nav-item ${activeNav === "webdav" ? "active" : ""}`}
+          onClick={() => onSelectNav("webdav")}
+        >
+          <span className="nav-item-left">
+            <Cloud size={16} />
+            <span>网盘挂载</span>
+          </span>
+          <span className="nav-badge nav-badge-gold">NAS</span>
+        </button>
+
+        <button
           id="nav-settings"
           className={`nav-item ${activeNav === "settings" ? "active" : ""}`}
           onClick={() => onSelectNav("settings")}
@@ -207,6 +234,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
               : "全速不限"}
           </span>
         </div>
+
+        {Boolean(stats.disk_free_bytes && stats.disk_free_bytes > 0) && (
+          <div className="dht-status-row" style={{ marginTop: 6, paddingTop: 6, borderTop: "1px solid var(--border)" }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <HardDrive size={11} color="var(--accent)" />
+              <span>下载盘剩余</span>
+            </span>
+            <span className="mono" style={{ fontSize: 11, color: (stats.disk_free_bytes ?? 0) < 2 * 1024 * 1024 * 1024 ? "var(--danger)" : "var(--text-secondary)" }}>
+              {formatBytes(stats.disk_free_bytes ?? 0)}
+            </span>
+          </div>
+        )}
       </div>
     </aside>
   );

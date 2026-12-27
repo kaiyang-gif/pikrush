@@ -1,6 +1,8 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import {
   Archive,
+  ArrowUpToLine,
+  CheckSquare,
   Copy,
   DownloadCloud,
   File,
@@ -12,6 +14,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Square,
   Trash2,
 } from "lucide-react";
 import { formatBytes, formatEta, formatSpeed, isTauriRuntime } from "../api";
@@ -24,7 +27,11 @@ interface TaskListProps {
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onRetry: (id: string) => void;
+  onPrioritize: (id: string) => void;
   onDelete: (task: DownloadTask) => void;
+  onBatchPause: (ids: string[]) => void;
+  onBatchResume: (ids: string[]) => void;
+  onBatchDelete: (ids: string[]) => void;
   onCopySource: (source: string) => void;
   onRevealFile: (path: string) => void;
   onOpenNewTask: () => void;
@@ -76,10 +83,14 @@ function formatYtQuality(quality?: string | null): string {
 interface TaskCardRowProps {
   task: DownloadTask;
   isSelected: boolean;
+  batchMode: boolean;
+  isChecked: boolean;
+  onToggleCheck: (id: string) => void;
   onSelectTask: (id: string) => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onRetry: (id: string) => void;
+  onPrioritize: (id: string) => void;
   onDelete: (task: DownloadTask) => void;
   onCopySource: (source: string) => void;
   onRevealFile: (path: string) => void;
@@ -89,10 +100,14 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
   ({
     task,
     isSelected,
+    batchMode,
+    isChecked,
+    onToggleCheck,
     onSelectTask,
     onPause,
     onResume,
     onRetry,
+    onPrioritize,
     onDelete,
     onCopySource,
     onRevealFile,
@@ -104,6 +119,8 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
       task.status === "seeding";
     const canResume = task.status === "paused";
     const canRetry = task.status === "error";
+    const canPrioritize =
+      task.status === "queued" || task.status === "paused" || task.status === "error";
     const hasSegments =
       (task.kind === "http" || task.kind === "yt_dlp") &&
       task.segments.length > 1 &&
@@ -112,11 +129,21 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
     return (
       <div
         role="listitem"
-        className={`task-card ${isSelected ? "selected" : ""}`}
-        onClick={() => onSelectTask(task.id)}
+        className={`task-card ${isSelected ? "selected" : ""} ${isChecked ? "batch-checked" : ""}`}
+        onClick={() => (batchMode ? onToggleCheck(task.id) : onSelectTask(task.id))}
       >
         <div className="task-row-top">
           <div className="task-title-wrap">
+            {batchMode && (
+              <input
+                type="checkbox"
+                checked={isChecked}
+                onChange={() => onToggleCheck(task.id)}
+                onClick={(e) => e.stopPropagation()}
+                style={{ accentColor: "var(--accent)", width: 16, height: 16, flexShrink: 0 }}
+              />
+            )}
+
             <div
               className={`file-icon-box ${
                 task.status === "error"
@@ -137,6 +164,11 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
                 <span className={`status-pill ${task.status}`}>
                   {STATUS_LABEL[task.status]}
                 </span>
+                {(task.priority ?? 0) > 0 && task.status !== "completed" && (
+                  <span className="kind-tag" style={{ color: "var(--accent-bright)", borderColor: "var(--accent)" }}>
+                    优先置顶
+                  </span>
+                )}
                 <span className="kind-tag">
                   {task.kind === "torrent"
                     ? task.peers_seen > 0
@@ -152,7 +184,7 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
                     ? `HTTP · ${task.segments.length} 线程分片`
                     : "HTTP 直链"}
                 </span>
-                {task.status_note && task.status !== "completed" && task.status !== "error" && (
+                {task.status_note && task.status !== "error" && (
                   <span style={{ color: "var(--accent-bright)", fontSize: 11.5 }}>
                     {task.status_note}
                   </span>
@@ -172,6 +204,15 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
               e.stopPropagation();
             }}
           >
+            {canPrioritize && (
+              <button
+                className="mini-btn"
+                title="优先置顶并插队下载"
+                onClick={() => onPrioritize(task.id)}
+              >
+                <ArrowUpToLine size={14} />
+              </button>
+            )}
             {canPause && (
               <button className="mini-btn" title="暂停" onClick={() => onPause(task.id)}>
                 <Pause size={14} />
@@ -266,7 +307,7 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
               </span>
             )}
             {task.status === "completed" && (
-              <span style={{ color: "var(--success)" }}>校验完成</span>
+              <span style={{ color: "var(--success)" }}>已完成（点详情可验哈希）</span>
             )}
           </div>
         </div>
@@ -277,7 +318,10 @@ const TaskCardRow = React.memo<TaskCardRowProps>(
   },
   (prev, next) =>
     prev.isSelected === next.isSelected &&
+    prev.batchMode === next.batchMode &&
+    prev.isChecked === next.isChecked &&
     prev.task.updated_at === next.task.updated_at &&
+    prev.task.priority === next.task.priority &&
     prev.task.status === next.task.status &&
     prev.task.status_note === next.task.status_note &&
     prev.task.downloaded_bytes === next.task.downloaded_bytes &&
@@ -294,11 +338,32 @@ export const TaskList: React.FC<TaskListProps> = ({
   onPause,
   onResume,
   onRetry,
+  onPrioritize,
   onDelete,
+  onBatchPause,
+  onBatchResume,
+  onBatchDelete,
   onCopySource,
   onRevealFile,
   onOpenNewTask,
 }) => {
+  const [batchMode, setBatchMode] = useState(false);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+
+  const validCheckedIds = useMemo(() => {
+    const existing = new Set(tasks.map((t) => t.id));
+    return Array.from(checkedIds).filter((id) => existing.has(id));
+  }, [checkedIds, tasks]);
+
+  const toggleCheck = (id: string) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   if (tasks.length === 0) {
     return (
       <div className="task-list-scroll">
@@ -308,15 +373,15 @@ export const TaskList: React.FC<TaskListProps> = ({
           </div>
           <h2>暂无下载任务</h2>
           <p>
-            粘贴 HTTP/HTTPS 直链、Magnet 磁力链接或直接拖入{" "}
-            <span className="mono">.torrent</span> 种子文件即可满速下载，内置加密{" "}
-            <span className="mono">aria2</span> + Mainline DHT 自动寻源，无需手动添加 Tracker。
+            粘贴或直接拖入 HTTP/HTTPS 直链、YouTube 合集、Magnet 磁力链或{" "}
+            <span className="mono">.torrent</span> 种子即可满速下载，内置加密{" "}
+            <span className="mono">aria2</span>、实时活种搜索、WebDAV 网盘挂载与链接过期续传。
           </p>
           <div className="empty-protocols">
-            <span className="protocol-chip">HTTP/2 多线程缓冲写入</span>
-            <span className="protocol-chip">aria2 协议加密 BT</span>
-            <span className="protocol-chip">Cloudflare 海外加速</span>
-            <span className="protocol-chip">一键在线热更新</span>
+            <span className="protocol-chip">单句柄双缓冲异步写盘</span>
+            <span className="protocol-chip">链接过期断点续传</span>
+            <span className="protocol-chip">WebDAV / NAS 多线程</span>
+            <span className="protocol-chip">SHA-256 校验 & 自动解压</span>
           </div>
           <button id="btn-empty-new" className="primary-btn" onClick={onOpenNewTask}>
             <Plus size={16} />
@@ -329,15 +394,88 @@ export const TaskList: React.FC<TaskListProps> = ({
 
   return (
     <div className="task-list-scroll" role="list">
+      <div className="batch-bar">
+        <button
+          type="button"
+          className={`picker-chip ${batchMode ? "active" : ""}`}
+          onClick={() => {
+            setBatchMode((v) => !v);
+            setCheckedIds(new Set());
+          }}
+        >
+          {batchMode ? <CheckSquare size={12} /> : <Square size={12} />}
+          <span>{batchMode ? "退出批量" : "批量多选"}</span>
+        </button>
+
+        {batchMode && (
+          <div className="batch-bar-actions">
+            <button
+              type="button"
+              className="picker-chip"
+              onClick={() => {
+                if (validCheckedIds.length === tasks.length) {
+                  setCheckedIds(new Set());
+                } else {
+                  setCheckedIds(new Set(tasks.map((t) => t.id)));
+                }
+              }}
+            >
+              {validCheckedIds.length === tasks.length ? "取消全选" : `全选 (${tasks.length})`}
+            </button>
+            <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              已选 {validCheckedIds.length} 项
+            </span>
+            <button
+              type="button"
+              className="picker-chip"
+              disabled={validCheckedIds.length === 0}
+              onClick={() => {
+                onBatchResume(validCheckedIds);
+                setCheckedIds(new Set());
+              }}
+            >
+              <Play size={11} /> 批量开始
+            </button>
+            <button
+              type="button"
+              className="picker-chip"
+              disabled={validCheckedIds.length === 0}
+              onClick={() => {
+                onBatchPause(validCheckedIds);
+                setCheckedIds(new Set());
+              }}
+            >
+              <Pause size={11} /> 批量暂停
+            </button>
+            <button
+              type="button"
+              className="picker-chip danger"
+              disabled={validCheckedIds.length === 0}
+              onClick={() => {
+                onBatchDelete(validCheckedIds);
+                setCheckedIds(new Set());
+                setBatchMode(false);
+              }}
+            >
+              <Trash2 size={11} /> 批量删除
+            </button>
+          </div>
+        )}
+      </div>
+
       {tasks.map((task) => (
         <TaskCardRow
           key={task.id}
           task={task}
           isSelected={task.id === selectedTaskId}
+          batchMode={batchMode}
+          isChecked={checkedIds.has(task.id)}
+          onToggleCheck={toggleCheck}
           onSelectTask={onSelectTask}
           onPause={onPause}
           onResume={onResume}
           onRetry={onRetry}
+          onPrioritize={onPrioritize}
           onDelete={onDelete}
           onCopySource={onCopySource}
           onRevealFile={onRevealFile}

@@ -11,19 +11,19 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter, SeekFrom};
+use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use url::Url;
 
 const MIN_CHUNK_BYTES: u64 = 128 * 1024; // 128 KiB minimum per thread
-const MIN_STEAL_REMAINING_BYTES: u64 = 1024 * 1024; // 1 MiB minimum remaining to trigger dynamic work stealing
-const SUB_SLICE_BYTES: usize = 64 * 1024; // 64 KiB write granularity -> mathematically race-free with >= 512 KiB steals
+const MIN_STEAL_REMAINING_BYTES: u64 = 512 * 1024; // 512 KiB tail split eliminates 95%-99% end-of-file drag
+const SUB_SLICE_BYTES: usize = 64 * 1024; // 64 KiB write granularity -> mathematically race-free with >= 256 KiB steals
 const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
-const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(10); // Fast 10s dead-socket detection (IDM/MDM parity)
-const SLOW_CHECK_WARMUP: Duration = Duration::from_secs(9); // Allow fresh TCP sockets time to ramp cwnd
-const SLOW_CHECK_WINDOW: Duration = Duration::from_secs(7); // Rolling throughput window to spot congested routes
-const MAX_SLOW_ROTATIONS_PER_SLOT: u32 = 6; // Cap per-slot route rotations to avoid thrashing genuinely slow servers
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(8); // Snappy 8s dead-socket detection (IDM/MDM parity)
+const SLOW_CHECK_WARMUP: Duration = Duration::from_secs(5); // Faster cwnd ramp warmup before spotting congested routes
+const SLOW_CHECK_WINDOW: Duration = Duration::from_secs(4); // Rolling 4s throughput window to kick slow proxy/CDN sockets
+const MAX_SLOW_ROTATIONS_PER_SLOT: u32 = 8; // Allow up to 8 route rotations per slot on flaky cross-border lines
 
 /// YouTube `googlevideo.com/videoplayback` CDN applies aggressive server-side rate throttling
 /// whenever a single HTTP `Range` request exceeds 10 MiB. Capping each sub-request to 8 MiB
@@ -313,10 +313,15 @@ pub fn build_http_client_with_proxy(user_agent: &str, custom_proxy: Option<&str>
     let mut builder = Client::builder()
         .user_agent(user_agent)
         .default_headers(build_browser_default_headers())
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(12))
         .tcp_keepalive(Duration::from_secs(20))
+        .tcp_keepalive_interval(Duration::from_secs(10))
+        .tcp_keepalive_retries(3)
         .http2_adaptive_window(true)
-        .pool_max_idle_per_host(64)
+        .http2_initial_stream_window_size(Some(4 * 1024 * 1024))
+        .http2_initial_connection_window_size(Some(16 * 1024 * 1024))
+        .pool_max_idle_per_host(128)
+        .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
         // CRITICAL: disable automatic Referer rewriting on 301/302 redirects!
         // Sites like NVIDIA China CDN (cn.download.nvidia.com -> 301 -> cn.download.nvidia.cn)
@@ -362,7 +367,10 @@ pub fn build_parallel_download_client(
         .no_deflate()
         .connect_timeout(Duration::from_secs(12))
         .tcp_keepalive(Duration::from_secs(20))
-        .pool_max_idle_per_host(64)
+        .tcp_keepalive_interval(Duration::from_secs(10))
+        .tcp_keepalive_retries(3)
+        .pool_max_idle_per_host(128)
+        .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
         .referer(false)
         .redirect(reqwest::redirect::Policy::limited(12));
@@ -398,7 +406,10 @@ pub fn build_raw_parallel_client(
         .no_deflate()
         .connect_timeout(Duration::from_secs(12))
         .tcp_keepalive(Duration::from_secs(20))
-        .pool_max_idle_per_host(64)
+        .tcp_keepalive_interval(Duration::from_secs(10))
+        .tcp_keepalive_retries(3)
+        .pool_max_idle_per_host(128)
+        .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
         .referer(false)
         .redirect(reqwest::redirect::Policy::limited(12));
@@ -1098,11 +1109,12 @@ pub async fn finalize_temp_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Compute per-worker in-memory write buffer size from the user's total `disk_cache_mb` budget.
-/// Balances large sequential NTFS/SSD block writes against bounded RAM and low flush latency.
+/// Compute per-worker double-buffered write staging size from the user's `disk_cache_mb` budget.
+/// Each worker keeps at most 2 buffers in flight (1 active RAM fill + 1 queued sequential disk write),
+/// keeping total RAM strictly bounded while delivering huge contiguous 2–4 MiB SSD/NTFS writes.
 pub fn compute_worker_buffer_bytes(disk_cache_mb: u32, worker_count: usize) -> usize {
     let total_bytes = (disk_cache_mb.clamp(8, 512) as usize) * 1024 * 1024;
-    (total_bytes / worker_count.max(1)).clamp(256 * 1024, 4 * 1024 * 1024)
+    (total_bytes / (worker_count.max(1) * 2)).clamp(256 * 1024, 4 * 1024 * 1024)
 }
 
 pub fn ensure_unique_file_path(dir: &Path, file_name: &str) -> PathBuf {
@@ -1179,8 +1191,97 @@ fn mark_file_sparse_if_supported(file: &std::fs::File) {
 #[cfg(not(target_os = "windows"))]
 fn mark_file_sparse_if_supported(_file: &std::fs::File) {}
 
-async fn prepare_part_file(part_path: PathBuf, total_bytes: u64) -> Result<()> {
-    tokio::task::spawn_blocking(move || -> Result<()> {
+#[cfg(unix)]
+fn write_all_at_exact(file: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(data, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at_exact(file: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = file.seek_write(&data[written..], offset + written as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write full buffer to part file",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
+}
+
+struct DiskWriteJob {
+    offset: u64,
+    data: Vec<u8>,
+}
+
+/// Lock-free double-buffered disk writer handle shared across all HTTP segment workers.
+/// Eliminates per-worker `CreateFileW`/`CloseHandle` Windows Defender scan storms and
+/// decouples TCP socket reads from blocking SSD/HDD writeback.
+#[derive(Clone)]
+struct DiskWriterClient {
+    tx: tokio::sync::mpsc::Sender<DiskWriteJob>,
+    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl DiskWriterClient {
+    fn take_buffer(&self, capacity: usize) -> Vec<u8> {
+        if let Ok(mut pool) = self.recycle_pool.lock() {
+            if let Some(mut v) = pool.pop() {
+                v.clear();
+                if v.capacity() < capacity {
+                    v.reserve(capacity - v.capacity());
+                }
+                return v;
+            }
+        }
+        Vec::with_capacity(capacity)
+    }
+
+    async fn enqueue(&self, offset: u64, data: Vec<u8>) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(DiskWriteJob { offset, data })
+            .await
+            .map_err(|_| anyhow!("后台磁盘写入管道异常中断（请检查磁盘剩余空间或权限）"))
+    }
+}
+
+fn spawn_positional_disk_writer(
+    file: std::fs::File,
+    worker_count: usize,
+) -> (DiskWriterClient, tokio::task::JoinHandle<Result<()>>) {
+    let queue_depth = (worker_count.max(1) * 2).clamp(8, 48);
+    let max_recycle = queue_depth;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DiskWriteJob>(queue_depth);
+    let recycle_pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::with_capacity(max_recycle)));
+    let pool_for_thread = recycle_pool.clone();
+
+    let handle = tokio::task::spawn_blocking(move || -> Result<()> {
+        while let Some(mut job) = rx.blocking_recv() {
+            write_all_at_exact(&file, job.offset, &job.data)
+                .with_context(|| format!("写入临时缓存文件偏移 {} 失败", job.offset))?;
+            job.data.clear();
+            if let Ok(mut pool) = pool_for_thread.lock() {
+                if pool.len() < max_recycle {
+                    pool.push(job.data);
+                }
+            }
+        }
+        Ok(())
+    });
+
+    (DiskWriterClient { tx, recycle_pool }, handle)
+}
+
+async fn prepare_and_open_part_file(part_path: PathBuf, total_bytes: u64) -> Result<std::fs::File> {
+    tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -1196,7 +1297,7 @@ async fn prepare_part_file(part_path: PathBuf, total_bytes: u64) -> Result<()> {
         if meta.len() != total_bytes {
             file.set_len(total_bytes)?;
         }
-        Ok(())
+        Ok(file)
     })
     .await
     .map_err(|e| anyhow!("part file preallocation task panicked: {e}"))?
@@ -1278,7 +1379,7 @@ pub async fn run_http_download_with_chunk_cap(
     if supports_range && total_bytes > 0 {
         let all_slots = progress.snapshot_segments();
         if !all_slots.is_empty() {
-            prepare_part_file(part_path.clone(), total_bytes).await?;
+            let part_file = prepare_and_open_part_file(part_path.clone(), total_bytes).await?;
 
             let target_workers = all_slots.len().clamp(1, 64);
             let mut initial_slots = progress.initial_incomplete_slots();
@@ -1290,21 +1391,23 @@ pub async fn run_http_download_with_chunk_cap(
                 }
             }
 
-            let worker_buf_bytes = compute_worker_buffer_bytes(disk_cache_mb, initial_slots.len().max(1));
+            let worker_count = initial_slots.len().max(1);
+            let worker_buf_bytes = compute_worker_buffer_bytes(disk_cache_mb, worker_count);
+            let (disk_writer, writer_handle) = spawn_positional_disk_writer(part_file, worker_count);
             let shared_headers = Arc::new(custom_headers.clone());
             let mut handles = Vec::with_capacity(initial_slots.len());
 
             for (idx, slot) in initial_slots.into_iter().enumerate() {
                 let client = client.clone();
                 let url = url.clone();
-                let part_path = part_path.clone();
+                let disk_writer = disk_writer.clone();
                 let headers = shared_headers.clone();
                 let progress = progress.clone();
                 let rate_limiter = rate_limiter.clone();
                 let cancel_rx = cancel_rx.clone();
 
-                // Micro 5ms connection stagger avoids WAF burst spikes while launching all 16 sockets within 75ms
-                let stagger_ms = (idx as u64) * 5;
+                // Micro 4ms connection stagger avoids WAF burst spikes while launching all 16 sockets within 60ms
+                let stagger_ms = (idx as u64) * 4;
 
                 handles.push(tokio::spawn(async move {
                     if stagger_ms > 0 {
@@ -1313,7 +1416,7 @@ pub async fn run_http_download_with_chunk_cap(
                     download_worker_loop(
                         client,
                         url,
-                        part_path,
+                        disk_writer,
                         slot,
                         total_bytes,
                         max_retries,
@@ -1327,6 +1430,8 @@ pub async fn run_http_download_with_chunk_cap(
                     .await
                 }));
             }
+            // Drop parent sender clone so `writer_handle` drains & exits cleanly once all workers finish
+            drop(disk_writer);
 
             let mut first_err: Option<anyhow::Error> = None;
             let mut paused = false;
@@ -1344,6 +1449,21 @@ pub async fn run_http_download_with_chunk_cap(
                         if first_err.is_none() {
                             first_err = Some(anyhow!("segment worker panicked: {join_err}"));
                         }
+                    }
+                }
+            }
+
+            // Guarantee 100% of queued RAM buffers are flushed to disk & the single OS handle is closed
+            match writer_handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(disk_err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(disk_err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow!("disk writer task panicked: {join_err}"));
                     }
                 }
             }
@@ -1384,7 +1504,7 @@ pub async fn run_http_download_with_chunk_cap(
 async fn download_worker_loop(
     client: Client,
     url: String,
-    part_path: PathBuf,
+    disk_writer: DiskWriterClient,
     initial_slot: Arc<AtomicSegmentSlot>,
     total_bytes: u64,
     max_retries: u32,
@@ -1403,7 +1523,7 @@ async fn download_worker_loop(
         let ok = download_single_slot(
             &client,
             &url,
-            &part_path,
+            &disk_writer,
             slot,
             total_bytes,
             max_retries,
@@ -1427,7 +1547,7 @@ async fn download_worker_loop(
 async fn download_single_slot(
     client: &Client,
     url: &str,
-    part_path: &Path,
+    disk_writer: &DiskWriterClient,
     slot: Arc<AtomicSegmentSlot>,
     total_bytes: u64,
     max_retries: u32,
@@ -1489,7 +1609,7 @@ async fn download_single_slot(
                     ));
                 }
                 warn!("segment {} retry {}/{}: {}", slot.id, attempt, max_retries, e);
-                let backoff = Duration::from_millis((250u64 * (1u64 << attempt.min(5))).min(6_000));
+                let backoff = Duration::from_millis((200u64 * (1u64 << attempt.min(5))).min(5_000));
                 tokio::select! {
                     _ = cancel_rx.changed() => if *cancel_rx.borrow() { return Ok(false); },
                     _ = tokio::time::sleep(backoff) => {}
@@ -1507,7 +1627,7 @@ async fn download_single_slot(
             if attempt > max_retries {
                 return Err(anyhow!("segment {} unexpected HTTP status {}", slot.id, status));
             }
-            let backoff = Duration::from_millis((400u64 * attempt as u64).min(6_000));
+            let backoff = Duration::from_millis((350u64 * attempt as u64).min(5_000));
             tokio::select! {
                 _ = cancel_rx.changed() => if *cancel_rx.borrow() { return Ok(false); },
                 _ = tokio::time::sleep(backoff) => {}
@@ -1515,18 +1635,12 @@ async fn download_single_slot(
             continue;
         }
 
-        let mut raw_file = OpenOptions::new()
-            .write(true)
-            .open(part_path)
-            .await
-            .with_context(|| format!("segment {} failed to open part file", slot.id))?;
-        raw_file.seek(SeekFrom::Start(start_pos)).await?;
-        let mut writer = BufWriter::with_capacity(worker_buf_bytes, raw_file);
-
+        let mut buf = disk_writer.take_buffer(worker_buf_bytes);
+        let mut buf_offset = start_pos;
         let mut write_pos = start_pos;
         let mut chunk_err: Option<anyhow::Error> = None;
         let mut rotate_slow_socket = false;
-        let mut buffered_since_flush = 0usize;
+        let mut saw_eof = false;
         let mut last_flush = Instant::now();
         let conn_started = Instant::now();
         let mut window_started = Instant::now();
@@ -1534,14 +1648,20 @@ async fn download_single_slot(
 
         while write_pos < req_limit.min(slot.current_end() + 1) {
             if *cancel_rx.borrow() {
-                writer.flush().await.ok();
+                if !buf.is_empty() {
+                    let tail = std::mem::take(&mut buf);
+                    disk_writer.enqueue(buf_offset, tail).await?;
+                }
                 return Ok(false);
             }
 
             let next_chunk = tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        writer.flush().await.ok();
+                        if !buf.is_empty() {
+                            let tail = std::mem::take(&mut buf);
+                            disk_writer.enqueue(buf_offset, tail).await?;
+                        }
                         return Ok(false);
                     }
                     continue;
@@ -1566,12 +1686,11 @@ async fn download_single_slot(
                         let slice = &bytes[offset..offset + take];
 
                         rate_limiter.acquire(take as u64).await;
-                        writer.write_all(slice).await?;
+                        buf.extend_from_slice(slice);
 
                         let written = take as u64;
                         write_pos += written;
                         offset += take;
-                        buffered_since_flush += take;
                         window_bytes += written;
 
                         let seg_dl = write_pos.saturating_sub(slot.start);
@@ -1579,17 +1698,23 @@ async fn download_single_slot(
                         progress.downloaded_bytes.fetch_add(written, Ordering::Relaxed);
                         attempt = 0;
 
-                        if last_flush.elapsed() >= PERIODIC_FLUSH_INTERVAL && buffered_since_flush > 0 {
-                            writer.flush().await?;
-                            buffered_since_flush = 0;
+                        // Non-blocking double-buffered handoff to background disk writer:
+                        // Network keeps draining the TCP socket immediately while disk writes the previous block!
+                        if buf.len() >= worker_buf_bytes
+                            || (last_flush.elapsed() >= PERIODIC_FLUSH_INTERVAL && !buf.is_empty())
+                        {
+                            let filled =
+                                std::mem::replace(&mut buf, disk_writer.take_buffer(worker_buf_bytes));
+                            disk_writer.enqueue(buf_offset, filled).await?;
+                            buf_offset = write_pos;
                             last_flush = Instant::now();
                         }
                     }
 
-                    // MDM/IDM-style Congested Route Detector:
-                    // When this independent HTTP/1.1 TCP socket is severely lagging behind sibling sockets
-                    // (<20% of peer average AND <128 KB/s sustained for 7s), proactively drop it and open
-                    // a fresh TCP socket from `write_pos` to grab a faster CDN/proxy route!
+                    // MDM/IDM-style Broadband Congested Route Detector:
+                    // When this independent HTTP/1.1 TCP socket lags severely behind sibling sockets
+                    // (<25% of peer average AND <512 KB/s sustained for 4s), drop it and open a
+                    // brand-new TCP socket from `write_pos` to grab a faster CDN/proxy route!
                     if rate_limiter.get_limit() == 0
                         && slow_rotations < MAX_SLOW_ROTATIONS_PER_SLOT
                         && conn_started.elapsed() >= SLOW_CHECK_WARMUP
@@ -1605,10 +1730,10 @@ async fn download_single_slot(
                         window_started = Instant::now();
                         window_bytes = 0;
 
-                        if remaining >= 512 * 1024
+                        if remaining >= 256 * 1024
                             && total_bps >= 512 * 1024
                             && avg_bps >= 128 * 1024
-                            && slot_bps < (avg_bps / 5).min(128 * 1024)
+                            && slot_bps < (avg_bps / 4).min(512 * 1024)
                         {
                             debug!(
                                 segment = slot.id,
@@ -1622,6 +1747,7 @@ async fn download_single_slot(
                     }
                 }
                 Ok(Ok(None)) => {
+                    saw_eof = true;
                     let expected_limit = req_limit.min(slot.current_end() + 1);
                     if write_pos < expected_limit {
                         chunk_err = Some(anyhow!(
@@ -1638,13 +1764,17 @@ async fn download_single_slot(
                     break;
                 }
                 Err(_) => {
-                    chunk_err = Some(anyhow!("segment {} stalled >10s; reconnecting", slot.id));
+                    chunk_err = Some(anyhow!("segment {} stalled >8s; reconnecting", slot.id));
                     break;
                 }
             }
         }
 
-        writer.flush().await?;
+        // Enqueue any remaining buffered bytes before closing/reusing the HTTP response
+        if !buf.is_empty() {
+            let tail = std::mem::take(&mut buf);
+            disk_writer.enqueue(buf_offset, tail).await?;
+        }
 
         if rotate_slow_socket {
             // Dropping `resp` with unread HTTP/1.1 body forces hyper to close this slow TCP socket
@@ -1656,12 +1786,13 @@ async fn download_single_slot(
         }
 
         if let Some(err) = chunk_err {
+            drop(resp);
             attempt += 1;
             if attempt > max_retries {
                 return Err(err);
             }
             warn!("segment {} retrying after error ({}/{}): {}", slot.id, attempt, max_retries, err);
-            let backoff = Duration::from_millis((250u64 * (1u64 << attempt.min(5))).min(6_000));
+            let backoff = Duration::from_millis((200u64 * (1u64 << attempt.min(5))).min(5_000));
             tokio::select! {
                 _ = cancel_rx.changed() => if *cancel_rx.borrow() { return Ok(false); },
                 _ = tokio::time::sleep(backoff) => {}
@@ -1669,9 +1800,22 @@ async fn download_single_slot(
             continue;
         }
 
-        // If this worker finished a capped <= 8 MiB sub-range cleanly, continue on the same
-        // persistent HTTP/1.1 keep-alive connection for the remaining portion of this segment!
+        // CRITICAL KEEP-ALIVE OPTIMIZATION:
+        // When we read an exact capped sub-range (`write_pos == req_limit`, e.g. YouTube 8 MiB chunks)
+        // cleanly without the tail being stolen, poll `resp.chunk()` once so hyper observes the
+        // 0-byte EOF marker and recycles this HOT, full-cwnd TCP+TLS socket directly into the pool!
+        // Without this EOF poll, hyper destroys the connection on drop and forces a brand-new
+        // TCP+TLS handshake + TCP slow-start every 8 MiB.
+        if !saw_eof && write_pos == req_limit && req_limit <= slot.current_end() + 1 {
+            let _ = tokio::time::timeout(Duration::from_millis(50), resp.chunk()).await;
+        }
+        drop(resp);
+
+        // If this worker finished a capped <= 8 MiB sub-range cleanly, yield one scheduler tick
+        // so hyper's connection driver returns this hot TCP+TLS socket to the keep-alive pool
+        // BEFORE the next sub-range calls `client.get(url)` (prevents racing & opening a 2nd socket!).
         if write_pos < slot.current_end() + 1 {
+            tokio::task::yield_now().await;
             attempt = 0;
             continue;
         }

@@ -6,13 +6,15 @@ import {
   Moon,
   Pause,
   Play,
+  Power,
   Search,
   Square,
   Sun,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
-import { api, isTauriRuntime } from "../api";
+import { api, formatSpeed, isTauriRuntime } from "../api";
 import type { NavFilter } from "../types";
 
 interface HeaderBarProps {
@@ -20,7 +22,10 @@ interface HeaderBarProps {
   searchQuery: string;
   onSearchChange: (q: string) => void;
   speedLimitBps: number;
+  quietModeSpeedBps: number;
   onQuickSpeedLimit: (bps: number) => void;
+  postCompleteAction: "none" | "sleep" | "shutdown";
+  onChangePostAction: (action: "none" | "sleep" | "shutdown") => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
   onClearCompleted: () => void;
@@ -35,11 +40,14 @@ const TITLES: Record<NavFilter, string> = {
   paused: "已暂停任务",
   completed: "已完成文件",
   error: "异常任务",
+  search: "种子资源搜索与活种检测",
+  webdav: "WebDAV / NAS 个人云盘",
   settings: "引擎与网络设置",
 };
 
 const SPEED_PRESETS = [
   { label: "不限速（全速）", value: 0 },
+  { label: "限速 2 MB/s", value: 2 * 1024 * 1024 },
   { label: "限速 5 MB/s", value: 5 * 1024 * 1024 },
   { label: "限速 10 MB/s", value: 10 * 1024 * 1024 },
   { label: "限速 25 MB/s", value: 25 * 1024 * 1024 },
@@ -51,7 +59,10 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   searchQuery,
   onSearchChange,
   speedLimitBps,
+  quietModeSpeedBps,
   onQuickSpeedLimit,
+  postCompleteAction,
+  onChangePostAction,
   onPauseAll,
   onResumeAll,
   onClearCompleted,
@@ -59,7 +70,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onToggleTheme,
   visibleCount,
 }) => {
-  const isSettings = activeNav === "settings";
+  const isSpecialPage =
+    activeNav === "settings" || activeNav === "search" || activeNav === "webdav";
   const inTauri = isTauriRuntime();
   const [maximized, setMaximized] = useState(false);
 
@@ -77,6 +89,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     }
   };
 
+  const isQuietActive = speedLimitBps > 0;
+
   return (
     <header
       className="header-bar"
@@ -91,7 +105,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         <h1 className="header-title" data-tauri-drag-region>
           {TITLES[activeNav]}
         </h1>
-        {!isSettings && (
+        {!isSpecialPage && (
           <span className="header-subtitle mono" data-tauri-drag-region>
             {visibleCount} 项
           </span>
@@ -101,7 +115,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       <div className="header-drag-spacer" data-tauri-drag-region />
 
       <div className="header-actions">
-        {!isSettings && (
+        {!isSpecialPage && (
           <>
             <div className="search-box">
               <Search size={14} />
@@ -146,8 +160,45 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 <span>清空记录</span>
               </button>
             )}
+
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }} title="全部任务完成后自动执行的电源操作">
+              <Power
+                size={13}
+                style={{
+                  color: postCompleteAction !== "none" ? "var(--accent-bright)" : "var(--text-muted)",
+                }}
+              />
+              <select
+                id="select-post-action"
+                className="speed-select"
+                aria-label="全部完成后操作"
+                value={postCompleteAction}
+                onChange={(e) =>
+                  onChangePostAction(e.target.value as "none" | "sleep" | "shutdown")
+                }
+              >
+                <option value="none">完成后无操作</option>
+                <option value="sleep">完成后睡眠</option>
+                <option value="shutdown">完成后关机</option>
+              </select>
+            </div>
           </>
         )}
+
+        <button
+          id="btn-quiet-mode"
+          type="button"
+          className={`ghost-btn quiet-pill ${isQuietActive ? "active" : ""}`}
+          onClick={() => onQuickSpeedLimit(isQuietActive ? 0 : quietModeSpeedBps)}
+          title={
+            isQuietActive
+              ? "当前已开启限速，点击恢复全速不限"
+              : `一键开启低干扰模式（限速 ${formatSpeed(quietModeSpeedBps)}，适合边打游戏/追剧边下载）`
+          }
+        >
+          <Zap size={13} />
+          <span>{isQuietActive ? "已限速" : "低干扰"}</span>
+        </button>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <Gauge size={15} style={{ color: "var(--accent)" }} />
@@ -169,7 +220,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               </option>
             ))}
             {!SPEED_PRESETS.some((p) => p.value === speedLimitBps) && (
-              <option value={-1}>自定义限速</option>
+              <option value={-1}>自定义 {formatSpeed(speedLimitBps)}</option>
             )}
           </select>
         </div>

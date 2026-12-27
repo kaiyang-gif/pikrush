@@ -5,8 +5,9 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use pikrush_core::{
-    AddTaskRequest, AddTorrentBytesRequest, DownloadManager, EngineSettings,
-    TorrentPreviewRequest,
+    AddTaskRequest, AddTorrentBytesRequest, CheckMagnetsHealthRequest, DownloadManager,
+    EngineSettings, RefreshTaskSourceRequest, TorrentPreviewRequest, TorrentSearchRequest,
+    WebDavDownloadRequest, WebDavListRequest, WebDavProfile,
 };
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -30,6 +31,22 @@ struct UpdateFilesBody {
 #[derive(Deserialize)]
 struct CheckDuplicatesBody {
     source: String,
+}
+
+#[derive(Deserialize)]
+struct ChecksumBody {
+    #[serde(default)]
+    expected: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PlaylistBody {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct PowerActionBody {
+    action: String,
 }
 
 #[tokio::main]
@@ -64,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/snapshot", get(api_snapshot))
         .route("/tasks", post(api_add_tasks))
         .route("/tasks/check-duplicates", post(api_check_duplicates))
+        .route("/tasks/refresh-source", post(api_refresh_task_source))
         .route("/tasks/torrent", post(api_add_torrent))
         .route("/tasks/torrent/preview", post(api_preview_torrent))
         .route("/tasks/pause-all", post(api_pause_all))
@@ -72,8 +90,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/tasks/{id}/pause", post(api_pause_task))
         .route("/tasks/{id}/resume", post(api_resume_task))
         .route("/tasks/{id}/retry", post(api_retry_task))
+        .route("/tasks/{id}/prioritize", post(api_prioritize_task))
+        .route("/tasks/{id}/checksum", post(api_verify_checksum))
+        .route("/tasks/{id}/extract", post(api_extract_archive))
         .route("/tasks/{id}/files", put(api_update_torrent_files))
         .route("/tasks/{id}", delete(api_delete_task))
+        .route("/search/torrents", post(api_search_torrents))
+        .route("/search/check-magnets", post(api_check_magnets))
+        .route("/webdav/list", post(api_webdav_list))
+        .route("/webdav/test", post(api_webdav_test))
+        .route("/webdav/download", post(api_webdav_download))
+        .route("/playlist/inspect", post(api_inspect_playlist))
+        .route("/system/power", post(api_power_action))
         .route("/settings", get(api_get_settings).put(api_update_settings))
         .route("/update/check", get(api_check_updates))
         .route("/ws", get(api_ws))
@@ -228,6 +256,158 @@ async fn api_update_settings(
 ) -> impl IntoResponse {
     match mgr.update_settings(settings).await {
         Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_search_torrents(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(req): Json<TorrentSearchRequest>,
+) -> impl IntoResponse {
+    match mgr.search_torrents(req).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_check_magnets(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(req): Json<CheckMagnetsHealthRequest>,
+) -> impl IntoResponse {
+    match mgr.check_magnets_health(&req.sources).await {
+        Ok(items) => (StatusCode::OK, Json(serde_json::json!(items))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_refresh_task_source(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(req): Json<RefreshTaskSourceRequest>,
+) -> impl IntoResponse {
+    match mgr.refresh_task_source(req).await {
+        Ok(task) => (StatusCode::OK, Json(serde_json::json!(task))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_prioritize_task(
+    State(mgr): State<Arc<DownloadManager>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match mgr.prioritize_task(&id).await {
+        Ok(task) => (StatusCode::OK, Json(serde_json::json!(task))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_verify_checksum(
+    State(mgr): State<Arc<DownloadManager>>,
+    Path(id): Path<String>,
+    Json(body): Json<ChecksumBody>,
+) -> impl IntoResponse {
+    match mgr.verify_task_checksum(&id, body.expected).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_extract_archive(
+    State(mgr): State<Arc<DownloadManager>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match mgr.extract_task_archive(&id).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_webdav_list(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(req): Json<WebDavListRequest>,
+) -> impl IntoResponse {
+    match mgr.list_webdav(req).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_webdav_test(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(profile): Json<WebDavProfile>,
+) -> impl IntoResponse {
+    match mgr.test_webdav_profile(profile).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_webdav_download(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(req): Json<WebDavDownloadRequest>,
+) -> impl IntoResponse {
+    match mgr.download_webdav_files(req).await {
+        Ok(tasks) => (StatusCode::OK, Json(serde_json::json!(tasks))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_inspect_playlist(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(body): Json<PlaylistBody>,
+) -> impl IntoResponse {
+    match mgr.inspect_playlist(&body.url).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_power_action(Json(body): Json<PowerActionBody>) -> impl IntoResponse {
+    match pikrush_core::sys_utils::execute_system_power_action(&body.action) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),

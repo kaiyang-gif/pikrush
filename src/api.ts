@@ -1,16 +1,27 @@
 import type {
   AddTaskRequest,
   AddTorrentBytesRequest,
+  AllDownloadsCompletedEvent,
   ClipboardDetectedPayload,
   DownloadTask,
   DuplicatePromptPayload,
   DuplicateTaskMatch,
   EngineSettings,
   EngineSnapshot,
+  ExtractArchiveResult,
+  FileChecksumResult,
+  MagnetHealthItem,
+  OpenTorrentFilePayload,
+  PlaylistInspectResponse,
+  TaskCompletedEvent,
   TorrentPreviewRequest,
   TorrentPreviewResponse,
+  TorrentSearchRequest,
+  TorrentSearchResponse,
   UpdateCheckResult,
   UpdateProgressEvent,
+  WebDavListResponse,
+  WebDavProfile,
 } from "./types";
 
 declare global {
@@ -177,6 +188,131 @@ export const api = {
     });
   },
 
+  async searchTorrents(request: TorrentSearchRequest): Promise<TorrentSearchResponse> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<TorrentSearchResponse>("search_torrents", { request });
+    }
+    return httpJson<TorrentSearchResponse>("/api/search/torrents", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  },
+
+  async checkMagnetsHealth(sources: string): Promise<MagnetHealthItem[]> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<MagnetHealthItem[]>("check_magnets_health", {
+        request: { sources },
+      });
+    }
+    return httpJson<MagnetHealthItem[]>("/api/search/check-magnets", {
+      method: "POST",
+      body: JSON.stringify({ sources }),
+    });
+  },
+
+  async refreshTaskSource(
+    taskId: string,
+    newSource: string,
+    headers?: Record<string, string>
+  ): Promise<DownloadTask> {
+    const request = { task_id: taskId, new_source: newSource, headers };
+    if (isTauriRuntime()) {
+      return tauriInvoke<DownloadTask>("refresh_task_source", { request });
+    }
+    return httpJson<DownloadTask>("/api/tasks/refresh-source", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  },
+
+  async prioritizeTask(id: string): Promise<DownloadTask> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DownloadTask>("prioritize_task", { id });
+    }
+    return httpJson<DownloadTask>(`/api/tasks/${encodeURIComponent(id)}/prioritize`, {
+      method: "POST",
+    });
+  },
+
+  async verifyTaskChecksum(taskId: string, expected?: string): Promise<FileChecksumResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<FileChecksumResult>("verify_task_checksum", {
+        taskId,
+        expected: expected?.trim() || null,
+      });
+    }
+    return httpJson<FileChecksumResult>(`/api/tasks/${encodeURIComponent(taskId)}/checksum`, {
+      method: "POST",
+      body: JSON.stringify({ expected: expected?.trim() || null }),
+    });
+  },
+
+  async extractTaskArchive(taskId: string): Promise<ExtractArchiveResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<ExtractArchiveResult>("extract_task_archive", { taskId });
+    }
+    return httpJson<ExtractArchiveResult>(`/api/tasks/${encodeURIComponent(taskId)}/extract`, {
+      method: "POST",
+    });
+  },
+
+  async listWebDav(profileId: string, path: string): Promise<WebDavListResponse> {
+    const request = { profile_id: profileId, path };
+    if (isTauriRuntime()) {
+      return tauriInvoke<WebDavListResponse>("list_webdav", { request });
+    }
+    return httpJson<WebDavListResponse>("/api/webdav/list", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  },
+
+  async testWebDavProfile(profile: WebDavProfile): Promise<WebDavListResponse> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<WebDavListResponse>("test_webdav_profile", { profile });
+    }
+    return httpJson<WebDavListResponse>("/api/webdav/test", {
+      method: "POST",
+      body: JSON.stringify(profile),
+    });
+  },
+
+  async downloadWebDavFiles(
+    profileId: string,
+    paths: string[],
+    saveDir?: string
+  ): Promise<DownloadTask[]> {
+    const request = { profile_id: profileId, paths, save_dir: saveDir };
+    if (isTauriRuntime()) {
+      return tauriInvoke<DownloadTask[]>("download_webdav_files", { request });
+    }
+    return httpJson<DownloadTask[]>("/api/webdav/download", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  },
+
+  async inspectPlaylist(url: string): Promise<PlaylistInspectResponse> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<PlaylistInspectResponse>("inspect_playlist", { url });
+    }
+    return httpJson<PlaylistInspectResponse>("/api/playlist/inspect", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+  },
+
+  async executePowerAction(action: "sleep" | "shutdown"): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("execute_power_action", { action });
+      return;
+    }
+    await httpJson("/api/system/power", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+  },
+
   async pickDirectory(defaultPath?: string, title = "选择下载保存目录"): Promise<string | null> {
     if (!isTauriRuntime()) {
       return null;
@@ -240,6 +376,60 @@ export const api = {
     import("@tauri-apps/api/event").then(({ listen }) => {
       listen<UpdateProgressEvent>("update-progress", (event) => {
         if (!cancelled) onProgress(event.payload);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  },
+
+  subscribeOpenTorrentFile(onOpen: (payload: OpenTorrentFilePayload) => void): () => void {
+    if (!isTauriRuntime()) return () => {};
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen<OpenTorrentFilePayload>("open-torrent-file", (event) => {
+        if (!cancelled) onOpen(event.payload);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  },
+
+  subscribeTaskCompleted(onDone: (evt: TaskCompletedEvent) => void): () => void {
+    if (!isTauriRuntime()) return () => {};
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen<TaskCompletedEvent>("task-completed", (event) => {
+        if (!cancelled) onDone(event.payload);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  },
+
+  subscribeAllDownloadsCompleted(onAllDone: (evt: AllDownloadsCompletedEvent) => void): () => void {
+    if (!isTauriRuntime()) return () => {};
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen<AllDownloadsCompletedEvent>("all-downloads-completed", (event) => {
+        if (!cancelled) onAllDone(event.payload);
       }).then((fn) => {
         if (cancelled) fn();
         else unlisten = fn;
@@ -391,6 +581,36 @@ export const api = {
     await getCurrentWindow().startDragging();
   },
 };
+
+export function playCompletionChime(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [587.33, 880.0]; // D5 -> A5 crisp two-tone chime
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+      gain.gain.setValueAtTime(0.0001, now + idx * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.09, now + idx * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.35);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.11);
+      osc.stop(now + idx * 0.11 + 0.38);
+    });
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 800);
+  } catch {
+    // ignore WebAudio restrictions
+  }
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";

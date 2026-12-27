@@ -67,6 +67,18 @@ impl TaskStore {
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN audio_url TEXT", []);
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN temp_path TEXT", []);
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN quality TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN download_subtitles INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN embed_thumbnail INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -83,6 +95,12 @@ impl TaskStore {
                 // Auto-migrate legacy custom PikRush UA that caused 403 on NVIDIA / Cloudflare CDNs
                 if settings.user_agent.starts_with("PikRush/") || settings.user_agent.trim().is_empty() {
                     settings.user_agent = DEFAULT_BROWSER_USER_AGENT.to_string();
+                }
+                // Auto-migrate v0.6.9 full-text Archive.org template to v0.6.10+ title/identifier/creator relevance query
+                for src in &mut settings.search_sources {
+                    if src.id == "archive-org" && src.url_template == crate::model::ARCHIVE_ORG_URL_LEGACY {
+                        src.url_template = crate::model::ARCHIVE_ORG_URL_V2.to_string();
+                    }
                 }
                 return Ok(settings);
             }
@@ -116,6 +134,7 @@ impl TaskStore {
                 total_bytes, downloaded_bytes, uploaded_bytes, threads,
                 supports_range, segments_json, files_json, info_hash,
                 headers_json, audio_url, quality,
+                priority, download_subtitles, embed_thumbnail,
                 retry_count, max_retries, error_message,
                 created_at, updated_at, completed_at
             ) VALUES (
@@ -124,7 +143,8 @@ impl TaskStore {
                 ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19,
                 ?20, ?21, ?22,
-                ?23, ?24, ?25
+                ?23, ?24, ?25,
+                ?26, ?27, ?28
             )
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
@@ -145,6 +165,9 @@ impl TaskStore {
                 headers_json = excluded.headers_json,
                 audio_url = excluded.audio_url,
                 quality = excluded.quality,
+                priority = excluded.priority,
+                download_subtitles = excluded.download_subtitles,
+                embed_thumbnail = excluded.embed_thumbnail,
                 retry_count = excluded.retry_count,
                 max_retries = excluded.max_retries,
                 error_message = excluded.error_message,
@@ -171,6 +194,9 @@ impl TaskStore {
                 headers_json,
                 task.audio_url,
                 task.quality,
+                task.priority,
+                if task.download_subtitles { 1 } else { 0 },
+                if task.embed_thumbnail { 1 } else { 0 },
                 task.retry_count,
                 task.max_retries,
                 task.error_message,
@@ -197,10 +223,11 @@ impl TaskStore {
                 total_bytes, downloaded_bytes, uploaded_bytes, threads,
                 supports_range, segments_json, files_json, info_hash,
                 headers_json, audio_url, quality,
+                priority, download_subtitles, embed_thumbnail,
                 retry_count, max_retries, error_message,
                 created_at, updated_at, completed_at
             FROM tasks
-            ORDER BY created_at DESC
+            ORDER BY priority DESC, created_at DESC
             "#,
         )?;
 
@@ -255,12 +282,15 @@ impl TaskStore {
                 audio_url: row.get(17)?,
                 quality: row.get(18)?,
                 status_note: None,
-                retry_count: row.get(19)?,
-                max_retries: row.get(20)?,
-                error_message: row.get(21)?,
-                created_at: row.get(22)?,
-                updated_at: row.get(23)?,
-                completed_at: row.get(24)?,
+                priority: row.get(19)?,
+                download_subtitles: row.get::<_, i64>(20)? != 0,
+                embed_thumbnail: row.get::<_, i64>(21)? != 0,
+                retry_count: row.get(22)?,
+                max_retries: row.get(23)?,
+                error_message: row.get(24)?,
+                created_at: row.get(25)?,
+                updated_at: row.get(26)?,
+                completed_at: row.get(27)?,
             };
             task.recompute_progress();
             Ok(task)
