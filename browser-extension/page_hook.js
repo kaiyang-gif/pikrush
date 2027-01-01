@@ -109,6 +109,7 @@
             descText: rawDesc.slice(0, 120),
             durationSec,
             isDetail: isDetailCtx,
+            isFeedPreload: !isDetailCtx,
             title,
             type: "mp4",
             width,
@@ -133,6 +134,7 @@
             descText: rawDesc.slice(0, 120),
             durationSec,
             isDetail: isDetailCtx,
+            isFeedPreload: !isDetailCtx,
             title,
             type: "mp4",
             width: obj.video.width || 0,
@@ -155,7 +157,7 @@
       if (k === "aweme_detail" || k === "aweme") {
         scanDouyinObject(obj[k], depth + 1, true);
       } else if (k === "aweme_list" || k === "data" || k === "item_list" || k === "cards") {
-        scanDouyinObject(obj[k], depth + 1, isDetailCtx);
+        scanDouyinObject(obj[k], depth + 1, false);
       }
     }
   }
@@ -498,7 +500,168 @@
       }
     }
     if (domItems.length > 0) emitMedia(domItems);
+    emitActiveVideoHint();
   }
+
+  // 4. MAIN-world active video inspector: extracts exact awemeId/bvid from React Fiber props
+  //    and real stream URL from xgplayer / hls.js / DPlayer / ArtPlayer instances behind blob: URLs!
+  let lastHintSig = "";
+
+  function findBestActiveVideoMain() {
+    const videos = Array.from(document.querySelectorAll("video"));
+    let best = null;
+    let bestScore = 0;
+    for (const v of videos) {
+      const rect = v.getBoundingClientRect();
+      const visW = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
+      const visH = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+      if (visW < 140 || visH < 90) continue;
+      const area = visW * visH;
+      const playing = !v.paused && !v.ended && v.readyState >= 2;
+      const unmuted = !v.muted && v.volume > 0;
+      const boost = playing && unmuted ? 16 : playing ? 4 : 1;
+      const score = area * boost;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    return best;
+  }
+
+  function extractIdFromReactProps(el) {
+    let cur = el;
+    for (let depth = 0; cur && depth < 12; depth++, cur = cur.parentElement) {
+      try {
+        const keys = Object.keys(cur);
+        for (const k of keys) {
+          if (!k.startsWith("__reactFiber$") && !k.startsWith("__reactProps$")) continue;
+          let node = cur[k];
+          for (let step = 0; node && step < 16; step++) {
+            const props = node.memoizedProps || node.pendingProps || node;
+            const candidates = [
+              props?.awemeInfo,
+              props?.aweme,
+              props?.videoInfo,
+              props?.item,
+              props?.data,
+              props,
+            ];
+            for (const c of candidates) {
+              if (!c || typeof c !== "object") continue;
+              const rawId = c.awemeId || c.aweme_id || c.group_id || c.bvid || c.noteId;
+              if (rawId && (/^\d{10,}$/.test(String(rawId)) || /^BV[a-zA-Z0-9]+$/i.test(String(rawId)))) {
+                const desc = String(c.desc || c.title || c.preview_title || "").trim();
+                return { videoId: String(rawId), title: desc ? cleanTitle(desc) : "" };
+              }
+            }
+            node = node.return;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      if (
+        cur.matches?.(
+          '[data-e2e="feed-active-video"], article, ytd-reel-video-renderer, [role="dialog"], .xgplayer, .bpx-player-container'
+        )
+      ) {
+        break;
+      }
+    }
+    return { videoId: "", title: "" };
+  }
+
+  function extractPlayerStreamUrl(v) {
+    if (!v) return "";
+    const direct = v.currentSrc || v.src || "";
+    if (/^https?:\/\//i.test(direct) && !/\.googlevideo\.com\/videoplayback/i.test(direct)) {
+      return direct;
+    }
+    const probes = [
+      v.player,
+      v._player,
+      v.hls,
+      v._hls,
+      v.parentElement?.player,
+      v.closest?.(".xgplayer")?.player,
+      window.xgplayer,
+      window.dp,
+      window.dplayer,
+      window.art,
+      window.player,
+    ];
+    for (const p of probes) {
+      if (!p || typeof p !== "object") continue;
+      const urls = [
+        p.url,
+        p.src,
+        p.config?.url,
+        p.options?.video?.url,
+        p.hls?.url,
+        p.hls?.levels?.[p.hls?.currentLevel]?.url?.[0],
+        p.video?.url,
+      ];
+      for (const u of urls) {
+        if (typeof u === "string" && /^https?:\/\//i.test(u) && !/\.googlevideo\.com\/videoplayback/i.test(u)) {
+          return u;
+        }
+      }
+    }
+    return "";
+  }
+
+  function emitActiveVideoHint(targetVideo) {
+    const v = targetVideo && targetVideo.tagName === "VIDEO" ? targetVideo : findBestActiveVideoMain();
+    if (!v) return;
+    const reactInfo = extractIdFromReactProps(v);
+    const playUrl = extractPlayerStreamUrl(v);
+    const hint = {
+      videoId: reactInfo.videoId || "",
+      title: reactInfo.title || "",
+      playUrl: playUrl || "",
+      durationSec: Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration) : 0,
+      width: v.videoWidth || 0,
+      height: v.videoHeight || 0,
+      isPlaying: !v.paused && !v.ended && v.readyState >= 2,
+      timestamp: Date.now(),
+    };
+    const sig = `${hint.videoId}|${hint.playUrl}|${hint.title}|${hint.durationSec}|${hint.isPlaying}`;
+    if (sig === lastHintSig) return;
+    lastHintSig = sig;
+    if (hint.playUrl) {
+      emitMedia([
+        {
+          url: hint.playUrl,
+          videoId: hint.videoId || "",
+          title: hint.title || cleanTitle(document.title),
+          durationSec: hint.durationSec,
+          width: hint.width,
+          height: hint.height,
+          isDetail: true,
+          type: /\.m3u8(\?|$)/i.test(hint.playUrl) ? "hls" : "mp4",
+          qualityLabel: hint.height ? `${hint.height}P` : "当前视频",
+          referer: location.href,
+          origin: location.origin,
+          pageUrl: location.href,
+          sourceTag: "player-active",
+          lastActiveAt: Date.now(),
+          activeHits: 3,
+        },
+      ]);
+    }
+    window.postMessage({ __pikrush: true, type: "PIKRUSH_ACTIVE_VIDEO_HINT", hint }, "*");
+  }
+
+  document.addEventListener("play", (e) => emitActiveVideoHint(e.target), true);
+  document.addEventListener("playing", (e) => emitActiveVideoHint(e.target), true);
+  document.addEventListener("loadedmetadata", (e) => emitActiveVideoHint(e.target), true);
+  window.addEventListener("message", (event) => {
+    if (event.source === window && event.data?.__pikrush && event.data.type === "PIKRUSH_QUERY_ACTIVE_VIDEO") {
+      lastHintSig = "";
+      emitActiveVideoHint();
+    }
+  });
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => setTimeout(scanPageGlobals, 350));

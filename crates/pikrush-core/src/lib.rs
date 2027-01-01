@@ -405,14 +405,20 @@ mod tests {
     async fn test_aria2_encrypted_sidecar_is_active_when_installed() {
         let tmp = TempDir::new().unwrap();
         let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
-        let snap = mgr.snapshot().await;
+        let snap_idle = mgr.snapshot().await;
         if crate::aria2_engine::find_aria2c_binary(None).is_some() {
             assert_eq!(
-                snap.stats.bt_engine_name, "aria2",
+                snap_idle.stats.bt_engine_name, "aria2",
                 "aria2c should be selected automatically when binary is present"
             );
-            assert!(snap.stats.dht_enabled);
-            assert!(snap.stats.dht_peers > 0, "auto-synced trackers should be loaded");
+            assert!(snap_idle.stats.dht_enabled);
+            // Lazy startup: zero child process / zero peers until first BT task or explicit ensure_bt_ready()
+            mgr.ensure_bt_ready().await.unwrap();
+            let snap_ready = mgr.snapshot().await;
+            assert!(
+                snap_ready.stats.dht_peers > 0,
+                "auto-synced trackers should be loaded once BT engine activates"
+            );
         }
         mgr.shutdown().await;
     }

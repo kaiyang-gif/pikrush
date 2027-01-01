@@ -1,16 +1,31 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Power, Sparkles, Upload, X } from "lucide-react";
 import { api, formatBytes, formatSpeed, isTauriRuntime, playCompletionChime } from "./api";
-import { AddTaskModal } from "./components/AddTaskModal";
-import { ClipboardDetectModal } from "./components/ClipboardDetectModal";
-import { DuplicateTaskModal } from "./components/DuplicateTaskModal";
 import { HeaderBar } from "./components/HeaderBar";
-import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
-import { TaskDetailDrawer } from "./components/TaskDetailDrawer";
 import { TaskList } from "./components/TaskList";
-import { TorrentSearchView } from "./components/TorrentSearchView";
-import { WebDavView } from "./components/WebDavView";
+
+const AddTaskModal = lazy(() =>
+  import("./components/AddTaskModal").then((m) => ({ default: m.AddTaskModal }))
+);
+const ClipboardDetectModal = lazy(() =>
+  import("./components/ClipboardDetectModal").then((m) => ({ default: m.ClipboardDetectModal }))
+);
+const DuplicateTaskModal = lazy(() =>
+  import("./components/DuplicateTaskModal").then((m) => ({ default: m.DuplicateTaskModal }))
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
+const TaskDetailDrawer = lazy(() =>
+  import("./components/TaskDetailDrawer").then((m) => ({ default: m.TaskDetailDrawer }))
+);
+const TorrentSearchView = lazy(() =>
+  import("./components/TorrentSearchView").then((m) => ({ default: m.TorrentSearchView }))
+);
+const WebDavView = lazy(() =>
+  import("./components/WebDavView").then((m) => ({ default: m.WebDavView }))
+);
 import type {
   AddTaskRequest,
   ClipboardDetectedPayload,
@@ -209,28 +224,35 @@ export const App: React.FC = () => {
         if (s.auto_check_updates !== false && isTauriRuntime()) {
           updateTimer = setTimeout(() => {
             if (mounted) void handleCheckUpdates(true);
-          }, 3000);
+          }, 6000);
         }
       })
       .catch(() => {});
 
     const unsub = api.subscribeSnapshots((snap) => {
       if (!mounted) return;
-      // Record rolling 60-sample per-task speed history for live detail waveform chart
+      // Only track rolling speed waveforms for actively transferring tasks (prevents unbounded RAM on large history)
       const histMap = taskSpeedHistRef.current;
-      const aliveIds = new Set<string>();
+      const activeIds = new Set<string>();
       for (const t of snap.tasks) {
-        aliveIds.add(t.id);
-        const arr = histMap.get(t.id) ?? Array(24).fill(0);
-        const next = arr.length >= 60 ? [...arr.slice(1), t.download_speed] : [...arr, t.download_speed];
-        histMap.set(t.id, next);
+        if (t.status === "downloading" || t.status === "fetching_meta" || t.download_speed > 0) {
+          activeIds.add(t.id);
+          const arr = histMap.get(t.id) ?? Array(24).fill(0);
+          const next =
+            arr.length >= 60 ? [...arr.slice(1), t.download_speed] : [...arr, t.download_speed];
+          histMap.set(t.id, next);
+        }
       }
       for (const id of histMap.keys()) {
-        if (!aliveIds.has(id)) histMap.delete(id);
+        if (!activeIds.has(id)) histMap.delete(id);
       }
 
       setSnapshot(snap);
-      setSpeedHistory((prev) => [...prev.slice(1), snap.stats.download_speed]);
+      setSpeedHistory((prev) => {
+        const spd = snap.stats.download_speed;
+        if (spd === 0 && prev.every((v) => v === 0)) return prev;
+        return [...prev.slice(1), spd];
+      });
     });
 
     const unsubClipboard = api.subscribeClipboardDetected((payload) => {
@@ -765,51 +787,57 @@ export const App: React.FC = () => {
 
         <div className="workspace-body">
           {activeNav === "settings" ? (
-            <SettingsView
-              settings={settings}
-              onSaved={(next) => {
-                setSettings(next);
-                showToast("设置已保存并生效");
-              }}
-              onError={(m) => showToast(m, true)}
-              updateInfo={updateInfo}
-              updateProgress={updateProgress}
-              checkingUpdate={checkingUpdate}
-              onCheckUpdates={() => void handleCheckUpdates(false)}
-              onInstallUpdate={() => void handleInstallUpdate()}
-            />
+            <Suspense fallback={<div className="settings-scroll"><p style={{ color: "var(--text-muted)" }}>加载设置中...</p></div>}>
+              <SettingsView
+                settings={settings}
+                onSaved={(next) => {
+                  setSettings(next);
+                  showToast("设置已保存并生效");
+                }}
+                onError={(m) => showToast(m, true)}
+                updateInfo={updateInfo}
+                updateProgress={updateProgress}
+                checkingUpdate={checkingUpdate}
+                onCheckUpdates={() => void handleCheckUpdates(false)}
+                onInstallUpdate={() => void handleInstallUpdate()}
+              />
+            </Suspense>
           ) : activeNav === "search" ? (
-            <TorrentSearchView
-              settings={settings}
-              onSettingsUpdated={(next) => setSettings(next)}
-              onToast={showToast}
-              onDownloadItem={async (source, name) => {
-                try {
-                  const created = await api.addTasks({
-                    source,
-                    file_name: name,
-                    start_immediately: true,
-                  });
-                  showToast(
-                    created.length > 1
-                      ? `已加入 ${created.length} 个活种下载任务`
-                      : `已加入高速下载队列：${created[0]?.name || name || "磁力任务"}`
-                  );
-                } catch (err) {
-                  showToast(
-                    `添加下载失败: ${err instanceof Error ? err.message : String(err)}`,
-                    true
-                  );
-                  throw err;
-                }
-              }}
-            />
+            <Suspense fallback={<div className="settings-scroll"><p style={{ color: "var(--text-muted)" }}>加载搜索模块中...</p></div>}>
+              <TorrentSearchView
+                settings={settings}
+                onSettingsUpdated={(next) => setSettings(next)}
+                onToast={showToast}
+                onDownloadItem={async (source, name) => {
+                  try {
+                    const created = await api.addTasks({
+                      source,
+                      file_name: name,
+                      start_immediately: true,
+                    });
+                    showToast(
+                      created.length > 1
+                        ? `已加入 ${created.length} 个活种下载任务`
+                        : `已加入高速下载队列：${created[0]?.name || name || "磁力任务"}`
+                    );
+                  } catch (err) {
+                    showToast(
+                      `添加下载失败: ${err instanceof Error ? err.message : String(err)}`,
+                      true
+                    );
+                    throw err;
+                  }
+                }}
+              />
+            </Suspense>
           ) : activeNav === "webdav" ? (
-            <WebDavView
-              settings={settings}
-              onSettingsUpdated={(next) => setSettings(next)}
-              onToast={showToast}
-            />
+            <Suspense fallback={<div className="settings-scroll"><p style={{ color: "var(--text-muted)" }}>加载网盘模块中...</p></div>}>
+              <WebDavView
+                settings={settings}
+                onSettingsUpdated={(next) => setSettings(next)}
+                onToast={showToast}
+              />
+            </Suspense>
           ) : (
             <>
               <TaskList
@@ -829,56 +857,72 @@ export const App: React.FC = () => {
                 onOpenNewTask={handleOpenNewTask}
               />
 
-              <TaskDetailDrawer
-                task={selectedTask}
-                speedHistory={selectedTaskSpeedHistory}
-                onClose={() => setSelectedTaskId(null)}
-                onUpdateTorrentFiles={handleUpdateTorrentFiles}
-                onRefreshSource={handleRefreshSource}
-                onToast={showToast}
-              />
+              {selectedTask && (
+                <Suspense fallback={null}>
+                  <TaskDetailDrawer
+                    task={selectedTask}
+                    speedHistory={selectedTaskSpeedHistory}
+                    onClose={() => setSelectedTaskId(null)}
+                    onUpdateTorrentFiles={handleUpdateTorrentFiles}
+                    onRefreshSource={handleRefreshSource}
+                    onToast={showToast}
+                  />
+                </Suspense>
+              )}
             </>
           )}
         </div>
       </main>
 
-      <AddTaskModal
-        open={addModalOpen}
-        initialFile={droppedTorrent}
-        initialTorrentPayload={osTorrentPayload}
-        initialSource={prefillSource}
-        settings={settings}
-        onClose={() => {
-          setAddModalOpen(false);
-          setDroppedTorrent(null);
-          setOsTorrentPayload(null);
-          setPrefillSource(undefined);
-        }}
-        onSubmitted={(msg) => showToast(msg)}
-        onDuplicatesDetected={(request, duplicates) =>
-          setDuplicatePrompt({ request, duplicates })
-        }
-        onError={(err) => showToast(err, true)}
-      />
+      {addModalOpen && (
+        <Suspense fallback={null}>
+          <AddTaskModal
+            open={addModalOpen}
+            initialFile={droppedTorrent}
+            initialTorrentPayload={osTorrentPayload}
+            initialSource={prefillSource}
+            settings={settings}
+            onClose={() => {
+              setAddModalOpen(false);
+              setDroppedTorrent(null);
+              setOsTorrentPayload(null);
+              setPrefillSource(undefined);
+            }}
+            onSubmitted={(msg) => showToast(msg)}
+            onDuplicatesDetected={(request, duplicates) =>
+              setDuplicatePrompt({ request, duplicates })
+            }
+            onError={(err) => showToast(err, true)}
+          />
+        </Suspense>
+      )}
 
-      <ClipboardDetectModal
-        payload={clipboardPayload}
-        settings={settings}
-        onClose={() => setClipboardPayload(null)}
-        onDownloadNow={handleClipboardDownloadNow}
-        onOpenAdvanced={(source) => {
-          setDroppedTorrent(null);
-          setOsTorrentPayload(null);
-          setPrefillSource(source);
-          setAddModalOpen(true);
-        }}
-      />
+      {clipboardPayload && (
+        <Suspense fallback={null}>
+          <ClipboardDetectModal
+            payload={clipboardPayload}
+            settings={settings}
+            onClose={() => setClipboardPayload(null)}
+            onDownloadNow={handleClipboardDownloadNow}
+            onOpenAdvanced={(source) => {
+              setDroppedTorrent(null);
+              setOsTorrentPayload(null);
+              setPrefillSource(source);
+              setAddModalOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <DuplicateTaskModal
-        payload={duplicatePrompt}
-        onClose={() => setDuplicatePrompt(null)}
-        onResolve={handleResolveDuplicate}
-      />
+      {duplicatePrompt && (
+        <Suspense fallback={null}>
+          <DuplicateTaskModal
+            payload={duplicatePrompt}
+            onClose={() => setDuplicatePrompt(null)}
+            onResolve={handleResolveDuplicate}
+          />
+        </Suspense>
+      )}
 
       {powerCountdown && (
         <div className="modal-backdrop">

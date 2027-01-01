@@ -26,7 +26,7 @@ interface SidebarProps {
   speedHistory: number[];
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
   activeNav,
   onSelectNav,
   onOpenNewTask,
@@ -211,12 +211,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         <div className="dht-status-row">
-          <span title={stats.bt_engine_name === "aria2" ? "内置 aria2 智能加密 BT 内核 + 在线种子秒解 + 自动 Tracker" : "内置 Rust librqbit DHT 内核"}>
+          <span title={stats.bt_engine_name === "aria2" ? "内置 aria2 智能加密 BT 内核（按需静默启动，零空载内存占用）" : "内置 Rust librqbit DHT 内核"}>
             <span className={`dht-dot ${stats.dht_enabled ? "" : "off"}`} />
             {stats.bt_engine_name === "aria2"
-              ? `aria2 加密 · ${stats.dht_peers}`
+              ? stats.dht_peers > 0
+                ? `aria2 加密 · ${stats.dht_peers}`
+                : "aria2 按需待命"
               : stats.dht_enabled
-              ? `DHT · ${stats.dht_peers} 节点`
+              ? stats.dht_peers > 0
+                ? `DHT · ${stats.dht_peers} 节点`
+                : "BT 按需待命"
               : "DHT 已关闭"}
           </span>
           <span
@@ -249,4 +253,4 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
     </aside>
   );
-};
+});

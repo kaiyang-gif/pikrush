@@ -29,10 +29,10 @@ use base64::Engine as _;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, watch, RwLock};
+use tokio::sync::{broadcast, watch, Notify, RwLock};
 use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
@@ -64,6 +64,10 @@ pub struct DownloadManager {
     http_client: Client,
     rate_limiter: Arc<RateLimiter>,
     bt_engine: Arc<BtBackend>,
+    bt_rebound_once: tokio::sync::OnceCell<()>,
+    clipboard_monitor: AtomicBool,
+    clipboard_auto_popup: AtomicBool,
+    ticker_notify: Arc<Notify>,
     events_tx: broadcast::Sender<EngineSnapshot>,
     data_dir: PathBuf,
     bundled_bin_hint: Option<PathBuf>,
@@ -90,42 +94,39 @@ impl DownloadManager {
 
         let http_client = build_http_client(&settings.user_agent)?;
         let rate_limiter = Arc::new(RateLimiter::new(settings.max_download_speed_bps));
-        let bt_engine = Arc::new(
-            BtBackend::new(&data_dir, &settings, bundled_aria2_hint.as_deref()).await?,
-        );
+        // Lazy on-demand BT backend: zero aria2c/librqbit startup latency and zero idle RAM on cold launch!
+        let bt_engine = Arc::new(BtBackend::new_lazy(
+            &data_dir,
+            &settings,
+            bundled_aria2_hint.as_deref(),
+        ));
 
         let loaded_tasks = store.load_all_tasks()?;
-        let mut task_map = HashMap::new();
-        let mut known_bt_hashes = std::collections::HashSet::new();
+        let mut task_map = HashMap::with_capacity(loaded_tasks.len());
+        let mut has_active_bt = false;
         for mut task in loaded_tasks {
             if task.kind == TaskKind::Torrent {
-                let resolved_hash = task
-                    .info_hash
-                    .clone()
-                    .filter(|h| !h.trim().is_empty())
-                    .or_else(|| extract_magnet_info_hash(&task.source));
-                if let Some(ref hash) = resolved_hash {
-                    if task.info_hash.is_none() {
-                        task.info_hash = Some(hash.clone());
+                if task.info_hash.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    if let Some(hash) = extract_magnet_info_hash(&task.source) {
+                        task.info_hash = Some(hash);
                     }
-                    known_bt_hashes.insert(hash.to_ascii_lowercase());
-                    let rebound = bt_engine.try_rebind_by_info_hash(&task.id, hash).await;
-                    if rebound
-                        && matches!(
-                            task.status,
-                            TaskStatus::Paused | TaskStatus::Error | TaskStatus::Completed
-                        )
-                    {
-                        let _ = bt_engine.pause(&task.id).await;
-                    }
+                }
+                if matches!(
+                    task.status,
+                    TaskStatus::Downloading
+                        | TaskStatus::FetchingMeta
+                        | TaskStatus::Queued
+                        | TaskStatus::Seeding
+                ) {
+                    has_active_bt = true;
                 }
             }
             task_map.insert(task.id.clone(), task);
         }
-        // Purge any orphaned GIDs resurrected from aria2.session that are no longer in SQLite
-        bt_engine.prune_orphan_gids(&known_bt_hashes).await;
 
-        let (events_tx, _) = broadcast::channel(64);
+        let clip_mon = settings.clipboard_monitor;
+        let clip_pop = settings.clipboard_auto_popup;
+        let (events_tx, _) = broadcast::channel(16);
 
         let manager = Arc::new(Self {
             store,
@@ -136,14 +137,73 @@ impl DownloadManager {
             http_client,
             rate_limiter,
             bt_engine,
+            bt_rebound_once: tokio::sync::OnceCell::new(),
+            clipboard_monitor: AtomicBool::new(clip_mon),
+            clipboard_auto_popup: AtomicBool::new(clip_pop),
+            ticker_notify: Arc::new(Notify::new()),
             events_tx,
             data_dir,
             bundled_bin_hint: bundled_aria2_hint,
             disk_space_cache: RwLock::new((None, 0, 0)),
         });
 
+        // If the user left active/seeding BT tasks from the previous session, warm up aria2c/librqbit
+        // asynchronously in the background so the desktop UI window still opens instantaneously!
+        if has_active_bt {
+            let mgr_bg = manager.clone();
+            tokio::spawn(async move {
+                if let Err(e) = mgr_bg.ensure_bt_ready().await {
+                    warn!("background BT engine warmup failed: {e}");
+                }
+                mgr_bg.ticker_notify.notify_one();
+            });
+        }
+
         Self::spawn_ticker(manager.clone());
         Ok(manager)
+    }
+
+    /// Lock-free atomic read of clipboard watcher settings (avoids cloning `EngineSettings` in hot polling loops).
+    pub fn clipboard_flags(&self) -> (bool, bool) {
+        (
+            self.clipboard_monitor.load(Ordering::Relaxed),
+            self.clipboard_auto_popup.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Lazily starts the BT engine (`aria2c` or `librqbit` fallback) on first BT demand, rebinds
+    /// persisted SQLite torrent tasks, and purges orphaned GIDs from `aria2.session` (anti-duplicate self-healing).
+    pub async fn ensure_bt_ready(&self) -> Result<()> {
+        self.bt_engine.ensure_ready().await?;
+        let _ = self
+            .bt_rebound_once
+            .get_or_init(|| async {
+                let bt_tasks: Vec<(String, Option<String>, TaskStatus)> = {
+                    let map = self.tasks.read().await;
+                    map.values()
+                        .filter(|t| t.kind == TaskKind::Torrent)
+                        .map(|t| (t.id.clone(), t.info_hash.clone(), t.status))
+                        .collect()
+                };
+                let mut known_bt_hashes = std::collections::HashSet::new();
+                for (id, ih_opt, status) in bt_tasks {
+                    if let Some(hash) = ih_opt.filter(|h| !h.trim().is_empty()) {
+                        known_bt_hashes.insert(hash.to_ascii_lowercase());
+                        let rebound = self.bt_engine.try_rebind_by_info_hash(&id, &hash).await;
+                        if rebound
+                            && matches!(
+                                status,
+                                TaskStatus::Paused | TaskStatus::Error | TaskStatus::Completed
+                            )
+                        {
+                            let _ = self.bt_engine.pause(&id).await;
+                        }
+                    }
+                }
+                self.bt_engine.prune_orphan_gids(&known_bt_hashes).await;
+            })
+            .await;
+        Ok(())
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -188,7 +248,12 @@ impl DownloadManager {
         }
 
         self.store.save_settings(&next)?;
+        self.clipboard_monitor
+            .store(next.clipboard_monitor, Ordering::Relaxed);
+        self.clipboard_auto_popup
+            .store(next.clipboard_auto_popup, Ordering::Relaxed);
         self.rate_limiter.set_limit(next.max_download_speed_bps);
+        self.bt_engine.update_cached_settings(&next).await;
         self.bt_engine
             .apply_limits(next.max_download_speed_bps, next.max_upload_speed_bps)
             .await;
@@ -898,6 +963,7 @@ impl DownloadManager {
         let stored_torrent = torrents_dir.join(format!("{task_id}.torrent"));
         tokio::fs::write(&stored_torrent, &bytes).await?;
 
+        self.ensure_bt_ready().await?;
         let snap = self
             .bt_engine
             .add_torrent_bytes(
@@ -963,6 +1029,7 @@ impl DownloadManager {
 
         self.store.upsert_task(&task)?;
         self.tasks.write().await.insert(task.id.clone(), task.clone());
+        self.ticker_notify.notify_one();
         self.emit_snapshot().await;
         Ok(task)
     }
@@ -972,6 +1039,7 @@ impl DownloadManager {
         task_id: &str,
         only_files: Vec<usize>,
     ) -> Result<DownloadTask> {
+        self.ensure_bt_ready().await?;
         let snap = self.bt_engine.update_only_files(task_id, &only_files).await?;
         let updated = {
             let mut map = self.tasks.write().await;
@@ -1237,6 +1305,9 @@ impl DownloadManager {
             started
         };
 
+        if !to_start.is_empty() {
+            self.ticker_notify.notify_one();
+        }
         for task in to_start {
             let _ = self.store.upsert_task(&task);
             match task.kind {
@@ -2193,6 +2264,11 @@ impl DownloadManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             let task_id = task.id.clone();
+            if let Err(e) = mgr.ensure_bt_ready().await {
+                mgr.handle_task_error(&task_id, format!("BT 引擎启动失败: {e}"))
+                    .await;
+                return;
+            }
             let is_local_torrent =
                 Path::new(&task.source).exists() && task.source.ends_with(".torrent");
 
@@ -2350,12 +2426,45 @@ impl DownloadManager {
 
     fn spawn_ticker(mgr: Arc<Self>) {
         tokio::spawn(async move {
-            // 333ms tick gives ultra-responsive live progress & speed telemetry without flooding IPC
-            let mut interval = tokio::time::interval(Duration::from_millis(333));
+            // Event-driven idle sleep (0 wakeups while idle, 30s gentle disk refresh) + snappy 333ms active tick!
             let mut tick_count = 0u64;
 
             loop {
-                interval.tick().await;
+                let has_http = !mgr.http_runtimes.read().await.is_empty();
+                let (has_active_any, has_active_bt) = {
+                    let map = mgr.tasks.read().await;
+                    let mut any = false;
+                    let mut bt = false;
+                    for t in map.values() {
+                        if matches!(
+                            t.status,
+                            TaskStatus::Downloading
+                                | TaskStatus::FetchingMeta
+                                | TaskStatus::Seeding
+                        ) {
+                            any = true;
+                            if t.kind == TaskKind::Torrent {
+                                bt = true;
+                            }
+                        }
+                    }
+                    (any, bt && mgr.bt_engine.is_started())
+                };
+                let is_active = has_http || has_active_any;
+
+                if !is_active {
+                    tokio::select! {
+                        _ = mgr.ticker_notify.notified() => {
+                            continue;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                            mgr.emit_snapshot().await;
+                            continue;
+                        }
+                    }
+                }
+
+                tokio::time::sleep(Duration::from_millis(333)).await;
                 tick_count += 1;
 
                 let mut any_changed = false;
@@ -2419,7 +2528,7 @@ impl DownloadManager {
 
                 // 2. Update active/seeding BitTorrent tasks (poll RPC every 2nd tick ~= 666ms to keep aria2 snappy)
                 let mut completed_bt_ids = Vec::new();
-                if tick_count % 2 == 0 {
+                if has_active_bt && tick_count % 2 == 0 {
                     let bt_ids: Vec<String> = {
                         let map = mgr.tasks.read().await;
                         map.values()
@@ -2525,7 +2634,6 @@ impl DownloadManager {
                     mgr.schedule_queued_tasks().await;
                 }
 
-                // Always emit periodically (every ~2s even when idle so DHT peer count updates live!)
                 if any_changed || tick_count % 6 == 0 {
                     mgr.emit_snapshot().await;
                 }

@@ -1,8 +1,8 @@
-// PikRush Background Service Worker v0.7.0 (MV3)
-// - Active-video-aware media sniffer (preserves videoId / descText / durationSec / pageUrl)
-// - Smart cross-origin header hygiene (prevents leaking page Cookies/Origin onto CDN downloads like NVIDIA -> zero 403!)
-// - Universal post-JS & post-302-redirect download interception via chrome.downloads.onDeterminingFilename (100% IDM/MDM flow!)
-// - Passes real file size + filename into PikRush Black-Gold confirmation modal (prompt_confirm: true)
+// PikRush Background Service Worker v0.7.1 (MV3)
+// - Laser-focused active-video media sniffer (frameId + active streaming segment correlation + URL deduplication)
+// - Filters ad / hover-preview / tiny noise videos so ONLY the video currently playing is prioritized
+// - Cross-frame active video aggregation (works seamlessly even when <video> lives inside an <iframe>!)
+// - Smart cross-origin header hygiene + universal post-JS & post-302-redirect interception via onDeterminingFilename
 
 const DEFAULT_SETTINGS = {
   bridgeUrl: "http://127.0.0.1:16889",
@@ -23,9 +23,13 @@ const CLOUD_DIRECT_DOWNLOAD_RE =
   /(?:^https?:\/\/[^/]*(?:\.webgetstore\.com\/|objects\.githubusercontent\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|\.nvidia\.(?:cn|com)\/.*driverdownloads\/confirmation\.php))|(?:[?&](?:fn|attname|filename)=[^&]+\.[a-z0-9]{2,6}(?:&|$))|(?:response-content-disposition=attachment)/i;
 
 const MEDIA_URL_RE = /\.(m3u8|mp4|webm|flv|mpd|mov|mkv|m4v)(\?|$|#)/i;
+const SEGMENT_URL_RE = /\.(ts|m4s|m4a|cmfv|cmfa)(\?|$|#)/i;
 const IGNORE_URL_RE = /\.(ts|m4s|jpg|jpeg|png|gif|webp|svg|css|js|woff2?|ico|vtt|srt)(\?|$)/i;
+const AD_OR_PREVIEW_URL_RE =
+  /(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|imasdk\.googleapis\.com|adservice\.|\/(?:ads?|advert|preroll|midroll|vast|vpaid|storyboard|thumb|preview_clip)[/_.-])/i;
 
 const tabMedia = new Map();
+const tabActiveFrames = new Map(); // tabId -> Map<frameId, activeFrameReport>
 const reqHeadersCache = new Map();
 const bypassedUrls = new Set();
 const handledDownloadIds = new Set();
@@ -86,14 +90,30 @@ function sameRootSite(urlA, urlB) {
   }
 }
 
+function urlBasePath(raw) {
+  try {
+    const u = new URL(raw);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return String(raw || "").split("?")[0].split("#")[0];
+  }
+}
+
+function urlDirPrefix(raw) {
+  const base = urlBasePath(raw);
+  const idx = base.lastIndexOf("/");
+  return idx > 8 ? base.slice(0, idx + 1) : base;
+}
+
 function normalizeKey(url, videoId, quality) {
   try {
     const u = new URL(url);
-    u.searchParams.delete("range");
-    u.searchParams.delete("rbuf");
-    return `${videoId || ""}|${quality || ""}|${u.origin}${u.pathname}${u.search ? u.search.slice(0, 120) : ""}`;
+    for (const p of ["range", "rbuf", "rn", "r", "ts", "_", "t"]) {
+      u.searchParams.delete(p);
+    }
+    return `${videoId || ""}|${quality || ""}|${u.origin}${u.pathname}${u.search ? u.search.slice(0, 96) : ""}`;
   } catch {
-    return `${videoId || ""}|${quality || ""}|${url.slice(0, 180)}`;
+    return `${videoId || ""}|${quality || ""}|${url.slice(0, 160)}`;
   }
 }
 
@@ -166,14 +186,48 @@ function sanitizeFileName(raw, fallbackExt = "") {
 function addMediaItem(tabId, item) {
   if (!tabId || tabId < 0 || !item || !item.url) return;
   if (!/^https?:\/\//i.test(item.url)) return;
+  if (!item.isYoutube && AD_OR_PREVIEW_URL_RE.test(item.url)) return;
 
   const store = getTabStore(tabId);
+  const incomingBase = urlBasePath(item.url);
+  const now = Date.now();
+
+  // Deduplicate raw untagged network capture against structured page_hook entries with the same URL path!
+  if (!item.videoId && !item.isYoutube) {
+    for (const [k, v] of store.entries()) {
+      if (v.videoId && urlBasePath(v.url) === incomingBase) {
+        v.size = Math.max(v.size || 0, item.size || 0);
+        if (typeof item.frameId === "number" && v.frameId == null) v.frameId = item.frameId;
+        if (item.lastActiveAt) {
+          v.lastActiveAt = Math.max(v.lastActiveAt || 0, item.lastActiveAt);
+          v.activeHits = (v.activeHits || 0) + (item.activeHits || 1);
+        }
+        v.score = qualityScore(v);
+        store.set(k, v);
+        notifyTabMedia(tabId);
+        return;
+      }
+    }
+  } else if (item.videoId && !item.isYoutube) {
+    // If structured item arrives after raw network capture, absorb its size/activity and remove the raw duplicate
+    for (const [k, v] of store.entries()) {
+      if (!v.videoId && urlBasePath(v.url) === incomingBase) {
+        item.size = Math.max(item.size || 0, v.size || 0);
+        item.lastActiveAt = Math.max(item.lastActiveAt || 0, v.lastActiveAt || 0);
+        item.activeHits = (item.activeHits || 0) + (v.activeHits || 0);
+        if (item.frameId == null && typeof v.frameId === "number") item.frameId = v.frameId;
+        store.delete(k);
+      }
+    }
+  }
+
   const key = normalizeKey(item.url, item.videoId, item.quality);
   const existing = store.get(key);
 
   const merged = {
     url: item.url,
     audioUrl: item.audioUrl || existing?.audioUrl || null,
+    masterUrl: item.masterUrl || existing?.masterUrl || "",
     quality: item.quality || existing?.quality || "",
     qualityRank: item.qualityRank || existing?.qualityRank || 0,
     isYoutube: Boolean(item.isYoutube || existing?.isYoutube),
@@ -181,6 +235,8 @@ function addMediaItem(tabId, item) {
     descText: item.descText || existing?.descText || "",
     durationSec: item.durationSec || existing?.durationSec || 0,
     isDetail: Boolean(item.isDetail || existing?.isDetail),
+    isFeedPreload: Boolean(item.isFeedPreload && !item.isDetail && !existing?.isDetail),
+    frameId: typeof item.frameId === "number" ? item.frameId : existing?.frameId ?? null,
     pageUrl: item.pageUrl || existing?.pageUrl || "",
     title: item.title || existing?.title || "",
     type: item.type || existing?.type || "mp4",
@@ -193,17 +249,23 @@ function addMediaItem(tabId, item) {
     origin: item.origin || existing?.origin || "",
     userAgent: item.userAgent || existing?.userAgent || "",
     sourceTag: item.sourceTag || existing?.sourceTag || "network",
-    timestamp: Date.now(),
+    lastActiveAt: Math.max(item.lastActiveAt || 0, existing?.lastActiveAt || 0),
+    activeHits: (existing?.activeHits || 0) + (item.activeHits || 0),
+    timestamp: now,
   };
   merged.badge = formatQualityBadge(merged);
   merged.score = qualityScore(merged);
 
   store.set(key, merged);
 
-  if (store.size > 100) {
-    const sorted = Array.from(store.entries()).sort((a, b) => b[1].timestamp - a[1].timestamp);
+  if (store.size > 90) {
+    const sorted = Array.from(store.entries()).sort((a, b) => {
+      const actDiff = (b[1].lastActiveAt || 0) - (a[1].lastActiveAt || 0);
+      if (Math.abs(actDiff) > 5000) return actDiff;
+      return b[1].timestamp - a[1].timestamp;
+    });
     store.clear();
-    for (const [k, v] of sorted.slice(0, 75)) {
+    for (const [k, v] of sorted.slice(0, 65)) {
       store.set(k, v);
     }
   }
@@ -212,21 +274,158 @@ function addMediaItem(tabId, item) {
   notifyTabMedia(tabId);
 }
 
+/**
+ * Correlate live media segment fetches (.ts / .m4s / 206 Partial Content) back to the exact
+ * HLS playlist or MP4 stream currently being played in that tab/frame!
+ */
+function markStreamActivity(tabId, frameId, reqUrl) {
+  const store = tabMedia.get(tabId);
+  if (!store || store.size === 0) return;
+
+  const segBase = urlBasePath(reqUrl);
+  const segDir = urlDirPrefix(reqUrl);
+  let segOrigin = "";
+  try {
+    segOrigin = new URL(reqUrl).origin;
+  } catch {
+    return;
+  }
+
+  const now = Date.now();
+  let matchedAny = false;
+
+  // Pass 1: exact URL path match (MP4 206 Range streaming) or exact HLS directory prefix match
+  for (const v of store.values()) {
+    if (v.isYoutube) continue;
+    const sameFrame = frameId == null || v.frameId == null || v.frameId === frameId;
+    if (!sameFrame) continue;
+
+    const itemBase = urlBasePath(v.url);
+    const itemDir = urlDirPrefix(v.url);
+    const masterDir = v.masterUrl ? urlDirPrefix(v.masterUrl) : "";
+
+    if (
+      itemBase === segBase ||
+      (v.type === "hls" &&
+        (segDir === itemDir ||
+          segBase.startsWith(itemDir) ||
+          (masterDir && segBase.startsWith(masterDir))))
+    ) {
+      v.lastActiveAt = now;
+      v.activeHits = (v.activeHits || 0) + 1;
+      matchedAny = true;
+    }
+  }
+
+  // Pass 2: if a CDN serves .ts/.m4s segments from a sibling path on the same origin in the same frame,
+  // bump only the most recently seen HLS stream on that exact frame+origin
+  if (!matchedAny && SEGMENT_URL_RE.test(reqUrl)) {
+    let bestHls = null;
+    for (const v of store.values()) {
+      if (v.type !== "hls") continue;
+      const sameFrame = frameId == null || v.frameId == null || v.frameId === frameId;
+      if (!sameFrame) continue;
+      try {
+        if (new URL(v.url).origin === segOrigin) {
+          if (!bestHls || v.timestamp > bestHls.timestamp) bestHls = v;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (bestHls) {
+      bestHls.lastActiveAt = now;
+      bestHls.activeHits = (bestHls.activeHits || 0) + 1;
+      // Also bump sibling variants from the same master playlist
+      if (bestHls.masterUrl) {
+        for (const v of store.values()) {
+          if (v.masterUrl === bestHls.masterUrl || v.url === bestHls.masterUrl) {
+            v.lastActiveAt = now;
+          }
+        }
+      }
+      matchedAny = true;
+    }
+  }
+
+  if (matchedAny) {
+    notifyTabMedia(tabId);
+  }
+}
+
 function getSortedTabMedia(tabId) {
   const store = tabMedia.get(tabId);
   if (!store) return [];
   return Array.from(store.values()).sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
-    return b.timestamp - a.timestamp;
+    return (b.lastActiveAt || b.timestamp) - (a.lastActiveAt || a.timestamp);
   });
 }
 
-function updateTabBadge(tabId) {
+function countDistinctVideos(tabId) {
+  const activeWin = getWinningActiveFrame(tabId);
+  if (activeWin && activeWin.focused && activeWin.focused.length > 0) {
+    return 1;
+  }
   const store = tabMedia.get(tabId);
-  const count = store ? store.size : 0;
+  if (!store || store.size === 0) return 0;
+  const groups = new Set();
+  for (const v of store.values()) {
+    groups.add(v.videoId || v.masterUrl || urlBasePath(v.url));
+  }
+  return groups.size;
+}
+
+function updateTabBadge(tabId) {
+  const count = countDistinctVideos(tabId);
   chrome.action.setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : "" }).catch(() => {});
   chrome.action.setBadgeBackgroundColor({ tabId, color: "#D4AF37" }).catch(() => {});
   chrome.action.setBadgeTextColor?.({ tabId, color: "#110E05" }).catch?.(() => {});
+}
+
+function recordActiveFrameState(tabId, frameId, payload) {
+  if (tabId == null || tabId < 0) return;
+  if (!tabActiveFrames.has(tabId)) {
+    tabActiveFrames.set(tabId, new Map());
+  }
+  const frameMap = tabActiveFrames.get(tabId);
+  if (!payload || !payload.hasVideo) {
+    frameMap.delete(frameId);
+  } else {
+    frameMap.set(frameId, {
+      frameId,
+      score: Number(payload.score || 0),
+      isPlaying: Boolean(payload.isPlaying),
+      unmuted: Boolean(payload.unmuted),
+      focused: Array.isArray(payload.focused) ? payload.focused : [],
+      others: Array.isArray(payload.others) ? payload.others : [],
+      updatedAt: Date.now(),
+    });
+  }
+  updateTabBadge(tabId);
+}
+
+function getWinningActiveFrame(tabId) {
+  const frameMap = tabActiveFrames.get(tabId);
+  if (!frameMap || frameMap.size === 0) return null;
+  const now = Date.now();
+  let winner = null;
+  let winnerRank = -1;
+  for (const [fid, info] of frameMap.entries()) {
+    if (now - info.updatedAt > 45_000) {
+      frameMap.delete(fid);
+      continue;
+    }
+    const rank =
+      (info.isPlaying && info.unmuted ? 1e9 : info.isPlaying ? 1e8 : 0) +
+      (info.focused.length > 0 ? 1e7 : 0) +
+      info.score;
+    if (rank > winnerRank) {
+      winnerRank = rank;
+      winner = info;
+    }
+  }
+  return winner;
 }
 
 const notifyTimers = new Map();
@@ -242,7 +441,7 @@ function notifyTabMedia(tabId) {
   );
 }
 
-async function inspectHlsMaster(tabId, m3u8Url, headers, pageUrl) {
+async function inspectHlsMaster(tabId, frameId, m3u8Url, headers, pageUrl) {
   try {
     const resp = await fetch(m3u8Url, {
       credentials: "include",
@@ -269,16 +468,19 @@ async function inspectHlsMaster(tabId, m3u8Url, headers, pageUrl) {
           const resolved = new URL(uri, m3u8Url).href;
           addMediaItem(tabId, {
             url: resolved,
+            masterUrl: m3u8Url,
             type: "hls",
             width,
             height,
             bitrate,
+            frameId,
             qualityLabel: height >= 2160 ? "4K HLS" : height > 0 ? `${height}P HLS` : "HLS 流",
             referer: headers.referer,
             origin: headers.origin,
             userAgent: headers.userAgent,
             pageUrl: pageUrl || headers.referer || "",
             sourceTag: "hls-variant",
+            lastActiveAt: Date.now(),
           });
         } catch {
           // ignore
@@ -320,6 +522,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (url.startsWith("http://127.0.0.1")) return;
     // Skip YouTube SABR/UMP chunked videoplayback URLs (handled cleanly via native yt-dlp engine)
     if (/\.googlevideo\.com\/videoplayback/i.test(url)) return;
+    if (AD_OR_PREVIEW_URL_RE.test(url)) return;
 
     const reqHdrs = reqHeadersCache.get(details.requestId) || {};
     reqHeadersCache.delete(details.requestId);
@@ -338,29 +541,45 @@ chrome.webRequest.onHeadersReceived.addListener(
       }
     }
 
+    // Track live segment fetches (.ts / .m4s / video/mp2t) to pinpoint WHICH exact HLS stream is playing!
+    if (contentType.includes("mp2t") || SEGMENT_URL_RE.test(url)) {
+      markStreamActivity(details.tabId, details.frameId, url);
+      return;
+    }
+
     const totalSize = Math.max(contentLength, contentRangeTotal);
     const isHls = contentType.includes("mpegurl") || /\.m3u8(\?|$|#)/i.test(url);
     const isVideoMime = contentType.startsWith("video/") && !contentType.includes("mp2t");
     const isMediaUrl = MEDIA_URL_RE.test(url) && !IGNORE_URL_RE.test(url);
 
     if (!isHls && !isVideoMime && !isMediaUrl) return;
-    if (!isHls && totalSize > 0 && totalSize < 150 * 1024) return;
+    // Filter out tiny hover-preview GIF-videos & ads (< 350 KB)
+    if (!isHls && totalSize > 0 && totalSize < 350 * 1024) return;
     if (!isHls && /\.m4s(\?|$)/i.test(url)) return;
 
+    const isStreamingRange = details.statusCode === 206 || contentRangeTotal > 0;
     const type = isHls ? "hls" : url.toLowerCase().includes(".webm") ? "webm" : "mp4";
     addMediaItem(details.tabId, {
       url,
+      masterUrl: isHls ? url : "",
       type,
       size: totalSize,
+      frameId: details.frameId,
       referer: reqHdrs.referer || details.initiator || "",
       origin: reqHdrs.origin || "",
       userAgent: reqHdrs.userAgent || "",
       pageUrl: reqHdrs.referer || "",
       sourceTag: "network",
+      lastActiveAt: isStreamingRange || isHls ? Date.now() : 0,
+      activeHits: isStreamingRange ? 1 : 0,
     });
 
+    if (isStreamingRange) {
+      markStreamActivity(details.tabId, details.frameId, url);
+    }
+
     if (isHls) {
-      inspectHlsMaster(details.tabId, url, reqHdrs, reqHdrs.referer || "");
+      inspectHlsMaster(details.tabId, details.frameId, url, reqHdrs, reqHdrs.referer || "");
     }
   },
   { urls: ["http://*/*", "https://*/*"] },
@@ -369,11 +588,13 @@ chrome.webRequest.onHeadersReceived.addListener(
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMedia.delete(tabId);
+  tabActiveFrames.delete(tabId);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
     tabMedia.delete(tabId);
+    tabActiveFrames.delete(tabId);
     updateTabBadge(tabId);
   }
 });
@@ -699,15 +920,80 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
       if (msg.type === "REPORT_PAGE_MEDIA") {
         const tabId = sender.tab?.id;
+        const frameId = typeof sender.frameId === "number" ? sender.frameId : 0;
         if (tabId && Array.isArray(msg.items)) {
           for (const item of msg.items) {
             addMediaItem(tabId, {
               ...item,
+              frameId,
               referer: item.referer || sender.tab?.url || "",
             });
           }
         }
         sendResponse({ ok: true, count: tabId ? tabMedia.get(tabId)?.size || 0 : 0 });
+        return;
+      }
+
+      if (msg.type === "REPORT_ACTIVE_VIDEO_STATE") {
+        const tabId = sender.tab?.id;
+        const frameId = typeof sender.frameId === "number" ? sender.frameId : 0;
+        if (tabId) {
+          recordActiveFrameState(tabId, frameId, msg.state);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg.type === "GET_MY_FRAME_ID") {
+        sendResponse({ ok: true, frameId: typeof sender.frameId === "number" ? sender.frameId : 0 });
+        return;
+      }
+
+      if (msg.type === "GET_ACTIVE_VIDEO_STATE") {
+        const tabId = msg.tabId ?? sender.tab?.id;
+        if (!tabId) {
+          sendResponse({ ok: true, focused: [], others: [], locked: false });
+          return;
+        }
+        const winner = getWinningActiveFrame(tabId);
+        const targetFrameId = winner ? winner.frameId : 0;
+        // Ask the winning frame (supports cross-origin video iframes!) for a fresh real-time split
+        try {
+          const live = await chrome.tabs.sendMessage(
+            tabId,
+            { type: "GET_ACTIVE_VIDEO_MEDIA" },
+            { frameId: targetFrameId }
+          );
+          if (live?.ok) {
+            sendResponse({
+              ok: true,
+              focused: Array.isArray(live.focused) ? live.focused : [],
+              others: Array.isArray(live.others) ? live.others : [],
+              locked: Boolean(live.focused && live.focused.length > 0),
+              activeFrameId: targetFrameId,
+            });
+            return;
+          }
+        } catch {
+          // fall back to cached winning frame report or raw tab media
+        }
+        if (winner && (winner.focused.length > 0 || winner.others.length > 0)) {
+          sendResponse({
+            ok: true,
+            focused: winner.focused,
+            others: winner.others,
+            locked: winner.focused.length > 0,
+            activeFrameId: winner.frameId,
+          });
+          return;
+        }
+        sendResponse({
+          ok: true,
+          focused: [],
+          others: getSortedTabMedia(tabId),
+          locked: false,
+          activeFrameId: 0,
+        });
         return;
       }
 
@@ -721,6 +1007,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               store.delete(k);
             }
           }
+          tabActiveFrames.delete(tabId);
           updateTabBadge(tabId);
         }
         sendResponse({ ok: true });
@@ -729,7 +1016,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg.type === "GET_TAB_MEDIA") {
         const tabId = msg.tabId ?? sender.tab?.id;
-        sendResponse({ ok: true, items: getSortedTabMedia(tabId) });
+        sendResponse({
+          ok: true,
+          items: getSortedTabMedia(tabId),
+          frameId: typeof sender.frameId === "number" ? sender.frameId : 0,
+        });
         return;
       }
 

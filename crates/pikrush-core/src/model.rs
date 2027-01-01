@@ -150,7 +150,7 @@ fn default_true() -> bool {
 }
 
 fn default_disk_cache_mb() -> u32 {
-    128
+    32
 }
 
 fn default_cf_mode() -> String {

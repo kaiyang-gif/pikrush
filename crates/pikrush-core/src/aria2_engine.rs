@@ -1162,12 +1162,11 @@ fn pick_free_local_port() -> Result<u16> {
 }
 
 /// Races public HTTPS `.torrent` metadata caches in parallel (2.5s budget, automatically inheriting
-/// Windows system proxy!) and cryptographically verifies the bencoded `info_hash` via `preview_only`
+/// Windows system proxy!) and cryptographically verifies the bencoded `info_hash` in-memory
 /// so magnet links resolve instantaneously without waiting on UDP DHT!
 async fn fetch_verified_torrent_from_caches(
     info_hash_lower: &str,
     save_dir: &str,
-    preview_only: &crate::bt_engine::BtEngine,
     custom_proxy: Option<&str>,
 ) -> Option<Vec<u8>> {
     // 1. Check if aria2 already saved `<save_dir>/<hash>.torrent` locally from a previous run!
@@ -1177,7 +1176,7 @@ async fn fetch_verified_torrent_from_caches(
     ] {
         if let Ok(bytes) = tokio::fs::read(&cand).await {
             if bytes.len() >= 64 && bytes.len() <= 16 * 1024 * 1024 && bytes[0] == b'd' {
-                if let Ok(meta) = preview_only.preview_torrent_bytes(bytes.clone(), "cached.torrent").await {
+                if let Ok(meta) = crate::bt_engine::parse_torrent_preview_bytes(&bytes, "cached.torrent") {
                     if meta.info_hash.eq_ignore_ascii_case(info_hash_lower) {
                         info!(info_hash = %info_hash_lower, path = %cand.display(), "Loaded verified local saved .torrent metadata (0ms)");
                         return Some(bytes);
@@ -1218,10 +1217,7 @@ async fn fetch_verified_torrent_from_caches(
 
     for h in handles {
         if let Ok(Some((url, bytes))) = h.await {
-            if let Ok(meta) = preview_only
-                .preview_torrent_bytes(bytes.clone(), "cache.torrent")
-                .await
-            {
+            if let Ok(meta) = crate::bt_engine::parse_torrent_preview_bytes(&bytes, "cache.torrent") {
                 if meta.info_hash.eq_ignore_ascii_case(info_hash_lower) {
                     info!(
                         info_hash = %info_hash_lower,
@@ -1287,72 +1283,141 @@ async fn fetch_direct_torrent_url(
     Some((bytes, info_hash))
 }
 
-/// Unified BT backend facade: runs aria2c (compatible MSE/PE encryption + dual-stack DHT + auto trackers
-/// + verified HTTPS `.torrent` cache instant magnet resolution) when available and enabled,
-/// with seamless fallback to pure-Rust librqbit.
-pub enum BtBackend {
+enum BtBackendInner {
     Aria2 {
         aria2: Arc<Aria2BtEngine>,
-        /// Lightweight librqbit parser fallback solely for instant offline `.torrent` preview & hash verification
-        preview_only: Arc<crate::bt_engine::BtEngine>,
         custom_proxy: Option<String>,
     },
     Rqbit(Arc<crate::bt_engine::BtEngine>),
 }
 
+/// Unified lazy on-demand BT backend facade:
+/// - Zero child processes and zero `librqbit::Session` RAM at app startup when no BT tasks are active.
+/// - Boots `aria2c` (MSE/PE encryption + dual-stack DHT + auto trackers + HTTPS `.torrent` cache)
+///   automatically on first BT/magnet demand, with seamless fallback to pure-Rust `librqbit`.
+pub struct BtBackend {
+    data_dir: PathBuf,
+    bundled_aria2_hint: Option<PathBuf>,
+    settings: RwLock<EngineSettings>,
+    expected_aria2: AtomicBool,
+    dht_enabled: AtomicBool,
+    inner: tokio::sync::OnceCell<BtBackendInner>,
+}
+
 impl BtBackend {
+    /// Creates a zero-overhead standby BT backend that defers process/session startup until needed.
+    pub fn new_lazy(
+        data_dir: &Path,
+        settings: &EngineSettings,
+        bundled_aria2_hint: Option<&Path>,
+    ) -> Self {
+        let expected_aria2 =
+            settings.use_aria2_bt && find_aria2c_binary(bundled_aria2_hint).is_some();
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            bundled_aria2_hint: bundled_aria2_hint.map(|p| p.to_path_buf()),
+            settings: RwLock::new(settings.clone()),
+            expected_aria2: AtomicBool::new(expected_aria2),
+            dht_enabled: AtomicBool::new(settings.enable_dht),
+            inner: tokio::sync::OnceCell::new(),
+        }
+    }
+
     pub async fn new(
         data_dir: &Path,
         settings: &EngineSettings,
         bundled_aria2_hint: Option<&Path>,
     ) -> Result<Self> {
-        if settings.use_aria2_bt {
-            match Aria2BtEngine::try_start(data_dir, settings, bundled_aria2_hint).await {
-                Ok(aria2) => {
-                    // Create a minimal librqbit instance with DHT disabled solely for fast offline `.torrent` file listing
-                    let mut preview_settings = settings.clone();
-                    preview_settings.enable_dht = false;
-                    preview_settings.enable_upnp = false;
-                    preview_settings.auto_sync_trackers = false;
-                    let preview_only =
-                        crate::bt_engine::BtEngine::new_preview_only(data_dir, &preview_settings)
-                            .await?;
-                    let custom_proxy = (!settings.bt_proxy_url.trim().is_empty())
-                        .then(|| settings.bt_proxy_url.trim().to_string());
-                    return Ok(Self::Aria2 {
-                        aria2: Arc::new(aria2),
-                        preview_only: Arc::new(preview_only),
-                        custom_proxy,
-                    });
-                }
-                Err(e) => {
-                    warn!("aria2c sidecar unavailable ({e}); falling back to built-in librqbit engine");
-                }
-            }
-        }
+        let backend = Self::new_lazy(data_dir, settings, bundled_aria2_hint);
+        backend.ensure_started().await?;
+        Ok(backend)
+    }
 
-        let rqbit = crate::bt_engine::BtEngine::new(data_dir, settings).await?;
-        Ok(Self::Rqbit(Arc::new(rqbit)))
+    pub fn is_started(&self) -> bool {
+        self.inner.initialized()
+    }
+
+    pub async fn update_cached_settings(&self, next: &EngineSettings) {
+        self.dht_enabled.store(next.enable_dht, Ordering::Relaxed);
+        if !self.inner.initialized() {
+            let expected_aria2 =
+                next.use_aria2_bt && find_aria2c_binary(self.bundled_aria2_hint.as_deref()).is_some();
+            self.expected_aria2.store(expected_aria2, Ordering::Relaxed);
+        }
+        *self.settings.write().await = next.clone();
+    }
+
+    async fn ensure_started(&self) -> Result<&BtBackendInner> {
+        self.inner
+            .get_or_try_init(|| async {
+                let settings = self.settings.read().await.clone();
+                if settings.use_aria2_bt {
+                    match Aria2BtEngine::try_start(
+                        &self.data_dir,
+                        &settings,
+                        self.bundled_aria2_hint.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(aria2) => {
+                            let custom_proxy = (!settings.bt_proxy_url.trim().is_empty())
+                                .then(|| settings.bt_proxy_url.trim().to_string());
+                            self.expected_aria2.store(true, Ordering::Relaxed);
+                            return Ok(BtBackendInner::Aria2 {
+                                aria2: Arc::new(aria2),
+                                custom_proxy,
+                            });
+                        }
+                        Err(e) => {
+                            warn!("aria2c sidecar unavailable ({e}); falling back to built-in librqbit engine");
+                        }
+                    }
+                }
+
+                self.expected_aria2.store(false, Ordering::Relaxed);
+                let rqbit = crate::bt_engine::BtEngine::new(&self.data_dir, &settings).await?;
+                Ok(BtBackendInner::Rqbit(Arc::new(rqbit)))
+            })
+            .await
+    }
+
+    pub async fn ensure_ready(&self) -> Result<()> {
+        let _ = self.ensure_started().await?;
+        Ok(())
     }
 
     pub fn engine_name(&self) -> &'static str {
-        match self {
-            Self::Aria2 { .. } => "aria2",
-            Self::Rqbit(_) => "librqbit",
+        if let Some(inner) = self.inner.get() {
+            match inner {
+                BtBackendInner::Aria2 { .. } => "aria2",
+                BtBackendInner::Rqbit(_) => "librqbit",
+            }
+        } else if self.expected_aria2.load(Ordering::Relaxed) {
+            "aria2"
+        } else {
+            "librqbit"
         }
     }
 
     pub async fn apply_limits(&self, download_bps: u64, upload_bps: u64) {
-        match self {
-            Self::Aria2 { aria2, .. } => aria2.apply_limits(download_bps, upload_bps).await,
-            Self::Rqbit(r) => r.apply_limits(download_bps, upload_bps),
+        if let Some(inner) = self.inner.get() {
+            match inner {
+                BtBackendInner::Aria2 { aria2, .. } => {
+                    aria2.apply_limits(download_bps, upload_bps).await
+                }
+                BtBackendInner::Rqbit(r) => r.apply_limits(download_bps, upload_bps),
+            }
         }
     }
 
     pub fn dht_status(&self) -> (bool, u32) {
-        match self {
-            Self::Aria2 { aria2, .. } => aria2.dht_status(),
-            Self::Rqbit(r) => r.dht_status(),
+        if let Some(inner) = self.inner.get() {
+            match inner {
+                BtBackendInner::Aria2 { aria2, .. } => aria2.dht_status(),
+                BtBackendInner::Rqbit(r) => r.dht_status(),
+            }
+        } else {
+            (self.dht_enabled.load(Ordering::Relaxed), 0)
         }
     }
 
@@ -1361,12 +1426,7 @@ impl BtBackend {
         bytes: Vec<u8>,
         fallback_name: &str,
     ) -> Result<crate::model::TorrentPreviewResponse> {
-        match self {
-            Self::Aria2 { preview_only, .. } => {
-                preview_only.preview_torrent_bytes(bytes, fallback_name).await
-            }
-            Self::Rqbit(r) => r.preview_torrent_bytes(bytes, fallback_name).await,
-        }
+        crate::bt_engine::parse_torrent_preview_bytes(&bytes, fallback_name)
     }
 
     pub async fn add_magnet_or_url(
@@ -1376,10 +1436,9 @@ impl BtBackend {
         save_dir: &str,
         paused: bool,
     ) -> Result<BtTaskSnapshot> {
-        match self {
-            Self::Aria2 {
+        match self.ensure_started().await? {
+            BtBackendInner::Aria2 {
                 aria2,
-                preview_only,
                 custom_proxy,
             } => {
                 // Fast-path 1: direct HTTP(S) `.torrent` URLs (e.g. FOSS Torrents, Archive.org, RSS feeds)
@@ -1412,7 +1471,6 @@ impl BtBackend {
                     if let Some(torrent_bytes) = fetch_verified_torrent_from_caches(
                         &ih,
                         save_dir,
-                        preview_only,
                         custom_proxy.as_deref(),
                     )
                     .await
@@ -1439,7 +1497,7 @@ impl BtBackend {
                 }
                 aria2.add_magnet_or_url(task_id, source, save_dir, paused).await
             }
-            Self::Rqbit(r) => r.add_magnet_or_url(task_id, source, save_dir, paused).await,
+            BtBackendInner::Rqbit(r) => r.add_magnet_or_url(task_id, source, save_dir, paused).await,
         }
     }
 
@@ -1451,15 +1509,9 @@ impl BtBackend {
         paused: bool,
         only_files: Option<Vec<usize>>,
     ) -> Result<BtTaskSnapshot> {
-        match self {
-            Self::Aria2 {
-                aria2,
-                preview_only,
-                ..
-            } => {
-                let known_ih = preview_only
-                    .preview_torrent_bytes(bytes.clone(), "upload.torrent")
-                    .await
+        match self.ensure_started().await? {
+            BtBackendInner::Aria2 { aria2, .. } => {
+                let known_ih = crate::bt_engine::parse_torrent_preview_bytes(&bytes, "upload.torrent")
                     .ok()
                     .map(|m| m.info_hash);
                 aria2
@@ -1474,7 +1526,7 @@ impl BtBackend {
                     )
                     .await
             }
-            Self::Rqbit(r) => {
+            BtBackendInner::Rqbit(r) => {
                 r.add_torrent_bytes(task_id, bytes, save_dir, paused, only_files)
                     .await
             }
@@ -1486,43 +1538,53 @@ impl BtBackend {
         task_id: &str,
         only_files: &[usize],
     ) -> Result<BtTaskSnapshot> {
-        match self {
-            Self::Aria2 { aria2, .. } => aria2.update_only_files(task_id, only_files).await,
-            Self::Rqbit(r) => r.update_only_files(task_id, only_files).await,
+        match self.ensure_started().await? {
+            BtBackendInner::Aria2 { aria2, .. } => aria2.update_only_files(task_id, only_files).await,
+            BtBackendInner::Rqbit(r) => r.update_only_files(task_id, only_files).await,
         }
     }
 
     pub async fn try_rebind_by_info_hash(&self, task_id: &str, info_hash: &str) -> bool {
-        match self {
-            Self::Aria2 { aria2, .. } => aria2.try_rebind_by_info_hash(task_id, info_hash).await,
-            Self::Rqbit(r) => r.try_rebind_by_info_hash(task_id, info_hash).await,
+        if let Some(inner) = self.inner.get() {
+            match inner {
+                BtBackendInner::Aria2 { aria2, .. } => {
+                    aria2.try_rebind_by_info_hash(task_id, info_hash).await
+                }
+                BtBackendInner::Rqbit(r) => r.try_rebind_by_info_hash(task_id, info_hash).await,
+            }
+        } else {
+            false
         }
     }
 
     pub async fn prune_orphan_gids(&self, known_info_hashes: &HashSet<String>) {
-        if let Self::Aria2 { aria2, .. } = self {
+        if let Some(BtBackendInner::Aria2 { aria2, .. }) = self.inner.get() {
             aria2.prune_orphan_gids(known_info_hashes).await;
         }
     }
 
     pub async fn get_snapshot(&self, task_id: &str) -> Option<BtTaskSnapshot> {
-        match self {
-            Self::Aria2 { aria2, .. } => aria2.get_snapshot(task_id).await,
-            Self::Rqbit(r) => r.get_snapshot(task_id).await,
+        let inner = self.inner.get()?;
+        match inner {
+            BtBackendInner::Aria2 { aria2, .. } => aria2.get_snapshot(task_id).await,
+            BtBackendInner::Rqbit(r) => r.get_snapshot(task_id).await,
         }
     }
 
     pub async fn pause(&self, task_id: &str) -> Result<()> {
-        match self {
-            Self::Aria2 { aria2, .. } => aria2.pause(task_id).await,
-            Self::Rqbit(r) => r.pause(task_id).await,
+        let Some(inner) = self.inner.get() else {
+            return Ok(());
+        };
+        match inner {
+            BtBackendInner::Aria2 { aria2, .. } => aria2.pause(task_id).await,
+            BtBackendInner::Rqbit(r) => r.pause(task_id).await,
         }
     }
 
     pub async fn resume(&self, task_id: &str) -> Result<bool> {
-        match self {
-            Self::Aria2 { aria2, .. } => aria2.resume(task_id).await,
-            Self::Rqbit(r) => r.resume(task_id).await,
+        match self.ensure_started().await? {
+            BtBackendInner::Aria2 { aria2, .. } => aria2.resume(task_id).await,
+            BtBackendInner::Rqbit(r) => r.resume(task_id).await,
         }
     }
 
@@ -1536,19 +1598,23 @@ impl BtBackend {
         info_hash: Option<&str>,
         delete_files: bool,
     ) -> Result<()> {
-        match self {
-            Self::Aria2 { aria2, .. } => aria2.delete(task_id, info_hash, delete_files).await,
-            Self::Rqbit(r) => r.delete(task_id, delete_files).await,
+        let Some(inner) = self.inner.get() else {
+            return Ok(());
+        };
+        match inner {
+            BtBackendInner::Aria2 { aria2, .. } => {
+                aria2.delete(task_id, info_hash, delete_files).await
+            }
+            BtBackendInner::Rqbit(r) => r.delete(task_id, delete_files).await,
         }
     }
 
     pub async fn stop(&self) {
-        match self {
-            Self::Aria2 { aria2, preview_only, .. } => {
-                aria2.stop().await;
-                preview_only.stop().await;
+        if let Some(inner) = self.inner.get() {
+            match inner {
+                BtBackendInner::Aria2 { aria2, .. } => aria2.stop().await,
+                BtBackendInner::Rqbit(r) => r.stop().await,
             }
-            Self::Rqbit(r) => r.stop().await,
         }
     }
 }

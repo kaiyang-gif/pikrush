@@ -25,6 +25,9 @@ impl TaskStore {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -2000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 0;
 
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
@@ -33,6 +36,7 @@ impl TaskStore {
                 source TEXT NOT NULL,
                 save_dir TEXT NOT NULL,
                 file_path TEXT,
+                temp_path TEXT,
                 status TEXT NOT NULL,
                 total_bytes INTEGER NOT NULL DEFAULT 0,
                 downloaded_bytes INTEGER NOT NULL DEFAULT 0,
@@ -44,6 +48,10 @@ impl TaskStore {
                 info_hash TEXT,
                 headers_json TEXT NOT NULL DEFAULT '{}',
                 audio_url TEXT,
+                quality TEXT,
+                priority INTEGER NOT NULL DEFAULT 0,
+                download_subtitles INTEGER NOT NULL DEFAULT 0,
+                embed_thumbnail INTEGER NOT NULL DEFAULT 0,
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 max_retries INTEGER NOT NULL DEFAULT 5,
                 error_message TEXT,
@@ -59,26 +67,28 @@ impl TaskStore {
             "#,
         )?;
 
-        // Safe schema migrations for existing v0.1-v0.6 databases
-        let _ = conn.execute(
-            "ALTER TABLE tasks ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN audio_url TEXT", []);
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN temp_path TEXT", []);
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN quality TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE tasks ADD COLUMN download_subtitles INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE tasks ADD COLUMN embed_thumbnail INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        // Safe schema migrations for existing v0.1-v0.6 databases (only run missing columns)
+        let mut existing_cols = std::collections::HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(tasks)") {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) {
+                for col in rows.flatten() {
+                    existing_cols.insert(col);
+                }
+            }
+        }
+        for (col, ddl) in [
+            ("headers_json", "ALTER TABLE tasks ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'"),
+            ("audio_url", "ALTER TABLE tasks ADD COLUMN audio_url TEXT"),
+            ("temp_path", "ALTER TABLE tasks ADD COLUMN temp_path TEXT"),
+            ("quality", "ALTER TABLE tasks ADD COLUMN quality TEXT"),
+            ("priority", "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"),
+            ("download_subtitles", "ALTER TABLE tasks ADD COLUMN download_subtitles INTEGER NOT NULL DEFAULT 0"),
+            ("embed_thumbnail", "ALTER TABLE tasks ADD COLUMN embed_thumbnail INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !existing_cols.contains(col) {
+                let _ = conn.execute(ddl, []);
+            }
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),

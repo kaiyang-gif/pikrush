@@ -30,6 +30,9 @@
     /^(?:极速下载|普通下载|备用下载|高速下载|立即下载|直接下载|本地下载|电信下载|联通下载|移动下载|点击下载|免费下载|下载|download|click here)$/i;
 
   let tabMediaItems = [];
+  let myFrameId = null;
+  let activeVideoHint = null;
+  let lastReportedStateSig = "";
   let showFloatingBar = true;
   let autoInterceptDownloads = true;
   let dismissedVideos = new WeakSet();
@@ -212,13 +215,16 @@
   });
 
   chrome.runtime.sendMessage({ type: "GET_TAB_MEDIA" }, (resp) => {
-    if (resp?.ok && Array.isArray(resp.items)) {
-      tabMediaItems = resp.items;
-      refreshFloatingUI();
+    if (resp?.ok) {
+      if (typeof resp.frameId === "number") myFrameId = resp.frameId;
+      if (Array.isArray(resp.items)) {
+        tabMediaItems = resp.items;
+        refreshFloatingUI();
+      }
     }
   });
 
-  // Track the exact video the user clicks or starts playing (highest accuracy on multi-video pages!)
+  // Track the exact video the user clicks, seeks, unmutes, or starts playing (highest accuracy on multi-video pages!)
   const markInteractedVideo = (target) => {
     if (!target) return;
     let v = target.tagName === "VIDEO" ? target : target.closest?.("video");
@@ -232,12 +238,21 @@
       lastInteractedVideo = v;
       lastInteractedAt = Date.now();
       dismissedVideos.delete(v);
+      try {
+        window.postMessage({ __pikrush: true, type: "PIKRUSH_QUERY_ACTIVE_VIDEO" }, "*");
+      } catch {
+        // ignore
+      }
       updatePosition();
     }
   };
 
   document.addEventListener("play", (e) => markInteractedVideo(e.target), true);
   document.addEventListener("playing", (e) => markInteractedVideo(e.target), true);
+  document.addEventListener("seeking", (e) => markInteractedVideo(e.target), true);
+  document.addEventListener("volumechange", (e) => {
+    if (e.target?.tagName === "VIDEO" && !e.target.muted) markInteractedVideo(e.target);
+  }, true);
   document.addEventListener("pointerdown", (e) => markInteractedVideo(e.target), true);
 
   window.addEventListener("yt-navigate-finish", () => {
@@ -248,7 +263,7 @@
     setTimeout(refreshFloatingUI, 250);
   });
 
-  // Receive tagged media discoveries from page_hook.js AND file links relayed from child iframes (e.g. Lanzou /fn?...)
+  // Receive tagged media discoveries & MAIN-world active video hints from page_hook.js AND file links from child iframes
   window.addEventListener("message", (event) => {
     const data = event.data;
     if (!data || typeof data !== "object") return;
@@ -261,12 +276,20 @@
       handleRouteChange();
       return;
     }
+    if (data.type === "PIKRUSH_ACTIVE_VIDEO_HINT" && data.hint) {
+      activeVideoHint = data.hint;
+      refreshFloatingUI();
+      return;
+    }
     if (data.type === "PIKRUSH_PAGE_MEDIA" && Array.isArray(data.items)) {
       chrome.runtime.sendMessage({ type: "REPORT_PAGE_MEDIA", items: data.items }, () => {
         chrome.runtime.sendMessage({ type: "GET_TAB_MEDIA" }, (resp) => {
-          if (resp?.ok && Array.isArray(resp.items)) {
-            tabMediaItems = resp.items;
-            refreshFloatingUI();
+          if (resp?.ok) {
+            if (typeof resp.frameId === "number") myFrameId = resp.frameId;
+            if (Array.isArray(resp.items)) {
+              tabMediaItems = resp.items;
+              refreshFloatingUI();
+            }
           }
         });
       });
@@ -408,6 +431,7 @@
       durationSec: 0,
       width: 0,
       height: 0,
+      isPlaying: false,
     };
 
     const ytId = extractYouTubeVideoId(location.href);
@@ -441,6 +465,7 @@
     }
 
     if (video) {
+      ctx.isPlaying = !video.paused && !video.ended && video.readyState >= 2;
       if (
         video.currentSrc &&
         /^https?:\/\//i.test(video.currentSrc) &&
@@ -454,9 +479,13 @@
       ctx.width = video.videoWidth || 0;
       ctx.height = video.videoHeight || 0;
 
-      // Walk up from active <video> container to find active slide/modal ID or caption
+      // Walk up from active <video> ONLY up to its own slide/player boundary so we NEVER grab
+      // another video's caption or ID from a parent feed list!
+      const BOUNDARY_SEL =
+        '[data-e2e="feed-active-video"], ytd-reel-video-renderer, article, [role="dialog"], .xgplayer, .bpx-player-container';
       let cur = video.parentElement;
       for (let depth = 0; cur && depth < 10; depth++, cur = cur.parentElement) {
+        const hitBoundary = Boolean(cur.matches?.(BOUNDARY_SEL));
         if (!ctx.videoId) {
           const attrId =
             cur.getAttribute?.("data-e2e-vid") ||
@@ -465,6 +494,14 @@
             cur.dataset?.awemeId;
           if (attrId && /^\d{10,}$/.test(attrId)) {
             ctx.videoId = attrId;
+          } else if (hitBoundary) {
+            const linkEl = cur.querySelector?.('a[href*="/video/"], a[href*="modal_id="]');
+            const linkHref = linkEl?.getAttribute?.("href") || "";
+            const mId =
+              linkHref.match(/modal_id=(\d{10,})/)?.[1] ||
+              linkHref.match(/\/video\/(\d{10,})/)?.[1] ||
+              linkHref.match(/\/video\/(BV[a-zA-Z0-9]+)/i)?.[1];
+            if (mId) ctx.videoId = mId;
           }
         }
         if (!ctx.caption) {
@@ -476,7 +513,23 @@
             ctx.caption = txt.slice(0, 120);
           }
         }
-        if (ctx.videoId && ctx.caption) break;
+        if (hitBoundary || (ctx.videoId && ctx.caption)) break;
+      }
+    }
+
+    // Merge fresh MAIN-world hint (React Fiber awemeId/bvid + xgplayer/hls.js live stream URL)
+    if (activeVideoHint && Date.now() - (activeVideoHint.timestamp || 0) < 15_000) {
+      if (!ctx.videoId && activeVideoHint.videoId) {
+        ctx.videoId = activeVideoHint.videoId;
+      }
+      if (!ctx.directUrl && activeVideoHint.playUrl) {
+        ctx.directUrl = activeVideoHint.playUrl;
+      }
+      if (!ctx.caption && activeVideoHint.title) {
+        ctx.caption = activeVideoHint.title;
+      }
+      if (!ctx.durationSec && activeVideoHint.durationSec) {
+        ctx.durationSec = activeVideoHint.durationSec;
       }
     }
 
@@ -500,13 +553,49 @@
   }
 
   /**
-   * Core Active-Video Isolation:
-   * Strictly separates streams belonging to the EXACT video you clicked / are watching
-   * from preloaded background / recommended feed videos!
+   * Collapses duplicate CDN mirrors / redundant entries of the same single video
+   * so the dropdown presents a crisp 1-5 quality options instead of noisy duplicates.
+   */
+  function deduplicateFocusedQualities(items) {
+    if (!Array.isArray(items) || items.length <= 1) return items || [];
+    const seen = new Map();
+    for (const it of items) {
+      if (it.isYoutube || it.type === "youtube") {
+        const k = `yt|${it.quality || it.badge}`;
+        if (!seen.has(k)) seen.set(k, it);
+        continue;
+      }
+      const h = it.height || 0;
+      const tierKey =
+        h > 0
+          ? `${it.type || "mp4"}|${h}|${it.badge || ""}`
+          : `${it.type || "mp4"}|${stripUrlQuery(it.url)}`;
+      const prev = seen.get(tierKey);
+      if (
+        !prev ||
+        (it.score || 0) > (prev.score || 0) ||
+        ((it.size || 0) > (prev.size || 0) && (it.score || 0) === (prev.score || 0))
+      ) {
+        seen.set(tierKey, it);
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) => (b.score || 0) - (a.score || 0));
+  }
+
+  /**
+   * Core Active-Video Isolation v0.7.1:
+   * Strictly locks onto ONLY the single video currently playing / focused by the user,
+   * NEVER dumping unrelated recommended, preloaded, or ad videos into the selection list!
    */
   function splitFocusedAndOtherMedia(video, allItems) {
     const list = Array.isArray(allItems) ? allItems : [];
     const ctx = extractActiveVideoContext(video);
+    const now = Date.now();
+
+    const finish = (focusedRaw, othersRaw) => ({
+      focused: deduplicateFocusedQualities(focusedRaw),
+      others: othersRaw,
+    });
 
     const partition = (predicate) => {
       const focused = [];
@@ -515,7 +604,7 @@
         if (predicate(item)) focused.push(item);
         else others.push(item);
       }
-      return { focused, others };
+      return finish(focused, others);
     };
 
     // Tier 0: Native YouTube active video (instant capsule even before page_hook round-trip!)
@@ -552,19 +641,38 @@
       return { focused: [], others: [] };
     }
 
-    // Tier 1: Exact videoId match (Douyin modal_id / aweme_id / Bilibili BV+p)
+    // Prefer items captured in the SAME frame when myFrameId is known
+    const sameFrameList =
+      myFrameId !== null ? list.filter((it) => it.frameId === myFrameId) : [];
+    const framePool = sameFrameList.length > 0 ? sameFrameList : list;
+
+    // Tier 1: Exact videoId match (Douyin modal_id / React aweme_id / Bilibili BV+p)
     if (ctx.videoId) {
       const res = partition((it) => it.videoId && it.videoId === ctx.videoId);
       if (res.focused.length > 0) return res;
     }
 
-    // Tier 2: Active <video> has a direct http(s) currentSrc -> lock strictly to THAT URL
+    // Tier 2: Active <video> has a direct http(s) currentSrc or MAIN-world player stream URL -> lock strictly to THAT stream & its HLS variants
     if (ctx.directUrl) {
       const baseActive = stripUrlQuery(ctx.directUrl);
-      const res = partition(
-        (it) => it.url === ctx.directUrl || stripUrlQuery(it.url) === baseActive
+      const exactMatch = list.find(
+        (it) =>
+          it.url === ctx.directUrl ||
+          stripUrlQuery(it.url) === baseActive ||
+          (it.masterUrl && stripUrlQuery(it.masterUrl) === baseActive)
       );
-      if (res.focused.length > 0) return res;
+      if (exactMatch) {
+        if (exactMatch.videoId) {
+          return partition((it) => it.videoId === exactMatch.videoId);
+        }
+        const mUrl = exactMatch.masterUrl || (exactMatch.type === "hls" ? exactMatch.url : "");
+        return partition(
+          (it) =>
+            it.url === ctx.directUrl ||
+            stripUrlQuery(it.url) === baseActive ||
+            (mUrl && (it.masterUrl === mUrl || it.url === mUrl))
+        );
+      }
       return {
         focused: [
           {
@@ -581,47 +689,94 @@
       };
     }
 
-    // Tier 3: Match active container caption/title against item descText/title
+    // Tier 3: Live Streaming Activity Lock (for MSE / blob: HLS & MP4 players):
+    // Pinpoints the ONE stream whose segments (.ts/.m4s/206 chunks) are actively streaming RIGHT NOW!
+    const liveActive = framePool
+      .filter((it) => it.lastActiveAt && now - it.lastActiveAt < 18_000 && !it.isFeedPreload)
+      .sort((a, b) => {
+        const recency = (b.lastActiveAt || 0) - (a.lastActiveAt || 0);
+        if (Math.abs(recency) > 2500) return recency;
+        return (b.activeHits || 0) - (a.activeHits || 0);
+      });
+    if (liveActive.length > 0) {
+      const winner = liveActive[0];
+      if (winner.videoId) {
+        return partition((it) => it.videoId === winner.videoId);
+      }
+      if (winner.masterUrl) {
+        return partition((it) => it.masterUrl === winner.masterUrl || it.url === winner.masterUrl);
+      }
+      const wBase = stripUrlQuery(winner.url);
+      return partition((it) => stripUrlQuery(it.url) === wBase);
+    }
+
+    // Tier 4: Match active slide caption/title against item descText/title -> lock to SINGLE best videoId
     const normCap = normalizeText(ctx.caption);
     if (normCap.length >= 4) {
       const probe = normCap.slice(0, 18);
-      const res = partition((it) => {
+      const capMatches = framePool.filter((it) => {
         const nd = normalizeText(it.descText || it.title);
         return nd.length >= 4 && (nd.includes(probe) || probe.includes(nd.slice(0, 14)));
       });
-      if (res.focused.length > 0) return res;
-    }
-
-    // Tier 4: Match active <video> exact duration & orientation (MSE/Blob player match!)
-    if (ctx.durationSec >= 2) {
-      const activeIsPortrait = ctx.height > ctx.width && ctx.width > 0;
-      const activeIsLandscape = ctx.width > ctx.height && ctx.height > 0;
-      const res = partition((it) => {
-        if (!it.durationSec || Math.abs(it.durationSec - ctx.durationSec) > 2) return false;
-        if (it.width > 0 && it.height > 0) {
-          if (activeIsPortrait && it.width > it.height) return false;
-          if (activeIsLandscape && it.height > it.width) return false;
-        }
-        return true;
-      });
-      if (res.focused.length > 0) {
-        const topVid = res.focused[0].videoId;
-        if (topVid) {
-          return partition((it) => it.videoId === topVid);
-        }
-        return res;
+      if (capMatches.length > 0) {
+        const anchor = capMatches[0];
+        if (anchor.videoId) return partition((it) => it.videoId === anchor.videoId);
+        const mUrl = anchor.masterUrl || "";
+        return partition((it) => it.url === anchor.url || (mUrl && it.masterUrl === mUrl));
       }
     }
 
-    // Tier 5: Prefer streams tagged as detail or captured on current exact URL (most recent group)
-    const curUrlItems = list.filter((it) => it.pageUrl === location.href);
-    const pool = curUrlItems.length > 0 ? curUrlItems : list;
+    // Tier 5: Tight duration (±1s) & orientation match -> pick SINGLE closest/most-recent videoId
+    if (ctx.durationSec >= 3) {
+      const activeIsPortrait = ctx.height > ctx.width && ctx.width > 0;
+      const activeIsLandscape = ctx.width > ctx.height && ctx.height > 0;
+      const durMatches = framePool
+        .filter((it) => {
+          if (!it.durationSec || Math.abs(it.durationSec - ctx.durationSec) > 1) return false;
+          if (it.width > 0 && it.height > 0) {
+            if (activeIsPortrait && it.width > it.height) return false;
+            if (activeIsLandscape && it.height > it.width) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const dDiff =
+            Math.abs((a.durationSec || 0) - ctx.durationSec) -
+            Math.abs((b.durationSec || 0) - ctx.durationSec);
+          if (dDiff !== 0) return dDiff;
+          return (b.lastActiveAt || b.timestamp || 0) - (a.lastActiveAt || a.timestamp || 0);
+        });
+      if (durMatches.length > 0) {
+        const bestMatch = durMatches[0];
+        if (bestMatch.videoId) {
+          return partition((it) => it.videoId === bestMatch.videoId);
+        }
+        const mUrl = bestMatch.masterUrl || "";
+        return partition((it) => it.url === bestMatch.url || (mUrl && it.masterUrl === mUrl));
+      }
+    }
+
+    // Tier 6: Strict SINGLE-video fallback (NEVER dump all .m3u8s or feed preloads into focused!)
+    const nonPreload = framePool.filter((it) => !it.isFeedPreload);
+    const curUrlItems = (nonPreload.length > 0 ? nonPreload : framePool).filter(
+      (it) => it.pageUrl === location.href
+    );
+    const pool = curUrlItems.length > 0 ? curUrlItems : nonPreload.length > 0 ? nonPreload : framePool;
     const detailItem = pool.find((it) => it.isDetail);
-    const anchor = detailItem || [...pool].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))[0];
-    if (anchor?.videoId) {
+    const anchor =
+      detailItem ||
+      [...pool].sort(
+        (a, b) => (b.lastActiveAt || b.timestamp || 0) - (a.lastActiveAt || a.timestamp || 0)
+      )[0];
+    if (!anchor) return { focused: [], others: list };
+    if (anchor.videoId) {
       return partition((it) => it.videoId === anchor.videoId);
     }
-    return partition((it) => it.url === anchor?.url || (it.type === "hls" && it.pageUrl === location.href));
+    if (anchor.masterUrl) {
+      return partition((it) => it.masterUrl === anchor.masterUrl || it.url === anchor.masterUrl);
+    }
+    const anchorBase = stripUrlQuery(anchor.url);
+    return partition((it) => stripUrlQuery(it.url) === anchorBase);
   }
 
   function extractPageCloudFileName(doc) {
@@ -1217,42 +1372,87 @@
     updatePosition();
   }
 
-  function findPrimaryVideo() {
-    const videos = Array.from(document.querySelectorAll("video"));
+  function scoreVideoElement(v) {
     const now = Date.now();
     const cx = window.innerWidth / 2;
     const cy = window.innerHeight / 2;
+    const rect = v.getBoundingClientRect();
+    if (rect.width < 180 || rect.height < 100) return 0;
+    const visW = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
+    const visH = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+    if (visW < 140 || visH < 85) return 0;
+
+    const visibleArea = visW * visH;
+    const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
+    const isUnmuted = !v.muted && v.volume > 0;
+    const isLoopPreview = v.muted && v.loop && rect.width < 360;
+
+    const playingBoost = isPlaying && isUnmuted ? 16.0 : isPlaying && v.currentTime > 0.3 ? 4.5 : 1.0;
+    const interactedBoost =
+      v === lastInteractedVideo && now - lastInteractedAt < 120_000 ? 10.0 : 1.0;
+    const previewPenalty = isLoopPreview ? 0.15 : 1.0;
+    const durationBoost = Number.isFinite(v.duration) && v.duration >= 5 ? 1.5 : 1.0;
+    const ytMainBoost = v.closest?.("#movie_player, ytd-player, ytd-reel-video-renderer[is-active]")
+      ? 4.0
+      : 1.0;
+    const modalBoost = v.closest?.('[role="dialog"], [class*="modal"], [class*="Modal"]')
+      ? 3.0
+      : 1.0;
+    const vx = rect.left + rect.width / 2;
+    const vy = rect.top + rect.height / 2;
+    const dist = Math.hypot(vx - cx, vy - cy);
+    const centerBoost = Math.max(0.45, 1.8 - dist / Math.max(window.innerWidth, 1));
+
+    return (
+      visibleArea *
+      playingBoost *
+      interactedBoost *
+      previewPenalty *
+      durationBoost *
+      ytMainBoost *
+      modalBoost *
+      centerBoost
+    );
+  }
+
+  function findPrimaryVideo() {
+    const videos = Array.from(document.querySelectorAll("video"));
     let best = null;
     let bestScore = 0;
 
     for (const v of videos) {
       if (dismissedVideos.has(v)) continue;
-      const rect = v.getBoundingClientRect();
-      if (rect.width < 200 || rect.height < 110) continue;
-      if (rect.bottom < 40 || rect.top > window.innerHeight - 40) continue;
-
-      const area = rect.width * rect.height;
-      const playingBoost = !v.paused && v.readyState >= 2 ? 4.0 : 1.0;
-      const interactedBoost =
-        v === lastInteractedVideo && now - lastInteractedAt < 60_000 ? 3.0 : 1.0;
-      const ytMainBoost = v.closest?.("#movie_player, ytd-player, ytd-reel-video-renderer[is-active]")
-        ? 4.0
-        : 1.0;
-      const modalBoost = v.closest?.('[role="dialog"], [class*="modal"], [class*="Modal"]')
-        ? 3.0
-        : 1.0;
-      const vx = rect.left + rect.width / 2;
-      const vy = rect.top + rect.height / 2;
-      const dist = Math.hypot(vx - cx, vy - cy);
-      const centerBoost = Math.max(0.5, 1.8 - dist / Math.max(window.innerWidth, 1));
-
-      const score = area * playingBoost * interactedBoost * ytMainBoost * modalBoost * centerBoost;
+      const score = scoreVideoElement(v);
       if (score > bestScore) {
         bestScore = score;
         best = v;
       }
     }
     return best;
+  }
+
+  function reportActiveStateToBackground(video, focused, others) {
+    const hasVideo = Boolean(video);
+    const isPlaying = Boolean(video && !video.paused && !video.ended && video.readyState >= 2);
+    const unmuted = Boolean(video && !video.muted && video.volume > 0);
+    const score = video ? Math.round(scoreVideoElement(video)) : 0;
+    const topUrl = focused?.[0]?.url || "";
+    const sig = `${hasVideo}|${isPlaying}|${unmuted}|${topUrl}|${focused?.length || 0}`;
+    if (sig === lastReportedStateSig) return;
+    lastReportedStateSig = sig;
+    chrome.runtime
+      .sendMessage({
+        type: "REPORT_ACTIVE_VIDEO_STATE",
+        state: {
+          hasVideo,
+          isPlaying,
+          unmuted,
+          score,
+          focused: (focused || []).slice(0, 6),
+          others: (others || []).slice(0, 12),
+        },
+      })
+      .catch(() => {});
   }
 
   function triggerFileDownload(item, labelEl) {
@@ -1468,12 +1668,14 @@
     activeVideo = v;
 
     if (!v) {
+      reportActiveStateToBackground(null, [], tabMediaItems);
       if (hostEl && !dropdownOpen) hostEl.style.display = "none";
       updateFileCapsuleVisibility();
       return;
     }
 
-    const { focused } = splitFocusedAndOtherMedia(v, tabMediaItems);
+    const { focused, others } = splitFocusedAndOtherMedia(v, tabMediaItems);
+    reportActiveStateToBackground(v, focused, others);
     const candidate = focused[0];
     if (!candidate) {
       if (hostEl && !dropdownOpen) hostEl.style.display = "none";

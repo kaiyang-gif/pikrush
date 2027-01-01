@@ -593,7 +593,7 @@ fn try_forward_to_running_instance(args: &[String]) -> bool {
     use std::net::TcpStream;
 
     let addr = SocketAddr::from(([127, 0, 0, 1], EXTENSION_BRIDGE_PORT));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(75)) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -828,12 +828,12 @@ fn setup_system_tray(app: &tauri::App, manager: Arc<DownloadManager>) -> tauri::
 fn spawn_clipboard_watcher(app_handle: AppHandle, manager: Arc<DownloadManager>) {
     tauri::async_runtime::spawn(async move {
         let mut last_seen = app_handle.clipboard().read_text().unwrap_or_default();
-        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        let mut interval = tokio::time::interval(Duration::from_millis(600));
 
         loop {
             interval.tick().await;
-            let settings = manager.get_settings().await;
-            if !settings.clipboard_monitor {
+            let (clipboard_monitor, clipboard_auto_popup) = manager.clipboard_flags();
+            if !clipboard_monitor {
                 continue;
             }
 
@@ -861,7 +861,7 @@ fn spawn_clipboard_watcher(app_handle: AppHandle, manager: Arc<DownloadManager>)
                 source_label: None,
             };
 
-            if settings.clipboard_auto_popup {
+            if clipboard_auto_popup {
                 show_and_focus_main(&app_handle);
             }
             if let Err(e) = app_handle.emit("clipboard-link-detected", &payload) {
@@ -945,6 +945,7 @@ pub fn run() {
                 let mut prev_in_flight: u32 = 0;
                 let mut initialized = false;
                 let mut last_bar_active = false;
+                let mut last_tray_tip = String::new();
 
                 while let Ok(snapshot) = rx.recv().await {
                     let _ = app_handle.emit("download-snapshot", &snapshot);
@@ -956,7 +957,7 @@ pub fn run() {
                                 format_speed_short(snapshot.stats.download_speed),
                                 snapshot.stats.active_count
                             )
-                        } else {
+                        } else if snapshot.stats.dht_peers > 0 {
                             let eng = if snapshot.stats.bt_engine_name == "aria2" {
                                 "aria2 加密引擎"
                             } else {
@@ -966,8 +967,13 @@ pub fn run() {
                                 "PikRush · 待命中 ({eng} · {} 节点)",
                                 snapshot.stats.dht_peers
                             )
+                        } else {
+                            "PikRush · 极速待命中".to_string()
                         };
-                        let _ = tray.set_tooltip(Some(tip));
+                        if tip != last_tray_tip {
+                            let _ = tray.set_tooltip(Some(tip.clone()));
+                            last_tray_tip = tip;
+                        }
                     }
 
                     // Update Windows taskbar progress bar

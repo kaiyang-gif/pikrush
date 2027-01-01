@@ -97,6 +97,68 @@ pub struct BtEngine {
     auto_trackers: Arc<RwLock<Vec<String>>>,
 }
 
+/// Pure in-memory `.torrent` bencode parser (zero Session, zero Tokio tasks, zero RAM overhead).
+pub fn parse_torrent_preview_bytes(
+    bytes: &[u8],
+    fallback_name: &str,
+) -> Result<TorrentPreviewResponse> {
+    let meta = librqbit::torrent_from_bytes(bytes).context("解析 .torrent 种子文件失败")?;
+    let info_hash = meta.info_hash.as_string();
+    let name = meta
+        .info
+        .data
+        .name
+        .as_ref()
+        .map(|b| String::from_utf8_lossy(b.as_ref()).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.trim_end_matches(".torrent").to_string());
+
+    let mut total_bytes = 0u64;
+    let files: Vec<TorrentFileInfo> = if let Some(ref raw_files) = meta.info.data.files {
+        raw_files
+            .iter()
+            .enumerate()
+            .map(|(index, f)| {
+                total_bytes = total_bytes.saturating_add(f.length);
+                let rel_path = f
+                    .path
+                    .iter()
+                    .map(|seg| String::from_utf8_lossy(seg.as_ref()).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                TorrentFileInfo {
+                    index,
+                    name: if rel_path.is_empty() {
+                        format!("file_{index}")
+                    } else {
+                        rel_path
+                    },
+                    length: f.length,
+                    downloaded: 0,
+                    included: true,
+                }
+            })
+            .collect()
+    } else {
+        let len = meta.info.data.length.unwrap_or(0);
+        total_bytes = len;
+        vec![TorrentFileInfo {
+            index: 0,
+            name: name.clone(),
+            length: len,
+            downloaded: 0,
+            included: true,
+        }]
+    };
+
+    Ok(TorrentPreviewResponse {
+        name,
+        info_hash,
+        total_bytes,
+        files,
+    })
+}
+
 impl BtEngine {
     pub async fn new(data_dir: &Path, settings: &EngineSettings) -> Result<Self> {
         let default_output = PathBuf::from(&settings.download_dir);
@@ -262,53 +324,7 @@ impl BtEngine {
         bytes: Vec<u8>,
         fallback_name: &str,
     ) -> Result<TorrentPreviewResponse> {
-        let opts = AddTorrentOptions {
-            list_only: true,
-            ..Default::default()
-        };
-
-        let response = self
-            .session
-            .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
-            .await
-            .context("解析 .torrent 种子文件失败")?;
-
-        let list = match response {
-            AddTorrentResponse::ListOnly(l) => l,
-            _ => return Err(anyhow!("unexpected non-list_only response while previewing torrent")),
-        };
-
-        let info_hash = list.info_hash.as_string();
-        let name = list
-            .info
-            .name()
-            .map(|n| n.into_owned())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| fallback_name.trim_end_matches(".torrent").to_string());
-
-        let mut total_bytes = 0u64;
-        let files: Vec<TorrentFileInfo> = list
-            .info
-            .iter_file_details()
-            .enumerate()
-            .map(|(index, fd)| {
-                total_bytes = total_bytes.saturating_add(fd.len);
-                TorrentFileInfo {
-                    index,
-                    name: fd.filename.to_pathbuf().to_string_lossy().to_string(),
-                    length: fd.len,
-                    downloaded: 0,
-                    included: true,
-                }
-            })
-            .collect();
-
-        Ok(TorrentPreviewResponse {
-            name,
-            info_hash,
-            total_bytes,
-            files,
-        })
+        parse_torrent_preview_bytes(&bytes, fallback_name)
     }
 
     pub async fn add_magnet_or_url(

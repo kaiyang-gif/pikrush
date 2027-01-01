@@ -87,12 +87,6 @@ function renderMedia() {
     return;
   }
 
-  const primaryList = focusedMedia.length > 0 ? focusedMedia : otherMedia;
-  const best = primaryList[0];
-  heroBox.style.display = "flex";
-  document.getElementById("hero-badge").textContent = `🎯 当前视频 · ${best.badge || "最高画质"}`;
-  document.getElementById("hero-title").textContent = best.title || currentTab?.title || best.url;
-
   const lookup = new Map();
   const buildCard = (item, key, isTop) => {
     lookup.set(key, item);
@@ -102,7 +96,7 @@ function renderMedia() {
         <div class="card-tags">
           <span class="gold-badge">${isTop ? "★ 最高 · " : ""}${escapeHtml(item.badge || "视频")}</span>
           ${item.size > 0 ? `<span class="card-size">${formatBytes(item.size)}</span>` : ""}
-          ${item.audioUrl ? `<span class="card-size">音画合并</span>` : ""}
+          ${item.audioUrl || (item.isYoutube && item.quality !== "audio") ? `<span class="card-size">音画合并</span>` : ""}
         </div>
         <div class="card-title">${escapeHtml(item.title || currentTab?.title || "网页视频")}</div>
         <div class="card-url" title="${escapeHtml(item.url)}">${escapeHtml(item.url)}</div>
@@ -114,20 +108,32 @@ function renderMedia() {
     </div>`;
   };
 
-  let html = primaryList
-    .slice(0, 10)
-    .map((item, idx) => buildCard(item, `f_${idx}`, idx === 0))
-    .join("");
+  let html = "";
 
-  if (focusedMedia.length > 0 && otherMedia.length > 0) {
+  if (focusedMedia.length > 0) {
+    const best = focusedMedia[0];
+    heroBox.style.display = "flex";
+    document.getElementById("hero-badge").textContent = `🎯 已精准锁定当前播放 · ${best.badge || "最高画质"}`;
+    document.getElementById("hero-title").textContent = best.title || currentTab?.title || best.url;
+
+    html = focusedMedia
+      .slice(0, 6)
+      .map((item, idx) => buildCard(item, `f_${idx}`, idx === 0))
+      .join("");
+  } else {
+    heroBox.style.display = "none";
+    html = `<div class="empty" style="padding:14px 10px 10px;">暂未锁定正在播放的视频。<br/>请先点击播放目标视频 1–2 秒，PikRush 将自动精准锁定并屏蔽推荐/广告视频。</div>`;
+  }
+
+  if (otherMedia.length > 0) {
     html += `<button id="btn-toggle-others" class="mini-ghost" style="width:100%;margin-top:8px;padding:7px;">${
       showOthers
-        ? "收起页面其他预加载视频 ▲"
-        : `查看页面其他预加载视频 (${otherMedia.length}) ▾`
+        ? "收起页面其他预加载/背景视频 ▲"
+        : `查看页面其他预加载/背景视频 (${otherMedia.length}) ▾`
     }</button>`;
     if (showOthers) {
       html += otherMedia
-        .slice(0, 12)
+        .slice(0, 10)
         .map((item, idx) => buildCard(item, `o_${idx}`, false))
         .join("");
     }
@@ -242,7 +248,7 @@ async function init() {
   });
 
   document.getElementById("btn-dl-highest").addEventListener("click", (e) => {
-    const best = focusedMedia[0] || otherMedia[0];
+    const best = focusedMedia[0];
     if (best) sendTask(best, e.currentTarget, true);
   });
 
@@ -250,16 +256,16 @@ async function init() {
   currentTab = tab || null;
 
   if (tab?.id) {
-    // Ask content script for active-video-isolated streams first; fallback to raw tab list
-    chrome.tabs.sendMessage(tab.id, { type: "GET_ACTIVE_VIDEO_MEDIA" }, (resp) => {
+    // Query background service worker for cross-frame active video isolation (supports both top-frame and iframe players!)
+    chrome.runtime.sendMessage({ type: "GET_ACTIVE_VIDEO_STATE", tabId: tab.id }, (resp) => {
       if (!chrome.runtime.lastError && resp?.ok) {
         focusedMedia = Array.isArray(resp.focused) ? resp.focused : [];
         otherMedia = Array.isArray(resp.others) ? resp.others : [];
         renderMedia();
       } else {
         chrome.runtime.sendMessage({ type: "GET_TAB_MEDIA", tabId: tab.id }, (fallback) => {
-          focusedMedia = fallback?.ok && Array.isArray(fallback.items) ? fallback.items : [];
-          otherMedia = [];
+          focusedMedia = [];
+          otherMedia = fallback?.ok && Array.isArray(fallback.items) ? fallback.items : [];
           renderMedia();
         });
       }

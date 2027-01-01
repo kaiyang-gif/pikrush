@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PikRush 黑金视频嗅探与高速下载助手（免开发者模式）
 // @namespace    https://github.com/kaiyang-gif/pikrush
-// @version      0.7.0
-// @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A 抗风控解析、抖音无水印、B站 4K、HLS、MP4）；精准接管真实文件直链与磁力链接（绝不误抓网盘 HTML 跳转页）。
+// @version      0.7.1
+// @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A 抗风控解析、抖音无水印、B站 4K、HLS、MP4），智能屏蔽推荐与广告视频；精准接管真实文件直链与磁力链接。
 // @author       PikRush
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/kaiyang-gif/pikrush/main/userscript/pikrush-helper.user.js
@@ -677,6 +677,7 @@
             descText: rawDesc.slice(0, 120),
             durationSec,
             isDetail: isDetailCtx,
+            isFeedPreload: !isDetailCtx,
             title,
             type: "mp4",
             width,
@@ -701,6 +702,7 @@
             descText: rawDesc.slice(0, 120),
             durationSec,
             isDetail: isDetailCtx,
+            isFeedPreload: !isDetailCtx,
             title,
             type: "mp4",
             width: obj.video.width || 0,
@@ -723,7 +725,7 @@
       if (k === "aweme_detail" || k === "aweme") {
         scanDouyinObject(obj[k], depth + 1, true);
       } else if (k === "aweme_list" || k === "data" || k === "item_list" || k === "cards") {
-        scanDouyinObject(obj[k], depth + 1, isDetailCtx);
+        scanDouyinObject(obj[k], depth + 1, false);
       }
     }
   }
@@ -1006,6 +1008,76 @@
     if (domItems.length > 0) addSniffedMedia(domItems);
   }
 
+  function extractReactAndPlayerInfo(video) {
+    const out = { videoId: "", title: "", playUrl: "" };
+    if (!video) return out;
+    let cur = video;
+    for (let depth = 0; cur && depth < 12; depth++, cur = cur.parentElement) {
+      try {
+        for (const k of Object.keys(cur)) {
+          if (!k.startsWith("__reactFiber$") && !k.startsWith("__reactProps$")) continue;
+          let node = cur[k];
+          for (let step = 0; node && step < 16; step++) {
+            const props = node.memoizedProps || node.pendingProps || node;
+            for (const c of [props?.awemeInfo, props?.aweme, props?.videoInfo, props?.item, props?.data, props]) {
+              if (!c || typeof c !== "object") continue;
+              const rawId = c.awemeId || c.aweme_id || c.group_id || c.bvid || c.noteId;
+              if (rawId && (/^\d{10,}$/.test(String(rawId)) || /^BV[a-zA-Z0-9]+$/i.test(String(rawId)))) {
+                out.videoId = String(rawId);
+                const desc = String(c.desc || c.title || c.preview_title || "").trim();
+                if (desc) out.title = cleanTitle(desc);
+                break;
+              }
+            }
+            if (out.videoId) break;
+            node = node.return;
+          }
+          if (out.videoId) break;
+        }
+      } catch {
+        // ignore
+      }
+      if (
+        out.videoId ||
+        cur.matches?.('[data-e2e="feed-active-video"], article, ytd-reel-video-renderer, [role="dialog"], .xgplayer, .bpx-player-container')
+      ) {
+        break;
+      }
+    }
+    const probes = [
+      video.player,
+      video._player,
+      video.hls,
+      video._hls,
+      video.parentElement?.player,
+      video.closest?.(".xgplayer")?.player,
+      win.xgplayer,
+      win.dp,
+      win.dplayer,
+      win.art,
+      win.player,
+    ];
+    for (const p of probes) {
+      if (!p || typeof p !== "object") continue;
+      for (const u of [
+        p.url,
+        p.src,
+        p.config?.url,
+        p.options?.video?.url,
+        p.hls?.url,
+        p.hls?.levels?.[p.hls?.currentLevel]?.url?.[0],
+        p.video?.url,
+      ]) {
+        if (typeof u === "string" && /^https?:\/\//i.test(u) && !/\.googlevideo\.com\/videoplayback/i.test(u)) {
+          out.playUrl = u;
+          break;
+        }
+      }
+      if (out.playUrl) break;
+    }
+    return out;
+  }
+
   function extractActiveVideoContext(video) {
     const ctx = {
       videoId: "",
@@ -1056,8 +1128,11 @@
       ctx.width = video.videoWidth || 0;
       ctx.height = video.videoHeight || 0;
 
+      const BOUNDARY_SEL =
+        '[data-e2e="feed-active-video"], ytd-reel-video-renderer, article, [role="dialog"], .xgplayer, .bpx-player-container';
       let cur = video.parentElement;
       for (let depth = 0; cur && depth < 10; depth++, cur = cur.parentElement) {
+        const hitBoundary = Boolean(cur.matches?.(BOUNDARY_SEL));
         if (!ctx.videoId) {
           const attrId =
             cur.getAttribute?.("data-e2e-vid") ||
@@ -1066,6 +1141,14 @@
             cur.dataset?.awemeId;
           if (attrId && /^\d{10,}$/.test(attrId)) {
             ctx.videoId = attrId;
+          } else if (hitBoundary) {
+            const linkEl = cur.querySelector?.('a[href*="/video/"], a[href*="modal_id="]');
+            const linkHref = linkEl?.getAttribute?.("href") || "";
+            const mId =
+              linkHref.match(/modal_id=(\d{10,})/)?.[1] ||
+              linkHref.match(/\/video\/(\d{10,})/)?.[1] ||
+              linkHref.match(/\/video\/(BV[a-zA-Z0-9]+)/i)?.[1];
+            if (mId) ctx.videoId = mId;
           }
         }
         if (!ctx.caption) {
@@ -1075,8 +1158,13 @@
           const txt = descEl?.textContent?.trim() || "";
           if (txt.length >= 3) ctx.caption = txt.slice(0, 120);
         }
-        if (ctx.videoId && ctx.caption) break;
+        if (hitBoundary || (ctx.videoId && ctx.caption)) break;
       }
+
+      const rp = extractReactAndPlayerInfo(video);
+      if (!ctx.videoId && rp.videoId) ctx.videoId = rp.videoId;
+      if (!ctx.directUrl && rp.playUrl) ctx.directUrl = rp.playUrl;
+      if (!ctx.caption && rp.title) ctx.caption = rp.title;
     }
 
     if (!ctx.caption) {
@@ -1098,6 +1186,28 @@
     }
   }
 
+  function deduplicateFocusedQualities(items) {
+    if (!Array.isArray(items) || items.length <= 1) return items || [];
+    const seen = new Map();
+    for (const it of items) {
+      if (it.isYoutube || it.type === "youtube") {
+        const k = `yt|${it.quality || it.badge}`;
+        if (!seen.has(k)) seen.set(k, it);
+        continue;
+      }
+      const h = it.height || 0;
+      const tierKey =
+        h > 0
+          ? `${it.type || "mp4"}|${h}|${it.badge || ""}`
+          : `${it.type || "mp4"}|${stripUrlQuery(it.url)}`;
+      const prev = seen.get(tierKey);
+      if (!prev || (it.score || 0) > (prev.score || 0)) {
+        seen.set(tierKey, it);
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) => (b.score || 0) - (a.score || 0));
+  }
+
   function splitFocusedAndOtherMedia(video, allItems) {
     const list = Array.isArray(allItems) ? allItems : [];
     const ctx = extractActiveVideoContext(video);
@@ -1109,7 +1219,7 @@
         if (pred(it)) focused.push(it);
         else others.push(it);
       }
-      return { focused, others };
+      return { focused: deduplicateFocusedQualities(focused), others };
     };
 
     // Tier 0: Native YouTube active video (always available instantaneously!)
@@ -1147,8 +1257,11 @@
 
     if (ctx.directUrl) {
       const base = stripUrlQuery(ctx.directUrl);
-      const r = partition((it) => it.url === ctx.directUrl || stripUrlQuery(it.url) === base);
-      if (r.focused.length > 0) return r;
+      const exact = list.find((it) => it.url === ctx.directUrl || stripUrlQuery(it.url) === base);
+      if (exact) {
+        if (exact.videoId) return partition((it) => it.videoId === exact.videoId);
+        return partition((it) => it.url === ctx.directUrl || stripUrlQuery(it.url) === base);
+      }
       return {
         focused: [
           {
@@ -1168,39 +1281,58 @@
     const normCap = normalizeText(ctx.caption);
     if (normCap.length >= 4) {
       const probe = normCap.slice(0, 18);
-      const r = partition((it) => {
+      const capMatches = list.filter((it) => {
         const nd = normalizeText(it.descText || it.title);
         return nd.length >= 4 && (nd.includes(probe) || probe.includes(nd.slice(0, 14)));
       });
-      if (r.focused.length > 0) return r;
-    }
-
-    if (ctx.durationSec >= 2) {
-      const portrait = ctx.height > ctx.width && ctx.width > 0;
-      const landscape = ctx.width > ctx.height && ctx.height > 0;
-      const r = partition((it) => {
-        if (!it.durationSec || Math.abs(it.durationSec - ctx.durationSec) > 2) return false;
-        if (it.width > 0 && it.height > 0) {
-          if (portrait && it.width > it.height) return false;
-          if (landscape && it.height > it.width) return false;
-        }
-        return true;
-      });
-      if (r.focused.length > 0) {
-        const topVid = r.focused[0].videoId;
-        return topVid ? partition((it) => it.videoId === topVid) : r;
+      if (capMatches.length > 0) {
+        const anchor = capMatches[0];
+        return anchor.videoId
+          ? partition((it) => it.videoId === anchor.videoId)
+          : partition((it) => stripUrlQuery(it.url) === stripUrlQuery(anchor.url));
       }
     }
 
-    const curPool = list.filter((it) => it.pageUrl === location.href);
-    const pool = curPool.length > 0 ? curPool : list;
+    if (ctx.durationSec >= 3) {
+      const portrait = ctx.height > ctx.width && ctx.width > 0;
+      const landscape = ctx.width > ctx.height && ctx.height > 0;
+      const durMatches = list
+        .filter((it) => {
+          if (!it.durationSec || Math.abs(it.durationSec - ctx.durationSec) > 1) return false;
+          if (it.width > 0 && it.height > 0) {
+            if (portrait && it.width > it.height) return false;
+            if (landscape && it.height > it.width) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const dDiff =
+            Math.abs((a.durationSec || 0) - ctx.durationSec) -
+            Math.abs((b.durationSec || 0) - ctx.durationSec);
+          if (dDiff !== 0) return dDiff;
+          return (b.timestamp || 0) - (a.timestamp || 0);
+        });
+      if (durMatches.length > 0) {
+        const top = durMatches[0];
+        return top.videoId
+          ? partition((it) => it.videoId === top.videoId)
+          : partition((it) => stripUrlQuery(it.url) === stripUrlQuery(top.url));
+      }
+    }
+
+    const nonPreload = list.filter((it) => !it.isFeedPreload);
+    const curPool = (nonPreload.length > 0 ? nonPreload : list).filter(
+      (it) => it.pageUrl === location.href
+    );
+    const pool = curPool.length > 0 ? curPool : nonPreload.length > 0 ? nonPreload : list;
     const anchor =
       pool.find((it) => it.isDetail) ||
       [...pool].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))[0];
-    if (anchor?.videoId) {
+    if (!anchor) return { focused: [], others: list };
+    if (anchor.videoId) {
       return partition((it) => it.videoId === anchor.videoId);
     }
-    return partition((it) => it.url === anchor?.url);
+    return partition((it) => stripUrlQuery(it.url) === stripUrlQuery(anchor.url));
   }
 
   // ---------------------------------------------------------------------------
@@ -1501,13 +1633,21 @@
     for (const v of videos) {
       if (dismissedVideos.has(v)) continue;
       const rect = v.getBoundingClientRect();
-      if (rect.width < 200 || rect.height < 110) continue;
-      if (rect.bottom < 40 || rect.top > window.innerHeight - 40) continue;
+      if (rect.width < 180 || rect.height < 100) continue;
+      const visW = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
+      const visH = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+      if (visW < 140 || visH < 85) continue;
 
-      const area = rect.width * rect.height;
-      const playingBoost = !v.paused && v.readyState >= 2 ? 4.0 : 1.0;
+      const visibleArea = visW * visH;
+      const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
+      const isUnmuted = !v.muted && v.volume > 0;
+      const isLoopPreview = v.muted && v.loop && rect.width < 360;
+
+      const playingBoost = isPlaying && isUnmuted ? 16.0 : isPlaying && v.currentTime > 0.3 ? 4.5 : 1.0;
       const interactedBoost =
-        v === lastInteractedVideo && now - lastInteractedAt < 60_000 ? 3.0 : 1.0;
+        v === lastInteractedVideo && now - lastInteractedAt < 120_000 ? 10.0 : 1.0;
+      const previewPenalty = isLoopPreview ? 0.15 : 1.0;
+      const durationBoost = Number.isFinite(v.duration) && v.duration >= 5 ? 1.5 : 1.0;
       const ytMainBoost = v.closest?.("#movie_player, ytd-player, ytd-reel-video-renderer[is-active]")
         ? 4.0
         : 1.0;
@@ -1517,9 +1657,17 @@
       const vx = rect.left + rect.width / 2;
       const vy = rect.top + rect.height / 2;
       const dist = Math.hypot(vx - cx, vy - cy);
-      const centerBoost = Math.max(0.5, 1.8 - dist / Math.max(window.innerWidth, 1));
+      const centerBoost = Math.max(0.45, 1.8 - dist / Math.max(window.innerWidth, 1));
 
-      const score = area * playingBoost * interactedBoost * ytMainBoost * modalBoost * centerBoost;
+      const score =
+        visibleArea *
+        playingBoost *
+        interactedBoost *
+        previewPenalty *
+        durationBoost *
+        ytMainBoost *
+        modalBoost *
+        centerBoost;
       if (score > bestScore) {
         bestScore = score;
         best = v;
@@ -1590,6 +1738,14 @@
   };
   document.addEventListener("play", (e) => markInteractedVideo(e.target), true);
   document.addEventListener("playing", (e) => markInteractedVideo(e.target), true);
+  document.addEventListener("seeking", (e) => markInteractedVideo(e.target), true);
+  document.addEventListener(
+    "volumechange",
+    (e) => {
+      if (e.target?.tagName === "VIDEO" && !e.target.muted) markInteractedVideo(e.target);
+    },
+    true
+  );
   document.addEventListener("pointerdown", (e) => markInteractedVideo(e.target), true);
   document.addEventListener("fullscreenchange", updatePosition);
 
