@@ -1,5 +1,6 @@
 :root,
 [data-theme="dark"] {
+  color-scheme: dark;
   --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC",
     "Microsoft YaHei UI", "Microsoft YaHei", Roboto, sans-serif;
   --font-mono: "Cascadia Mono", "JetBrains Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -49,6 +50,7 @@
 
 /* Optional Ivory-Gold Light Theme */
 [data-theme="light"] {
+  color-scheme: light;
   --bg-app: #f6f4ee;
   --bg-sidebar: #fcfbf8;
   --bg-surface: #ffffff;
@@ -1206,6 +1208,17 @@ body,
   background: var(--bg-surface-subtle);
 }
 
+.text-input:-webkit-autofill,
+.text-input:-webkit-autofill:hover,
+.text-input:-webkit-autofill:focus,
+.textarea-input:-webkit-autofill {
+  -webkit-text-fill-color: var(--text-primary);
+  caret-color: var(--accent-bright);
+  -webkit-box-shadow: 0 0 0 1000px var(--bg-app) inset;
+  box-shadow: 0 0 0 1000px var(--bg-app) inset;
+  transition: background-color 99999s ease-in-out 0s;
+}
+
 .text-input option {
   background: var(--bg-surface);
   color: var(--text-primary);
@@ -1807,7 +1820,8 @@ body,
   display: flex;
   align-items: center;
   gap: 10px;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  overflow: hidden;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
 }
 
 .ps-search-input-wrap:focus-within {
@@ -1818,12 +1832,45 @@ body,
 .ps-search-input {
   flex: 1;
   min-width: 0;
-  border: none;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  -webkit-appearance: none;
+  appearance: none;
   background: transparent;
+  background-color: transparent;
+  box-shadow: none;
   color: var(--text-primary);
+  caret-color: var(--accent-bright);
   font-size: 13.5px;
   font-family: var(--font-sans);
   outline: none;
+}
+
+.ps-search-input:hover,
+.ps-search-input:focus,
+.ps-search-input:focus-visible,
+.ps-search-input:disabled {
+  border: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  outline: none;
+}
+
+.ps-search-input:-webkit-autofill,
+.ps-search-input:-webkit-autofill:hover,
+.ps-search-input:-webkit-autofill:focus,
+.ps-search-input:-webkit-autofill:active {
+  -webkit-text-fill-color: var(--text-primary);
+  caret-color: var(--accent-bright);
+  -webkit-box-shadow: 0 0 0 1000px var(--bg-app) inset;
+  box-shadow: 0 0 0 1000px var(--bg-app) inset;
+  transition: background-color 99999s ease-in-out 0s;
 }
 
 .ps-search-input::placeholder {

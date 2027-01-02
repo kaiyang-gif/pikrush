@@ -259,6 +259,8 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
                 id="input-search-kw"
                 className="ps-search-input"
                 type="text"
+                autoComplete="off"
+                spellCheck={false}
                 placeholder="输入影视剧名、软件、教程、电子书等关键词，按 Enter 搜索..."
                 value={kw}
                 onChange={(e) => setKw(e.target.value)}
@@ -331,6 +333,8 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
                     id="input-search-subfilter"
                     type="text"
                     className="ps-subfilter-input"
+                    autoComplete="off"
+                    spellCheck={false}
                     placeholder="在结果中二次过滤（标题 / 提取码 / 来源）..."
                     value={resultFilter}
                     onChange={(e) => setResultFilter(e.target.value)}
