@@ -1,4 +1,4 @@
-# PikRush v1.0.4 — 黑金全能高速下载器
+# PikRush v1.0.5 — 黑金全能高速下载器
 
 基于 **Rust + Tokio + 单句柄双缓冲异步写盘 + HTTP/1.1 Keep-Alive 独立多 TCP + 链接过期续传 + Windows 深度桌面集成 + 内置 WebDAV/Alist 网盘挂载 + 播放列表批量下载 + 免登录聚合网盘搜索 + 内置 aria2 智能加密 BT 内核 + 自动托管 yt-dlp/ffmpeg + Tauri 2 + React** 构建的跨平台黑金桌面下载客户端，融合 IDM/MDM 同款浏览器后置接管、网页黑金文件/视频悬浮窗、零 RTT / 单 RTT 极速起速、YouTube 最高 32 线程并行加速、HLS 零碎文件流式拼装、多网盘聚合搜索、Cloudflare 免费海外加速与一键在线热更新。
 

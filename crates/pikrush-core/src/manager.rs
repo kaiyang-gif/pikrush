@@ -20,6 +20,11 @@ use crate::sys_utils::{
     available_disk_space, categorize_filename, check_disk_space_for, compute_file_checksums,
     extract_zip_archive,
 };
+use crate::torrent_meta::{
+    extract_and_normalize_info_hash, extract_magnet_trackers, fetch_cloud_torrent_meta,
+    load_local_cached_torrent_meta, resolve_torrent_meta_url, save_local_cached_torrent_meta,
+    CloudTorrentMetaResult, TORRENT_META_TIMEOUT_SECS,
+};
 use crate::webdav::{build_webdav_url, list_webdav_directory, webdav_auth_headers};
 use crate::ytdlp_engine::{
     canonicalize_youtube_url, extract_youtube_video_id, find_ffmpeg_binary, inspect_playlist,
@@ -72,6 +77,10 @@ pub struct DownloadManager {
     settings: RwLock<EngineSettings>,
     tasks: RwLock<HashMap<String, DownloadTask>>,
     http_runtimes: RwLock<HashMap<String, ActiveHttpRuntime>>,
+    /// Cancellation handles for in-flight async `/torrent-meta` requests keyed by task_id.
+    bt_meta_cancels: RwLock<HashMap<String, (u64, watch::Sender<bool>)>>,
+    /// Sticky fallback hint shown while a magnet task falls back from cloud `/torrent-meta` to local DHT.
+    bt_meta_fallback_notes: RwLock<HashMap<String, String>>,
     next_run_id: AtomicU64,
     http_client: Client,
     parallel_client_cache: RwLock<Option<(String, Instant, Client)>>,
@@ -154,6 +163,8 @@ impl DownloadManager {
             settings: RwLock::new(settings),
             tasks: RwLock::new(task_map),
             http_runtimes: RwLock::new(HashMap::new()),
+            bt_meta_cancels: RwLock::new(HashMap::new()),
+            bt_meta_fallback_notes: RwLock::new(HashMap::new()),
             next_run_id: AtomicU64::new(1),
             http_client,
             parallel_client_cache: RwLock::new(None),
@@ -750,6 +761,7 @@ impl DownloadManager {
             )
         };
         let (dht_enabled, dht_peers) = self.bt_engine.dht_status();
+        let (upnp_mapped, upnp_status, bt_listen_port) = self.bt_engine.upnp_status();
         let bt_engine_name = self.bt_engine.engine_name().to_string();
         let (disk_free_bytes, cache_disk_free_bytes) =
             self.cached_disk_free_bytes(&download_dir, &cache_dir).await;
@@ -797,6 +809,9 @@ impl DownloadManager {
                 cf_worker_active,
                 disk_free_bytes,
                 cache_disk_free_bytes,
+                upnp_status,
+                upnp_mapped,
+                bt_listen_port,
             },
         }
     }
@@ -1248,6 +1263,7 @@ impl DownloadManager {
                 self.wait_and_cancel_existing_runtime(id).await;
             }
             TaskKind::Torrent => {
+                self.cancel_bt_meta_fetch(id).await;
                 let _ = self.bt_engine.pause(id).await;
             }
         }
@@ -1279,6 +1295,7 @@ impl DownloadManager {
     }
 
     pub async fn resume_task(self: &Arc<Self>, id: &str) -> Result<()> {
+        self.bt_meta_fallback_notes.write().await.remove(id);
         let updated = {
             let mut map = self.tasks.write().await;
             let Some(task) = map.get_mut(id) else {
@@ -1301,6 +1318,7 @@ impl DownloadManager {
     }
 
     pub async fn retry_task(self: &Arc<Self>, id: &str) -> Result<()> {
+        self.bt_meta_fallback_notes.write().await.remove(id);
         let updated = {
             let mut map = self.tasks.write().await;
             let Some(task) = map.get_mut(id) else {
@@ -1322,6 +1340,7 @@ impl DownloadManager {
     pub async fn delete_task(self: &Arc<Self>, id: &str, delete_files: bool) -> Result<()> {
         // Wait for active HTTP/HLS/yt-dlp workers to flush & close file handles first (prevents Windows lock errors on overwrite/delete)
         self.wait_and_cancel_existing_runtime(id).await;
+        self.cancel_bt_meta_fetch(id).await;
         let removed = self.tasks.write().await.remove(id);
         self.http_runtimes.write().await.remove(id);
 
@@ -1413,7 +1432,10 @@ impl DownloadManager {
     }
 
     async fn schedule_queued_tasks(self: &Arc<Self>) {
-        let max_concurrent = self.settings.read().await.max_concurrent_downloads as usize;
+        let (max_concurrent, cloud_torrent_meta) = {
+            let s = self.settings.read().await;
+            (s.max_concurrent_downloads as usize, s.cloud_torrent_meta)
+        };
 
         let to_start: Vec<DownloadTask> = {
             let mut map = self.tasks.write().await;
@@ -1439,7 +1461,15 @@ impl DownloadManager {
                 if let Some(task) = map.get_mut(&id) {
                     task.status = TaskStatus::FetchingMeta;
                     task.error_message = None;
-                    task.status_note = None;
+                    let is_fresh_magnet = task.kind == TaskKind::Torrent
+                        && task.total_bytes == 0
+                        && task.files.is_empty()
+                        && extract_and_normalize_info_hash(&task.source).is_some();
+                    task.status_note = if is_fresh_magnet && cloud_torrent_meta {
+                        Some("正在云端秒拉种子元数据...".to_string())
+                    } else {
+                        None
+                    };
                     task.updated_at = now_ms();
                     started.push(task.clone());
                 }
@@ -2406,69 +2436,358 @@ impl DownloadManager {
         });
     }
 
+    async fn cancel_bt_meta_fetch(&self, task_id: &str) {
+        if let Some((_, tx)) = self.bt_meta_cancels.write().await.remove(task_id) {
+            let _ = tx.send(true);
+        }
+        self.bt_meta_fallback_notes.write().await.remove(task_id);
+    }
+
+    async fn is_bt_meta_run_active(
+        &self,
+        task_id: &str,
+        run_id: u64,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> bool {
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        let handle_matches = self
+            .bt_meta_cancels
+            .read()
+            .await
+            .get(task_id)
+            .map(|(rid, _)| *rid == run_id)
+            .unwrap_or(false);
+        if !handle_matches {
+            return false;
+        }
+        self.tasks
+            .read()
+            .await
+            .get(task_id)
+            .map(|t| matches!(t.status, TaskStatus::FetchingMeta | TaskStatus::Downloading))
+            .unwrap_or(false)
+    }
+
     fn spawn_torrent_task(self: &Arc<Self>, task: DownloadTask) {
         let mgr = self.clone();
         tokio::spawn(async move {
             let task_id = task.id.clone();
-            if let Err(e) = mgr.ensure_bt_ready().await {
-                mgr.handle_task_error(&task_id, format!("BT 引擎启动失败: {e}"))
-                    .await;
-                return;
+            let run_id = mgr.next_run_id.fetch_add(1, Ordering::Relaxed);
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            {
+                let mut cancels = mgr.bt_meta_cancels.write().await;
+                if let Some((_, prev_tx)) = cancels.insert(task_id.clone(), (run_id, cancel_tx)) {
+                    let _ = prev_tx.send(true);
+                }
             }
+
+            let cleanup_cancel_entry = |mgr_ref: Arc<DownloadManager>, tid: String, rid: u64| async move {
+                let mut cancels = mgr_ref.bt_meta_cancels.write().await;
+                if cancels.get(&tid).map(|(r, _)| *r == rid).unwrap_or(false) {
+                    cancels.remove(&tid);
+                }
+            };
+
             let is_local_torrent =
                 Path::new(&task.source).exists() && task.source.ends_with(".torrent");
+            let magnet_info_hash = if is_local_torrent {
+                None
+            } else {
+                extract_and_normalize_info_hash(&task.source)
+            };
+            let only_files = if task.files.iter().any(|f| !f.included) {
+                let selected: Vec<usize> = task
+                    .files
+                    .iter()
+                    .filter(|f| f.included)
+                    .map(|f| f.index)
+                    .collect();
+                if selected.is_empty() {
+                    None
+                } else {
+                    Some(selected)
+                }
+            } else {
+                None
+            };
 
             // First try resuming if already managed in aria2 / librqbit session
-            let resumed = mgr.bt_engine.resume(&task_id).await.unwrap_or(false);
+            let mut resumed = false;
+            if mgr.bt_engine.is_started() || task.total_bytes > 0 || !task.files.is_empty() {
+                if let Err(e) = mgr.ensure_bt_ready().await {
+                    cleanup_cancel_entry(mgr.clone(), task_id.clone(), run_id).await;
+                    mgr.handle_task_error(&task_id, format!("BT 引擎启动失败: {e}"))
+                        .await;
+                    return;
+                }
+                if !mgr.is_bt_meta_run_active(&task_id, run_id, &cancel_rx).await {
+                    cleanup_cancel_entry(mgr.clone(), task_id, run_id).await;
+                    return;
+                }
+                resumed = mgr.bt_engine.resume(&task_id).await.unwrap_or(false);
+            }
+
             let snap_res = if resumed {
                 match mgr.bt_engine.get_snapshot(&task_id).await {
                     Some(s) => Ok(s),
                     None => Err(anyhow!("torrent handle vanished after resume")),
                 }
             } else if is_local_torrent {
+                if let Err(e) = mgr.ensure_bt_ready().await {
+                    cleanup_cancel_entry(mgr.clone(), task_id.clone(), run_id).await;
+                    mgr.handle_task_error(&task_id, format!("BT 引擎启动失败: {e}"))
+                        .await;
+                    return;
+                }
+                if !mgr.is_bt_meta_run_active(&task_id, run_id, &cancel_rx).await {
+                    cleanup_cancel_entry(mgr.clone(), task_id, run_id).await;
+                    return;
+                }
                 match tokio::fs::read(&task.source).await {
                     Ok(bytes) => {
-                        let only_files = if task.files.iter().any(|f| !f.included) {
-                            let selected: Vec<usize> = task
-                                .files
-                                .iter()
-                                .filter(|f| f.included)
-                                .map(|f| f.index)
-                                .collect();
-                            if selected.is_empty() { None } else { Some(selected) }
-                        } else {
-                            None
-                        };
                         mgr.bt_engine
                             .add_torrent_bytes(&task_id, bytes, &task.save_dir, false, only_files)
                             .await
                     }
                     Err(e) => Err(anyhow!("无法读取种子文件: {e}")),
                 }
+            } else if let Some(ref ih) = magnet_info_hash {
+                let extra_trackers = extract_magnet_trackers(&task.source);
+                let mut resolved_torrent: Option<(Vec<u8>, crate::model::TorrentPreviewResponse)> =
+                    load_local_cached_torrent_meta(&mgr.data_dir, &task.save_dir, ih).await;
+
+                if resolved_torrent.is_none() {
+                    let (cloud_enabled, search_api_url, search_app_key, user_agent) = {
+                        let s = mgr.settings.read().await;
+                        (
+                            s.cloud_torrent_meta,
+                            s.search_api_url.clone(),
+                            s.search_app_key.clone(),
+                            s.user_agent.clone(),
+                        )
+                    };
+
+                    if cloud_enabled {
+                        {
+                            let mut map = mgr.tasks.write().await;
+                            if let Some(t) = map.get_mut(&task_id) {
+                                t.status = TaskStatus::FetchingMeta;
+                                t.error_message = None;
+                                t.status_note = Some("正在云端秒拉种子元数据...".to_string());
+                            }
+                        }
+                        mgr.emit_snapshot().await;
+
+                        let endpoint = resolve_torrent_meta_url(&search_api_url);
+                        let app_key = crate::search_gateway::resolve_app_key(&search_app_key);
+                        let merged_trackers = mgr
+                            .bt_engine
+                            .current_merged_trackers(&extra_trackers)
+                            .await;
+
+                        let cloud_res = match mgr.get_search_client(&user_agent).await {
+                            Ok(client) => {
+                                tokio::select! {
+                                    res = fetch_cloud_torrent_meta(
+                                        &client,
+                                        &endpoint,
+                                        app_key.as_deref(),
+                                        &task.source,
+                                        &merged_trackers,
+                                        Some(ih),
+                                        Duration::from_secs(TORRENT_META_TIMEOUT_SECS),
+                                    ) => Some(res),
+                                    _ = cancel_rx.changed() => None,
+                                }
+                            }
+                            Err(_) => Some(CloudTorrentMetaResult::Fallback {
+                                reason: crate::torrent_meta::CloudTorrentMetaFallbackReason::NetworkError,
+                            }),
+                        };
+
+                        // If user paused or deleted the task while waiting for `/torrent-meta`, stop immediately!
+                        if cloud_res.is_none()
+                            || !mgr.is_bt_meta_run_active(&task_id, run_id, &cancel_rx).await
+                        {
+                            info!(task_id = %task_id, "Magnet task cancelled/paused during cloud /torrent-meta fetch; skipping aria2 submit");
+                            cleanup_cancel_entry(mgr.clone(), task_id, run_id).await;
+                            return;
+                        }
+
+                        match cloud_res.unwrap() {
+                            CloudTorrentMetaResult::Hit(hit) => {
+                                save_local_cached_torrent_meta(
+                                    &mgr.data_dir,
+                                    &hit.preview.info_hash,
+                                    &hit.bytes,
+                                )
+                                .await;
+                                resolved_torrent = Some((hit.bytes, hit.preview));
+                            }
+                            CloudTorrentMetaResult::Fallback { reason } => {
+                                let hint = reason.user_hint().to_string();
+                                mgr.bt_meta_fallback_notes
+                                    .write()
+                                    .await
+                                    .insert(task_id.clone(), hint.clone());
+                                {
+                                    let mut map = mgr.tasks.write().await;
+                                    if let Some(t) = map.get_mut(&task_id) {
+                                        t.status = TaskStatus::FetchingMeta;
+                                        t.error_message = None;
+                                        t.status_note = Some(hint);
+                                    }
+                                }
+                                mgr.emit_snapshot().await;
+                            }
+                        }
+                    } else {
+                        {
+                            let mut map = mgr.tasks.write().await;
+                            if let Some(t) = map.get_mut(&task_id) {
+                                t.status = TaskStatus::FetchingMeta;
+                                t.error_message = None;
+                                t.status_note =
+                                    Some("正在通过本地 DHT 与公共 Tracker 搜索节点解析元数据...".to_string());
+                            }
+                        }
+                        mgr.emit_snapshot().await;
+                    }
+                }
+
+                // Re-verify cancellation before booting/calling aria2
+                if !mgr.is_bt_meta_run_active(&task_id, run_id, &cancel_rx).await {
+                    cleanup_cancel_entry(mgr.clone(), task_id, run_id).await;
+                    return;
+                }
+                if let Err(e) = mgr.ensure_bt_ready().await {
+                    cleanup_cancel_entry(mgr.clone(), task_id.clone(), run_id).await;
+                    mgr.handle_task_error(&task_id, format!("BT 引擎启动失败: {e}"))
+                        .await;
+                    return;
+                }
+                if !mgr.is_bt_meta_run_active(&task_id, run_id, &cancel_rx).await {
+                    cleanup_cancel_entry(mgr.clone(), task_id, run_id).await;
+                    return;
+                }
+
+                if let Some((torrent_bytes, preview)) = resolved_torrent {
+                    {
+                        let mut map = mgr.tasks.write().await;
+                        if let Some(t) = map.get_mut(&task_id) {
+                            if !preview.name.trim().is_empty() {
+                                t.name = preview.name.clone();
+                            }
+                            if preview.total_bytes > 0 {
+                                t.total_bytes = preview.total_bytes;
+                            }
+                            if !preview.files.is_empty() {
+                                t.files = preview.files.clone();
+                            }
+                            if !preview.info_hash.is_empty() {
+                                t.info_hash = Some(preview.info_hash.clone());
+                            }
+                        }
+                    }
+                    mgr.emit_snapshot().await;
+
+                    match mgr
+                        .bt_engine
+                        .add_torrent_bytes_with_trackers(
+                            &task_id,
+                            torrent_bytes,
+                            &task.save_dir,
+                            false,
+                            only_files,
+                            Some(&preview.info_hash),
+                            &extra_trackers,
+                        )
+                        .await
+                    {
+                        Ok(snap) => {
+                            mgr.bt_meta_fallback_notes.write().await.remove(&task_id);
+                            Ok(snap)
+                        }
+                        Err(e) => {
+                            warn!(task_id = %task_id, err = %e, "addTorrent from cloud/local metadata failed; falling back to local magnet addUri");
+                            if !mgr.is_bt_meta_run_active(&task_id, run_id, &cancel_rx).await {
+                                cleanup_cancel_entry(mgr.clone(), task_id, run_id).await;
+                                return;
+                            }
+                            let hint = "种子导入异常，已切回本地 DHT 解析".to_string();
+                            mgr.bt_meta_fallback_notes
+                                .write()
+                                .await
+                                .insert(task_id.clone(), hint);
+                            mgr.bt_engine
+                                .add_magnet_direct(&task_id, &task.source, &task.save_dir, false)
+                                .await
+                        }
+                    }
+                } else {
+                    mgr.bt_engine
+                        .add_magnet_direct(&task_id, &task.source, &task.save_dir, false)
+                        .await
+                }
             } else {
+                // Direct HTTP(S) `.torrent` URL or other BT source
+                if let Err(e) = mgr.ensure_bt_ready().await {
+                    cleanup_cancel_entry(mgr.clone(), task_id.clone(), run_id).await;
+                    mgr.handle_task_error(&task_id, format!("BT 引擎启动失败: {e}"))
+                        .await;
+                    return;
+                }
+                if !mgr.is_bt_meta_run_active(&task_id, run_id, &cancel_rx).await {
+                    cleanup_cancel_entry(mgr.clone(), task_id, run_id).await;
+                    return;
+                }
                 {
                     let mut map = mgr.tasks.write().await;
                     if let Some(t) = map.get_mut(&task_id) {
                         t.status = TaskStatus::FetchingMeta;
                         t.error_message = None;
-                        t.status_note = Some(
-                            "正在极速解析磁力元数据（在线种子缓存 + DHT/Tracker）...".to_string(),
-                        );
+                        t.status_note = Some("正在解析种子链接...".to_string());
                     }
                 }
                 mgr.emit_snapshot().await;
                 mgr.bt_engine
-                    .add_magnet_or_url(&task_id, &task.source, &task.save_dir, false)
+                    .add_magnet_direct(&task_id, &task.source, &task.save_dir, false)
                     .await
             };
+
+            let still_active = mgr.is_bt_meta_run_active(&task_id, run_id, &cancel_rx).await;
+            cleanup_cancel_entry(mgr.clone(), task_id.clone(), run_id).await;
+
+            if !still_active {
+                // Task was paused or deleted while aria2 RPC was in flight; ensure aria2 does not keep running it.
+                let exists = mgr.tasks.read().await.contains_key(&task_id);
+                if exists {
+                    let _ = mgr.bt_engine.pause(&task_id).await;
+                } else {
+                    let _ = mgr
+                        .bt_engine
+                        .delete_with_hash(&task_id, magnet_info_hash.as_deref(), false)
+                        .await;
+                }
+                return;
+            }
 
             match snap_res {
                 Ok(snap) => {
                     if let Some(err) = snap.error {
+                        mgr.bt_meta_fallback_notes.write().await.remove(&task_id);
                         mgr.handle_task_error(&task_id, format!("BT/磁力解析失败: {err}"))
                             .await;
                         return;
                     }
+                    let fallback_note = mgr
+                        .bt_meta_fallback_notes
+                        .read()
+                        .await
+                        .get(&task_id)
+                        .cloned();
                     let ts = now_ms();
                     let updated = {
                         let mut map = mgr.tasks.write().await;
@@ -2482,7 +2801,9 @@ impl DownloadManager {
                             if t.file_path.is_none() {
                                 t.file_path = Some(t.save_dir.clone());
                             }
-                            t.total_bytes = snap.total_bytes;
+                            if snap.total_bytes > 0 {
+                                t.total_bytes = snap.total_bytes;
+                            }
                             t.downloaded_bytes = snap.downloaded_bytes;
                             t.uploaded_bytes = snap.uploaded_bytes;
                             if !snap.files.is_empty() {
@@ -2495,7 +2816,13 @@ impl DownloadManager {
                                 t.status_note = None;
                             } else if snap.initializing {
                                 t.status = TaskStatus::FetchingMeta;
-                                t.status_note = Some(if snap.peers_live > 0 {
+                                t.status_note = Some(if let Some(ref fb) = fallback_note {
+                                    if snap.peers_live > 0 {
+                                        format!("{fb}（已连接 {} 个节点）", snap.peers_live)
+                                    } else {
+                                        fb.clone()
+                                    }
+                                } else if snap.peers_live > 0 {
                                     format!(
                                         "已连接 {} 个节点，正在拉取种子文件目录...",
                                         snap.peers_live
@@ -2514,12 +2841,16 @@ impl DownloadManager {
                             None
                         }
                     };
+                    if !snap.initializing {
+                        mgr.bt_meta_fallback_notes.write().await.remove(&task_id);
+                    }
                     if let Some(t) = updated {
                         let _ = mgr.store.upsert_task(&t);
                     }
                     mgr.emit_snapshot().await;
                 }
                 Err(e) => {
+                    mgr.bt_meta_fallback_notes.write().await.remove(&task_id);
                     mgr.handle_task_error(&task_id, format!("BT/磁力解析失败: {e}"))
                         .await;
                 }
@@ -2721,6 +3052,13 @@ impl DownloadManager {
 
                     for id in bt_ids {
                         if let Some(snap) = mgr.bt_engine.get_snapshot(&id).await {
+                            let fallback_note = mgr
+                                .bt_meta_fallback_notes
+                                .read()
+                                .await
+                                .get(&id)
+                                .cloned();
+                            let clear_fallback = !snap.initializing || snap.error.is_some() || snap.finished || snap.paused;
                             let mut map = mgr.tasks.write().await;
                             if let Some(t) = map.get_mut(&id) {
                                 if let Some(name) = snap.name {
@@ -2729,7 +3067,9 @@ impl DownloadManager {
                                 if !snap.info_hash.is_empty() {
                                     t.info_hash = Some(snap.info_hash);
                                 }
-                                t.total_bytes = snap.total_bytes;
+                                if snap.total_bytes > 0 || t.total_bytes == 0 {
+                                    t.total_bytes = snap.total_bytes;
+                                }
                                 t.downloaded_bytes = snap.downloaded_bytes;
                                 t.uploaded_bytes = snap.uploaded_bytes;
                                 t.download_speed = snap.download_speed;
@@ -2765,7 +3105,13 @@ impl DownloadManager {
                                 } else if snap.initializing {
                                     t.error_message = None;
                                     t.status = TaskStatus::FetchingMeta;
-                                    t.status_note = Some(if snap.peers_live > 0 {
+                                    t.status_note = Some(if let Some(ref fb) = fallback_note {
+                                        if snap.peers_live > 0 {
+                                            format!("{fb}（已连接 {} 个节点）", snap.peers_live)
+                                        } else {
+                                            fb.clone()
+                                        }
+                                    } else if snap.peers_live > 0 {
                                         format!(
                                             "已连接 {} 个节点，正在拉取种子文件目录...",
                                             snap.peers_live
@@ -2787,6 +3133,10 @@ impl DownloadManager {
                                 if persist_this_tick || snap.finished {
                                     dirty_for_db.push(t.clone());
                                 }
+                            }
+                            drop(map);
+                            if clear_fallback && fallback_note.is_some() {
+                                mgr.bt_meta_fallback_notes.write().await.remove(&id);
                             }
                         }
                     }

@@ -793,6 +793,7 @@ export const App: React.FC = () => {
             <Suspense fallback={<div className="settings-scroll"><p style={{ color: "var(--text-muted)" }}>加载设置中...</p></div>}>
               <SettingsView
                 settings={settings}
+                stats={snapshot?.stats ?? null}
                 onSaved={(next) => {
                   setSettings(next);
                   showToast("设置已保存并生效");

@@ -8,7 +8,9 @@ pub mod ratelimit;
 pub mod search_gateway;
 pub mod storage;
 pub mod sys_utils;
+pub mod torrent_meta;
 pub mod updater;
+pub mod upnp;
 pub mod webdav;
 pub mod ytdlp_engine;
 
@@ -3423,4 +3425,436 @@ sys.exit(2)
 
         mgr.shutdown().await;
     }
+
+    fn build_valid_test_torrent_bytes() -> (Vec<u8>, String) {
+        let raw = b"d4:infod6:lengthi12345e4:name12:demo-vid.mkv12:piece lengthi16384e6:pieces20:01234567890123456789ee".to_vec();
+        let meta = crate::bt_engine::parse_torrent_preview_bytes(&raw, "fallback.torrent")
+            .expect("minimal bencoded torrent must parse");
+        (raw, meta.info_hash.to_ascii_lowercase())
+    }
+
+    #[test]
+    fn test_infohash_extract_and_normalize() {
+        use crate::torrent_meta::extract_and_normalize_info_hash;
+
+        // 40-char uppercase hex in magnet URI -> normalized lowercase
+        let upper_hex = "F09B350EFAA31234567890ABCDEF1234567890AB";
+        let magnet_hex = format!("magnet:?xt=urn:btih:{upper_hex}&dn=Demo+File");
+        assert_eq!(
+            extract_and_normalize_info_hash(&magnet_hex).as_deref(),
+            Some("f09b350efaa31234567890abcdef1234567890ab")
+        );
+
+        // Percent-encoded xt parameter
+        let encoded_magnet = format!("magnet:?xt=urn%3Abtih%3A{upper_hex}");
+        assert_eq!(
+            extract_and_normalize_info_hash(&encoded_magnet).as_deref(),
+            Some("f09b350efaa31234567890abcdef1234567890ab")
+        );
+
+        // Bare 40-char hex
+        assert_eq!(
+            extract_and_normalize_info_hash(&format!("  {upper_hex}  ")).as_deref(),
+            Some("f09b350efaa31234567890abcdef1234567890ab")
+        );
+
+        // 32-char Base32 RFC-4648 (all 'A' = 20 zero bytes; 'MZXW6YTBOI...' known vector)
+        let base32_zeros = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(
+            extract_and_normalize_info_hash(&format!("magnet:?xt=urn:btih:{base32_zeros}")).as_deref(),
+            Some("0000000000000000000000000000000000000000")
+        );
+        assert_eq!(
+            extract_and_normalize_info_hash(base32_zeros).as_deref(),
+            Some("0000000000000000000000000000000000000000")
+        );
+
+        // Invalid inputs
+        assert_eq!(extract_and_normalize_info_hash("https://example.com/file.zip"), None);
+        assert_eq!(extract_and_normalize_info_hash("magnet:?xt=urn:btih:short"), None);
+        assert_eq!(extract_and_normalize_info_hash("magnet:?dn=nohash"), None);
+    }
+
+    #[test]
+    fn test_tracker_dedup_protocol_filter_and_cap() {
+        use crate::torrent_meta::{
+            extract_magnet_trackers, format_aria2_tracker_csv, merge_and_dedup_trackers,
+            MAX_MERGED_TRACKERS,
+        };
+
+        let magnet = "magnet:?xt=urn:btih:f09b350efaa31234567890abcdef1234567890ab\
+            &tr=UDP%3A%2F%2FTracker.Example.COM%3A6969%2Fannounce\
+            &tr=udp%3A%2F%2Ftracker.example.com%3A6969%2Fannounce\
+            &tr=wss%3A%2F%2Ftracker.webtorrent.dev\
+            &tr=ftp%3A%2F%2Fbad.example.com%2Fannounce\
+            &tr=https%3A%2F%2FTracker2.Example.COM%3A443%2Fannounce\
+            &tr=http%3A%2F%2Ftracker3.example.com%3A80%2Fannounce";
+
+        let extracted = extract_magnet_trackers(magnet);
+        assert_eq!(
+            extracted,
+            vec![
+                "udp://tracker.example.com:6969/announce",
+                "https://tracker2.example.com:443/announce",
+                "http://tracker3.example.com:80/announce",
+            ]
+        );
+
+        // Extra trackers with invalid schemes, comments, duplicates, comma injections, and > 50 entries
+        let mut noisy = vec![
+            "# comment".to_string(),
+            "ws://nope.example.com/announce".to_string(),
+            "wss://nope2.example.com/announce".to_string(),
+            "udp://bad,comma.example.com:6969/announce".to_string(),
+            "not-a-url".to_string(),
+            "udp://tracker.example.com:6969/announce".to_string(), // duplicate of primary
+            "https://tracker2.example.com/announce".to_string(),   // default-port duplicate of :443
+        ];
+        for i in 0..50 {
+            noisy.push(format!("udp://extra-{i}.example.org:6969/announce"));
+        }
+
+        let merged = merge_and_dedup_trackers(&extracted, &noisy, true, MAX_MERGED_TRACKERS);
+        assert_eq!(merged.len(), MAX_MERGED_TRACKERS);
+        assert!(merged.len() <= 35 && merged.len() >= 20);
+        // Primary magnet trackers come first
+        assert_eq!(merged[0], "udp://tracker.example.com:6969/announce");
+        assert_eq!(merged[1], "https://tracker2.example.com:443/announce");
+        assert_eq!(merged[2], "http://tracker3.example.com:80/announce");
+        // Strictly only udp/http/https and unique
+        let unique: std::collections::HashSet<&String> = merged.iter().collect();
+        assert_eq!(unique.len(), merged.len());
+        for tr in &merged {
+            assert!(
+                tr.starts_with("udp://") || tr.starts_with("http://") || tr.starts_with("https://"),
+                "unexpected tracker protocol: {tr}"
+            );
+            assert!(!tr.contains(','));
+        }
+
+        let csv = format_aria2_tracker_csv(&extracted, &noisy, true).unwrap();
+        let parts: Vec<&str> = csv.split(',').collect();
+        assert_eq!(parts.len(), MAX_MERGED_TRACKERS);
+    }
+
+    #[tokio::test]
+    async fn test_cloud_torrent_meta_hit_and_fallback_statuses() {
+        use crate::torrent_meta::{
+            fetch_cloud_torrent_meta, resolve_torrent_meta_url, CloudTorrentMetaFallbackReason,
+            CloudTorrentMetaResult,
+        };
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        assert_eq!(
+            resolve_torrent_meta_url("https://so-api.wulindan.cc.cd/search"),
+            "https://so-api.wulindan.cc.cd/torrent-meta"
+        );
+        assert_eq!(
+            resolve_torrent_meta_url(""),
+            "https://so-api.wulindan.cc.cd/torrent-meta"
+        );
+
+        let (torrent_bytes, real_ih) = build_valid_test_torrent_bytes();
+        let mode = Arc::new(AtomicU16::new(200));
+        let received_key = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let received_body = Arc::new(tokio::sync::Mutex::new(serde_json::Value::Null));
+
+        let mode_c = mode.clone();
+        let key_c = received_key.clone();
+        let body_c = received_body.clone();
+        let bytes_c = torrent_bytes.clone();
+        let ih_c = real_ih.clone();
+
+        let app = Router::new().route(
+            "/torrent-meta",
+            post(move |headers: HeaderMap, body: String| {
+                let mode = mode_c.clone();
+                let key_slot = key_c.clone();
+                let body_slot = body_c.clone();
+                let bytes = bytes_c.clone();
+                let ih = ih_c.clone();
+                async move {
+                    if let Some(k) = headers.get("x-app-key").and_then(|v| v.to_str().ok()) {
+                        *key_slot.lock().await = k.to_string();
+                    }
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                        *body_slot.lock().await = v;
+                    }
+                    match mode.load(Ordering::SeqCst) {
+                        200 => (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "application/x-bittorrent".to_string()),
+                                (
+                                    header::HeaderName::from_static("x-infohash"),
+                                    ih,
+                                ),
+                                (
+                                    header::HeaderName::from_static("x-meta-cache"),
+                                    "HIT".to_string(),
+                                ),
+                            ],
+                            Body::from(bytes),
+                        )
+                            .into_response(),
+                        404 => (
+                            StatusCode::NOT_FOUND,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"error":"metadata_timeout"}"#,
+                        )
+                            .into_response(),
+                        429 => (StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response(),
+                        503 => (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response(),
+                        _ => {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            (StatusCode::OK, Body::from(bytes)).into_response()
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let endpoint = format!("http://{addr}/torrent-meta");
+        let client = crate::search_gateway::build_search_client("PikRush-Test/1.0").unwrap();
+        let magnet = format!("magnet:?xt=urn:btih:{real_ih}&dn=Demo");
+        let trackers = vec![
+            "udp://tracker.opentrackr.org:1337/announce".to_string(),
+            "wss://should-be-filtered.example.com".to_string(),
+        ];
+
+        // 1. HTTP 200 HIT -> valid parsed preview + X-App-Key sent + filtered trackers
+        let res = fetch_cloud_torrent_meta(
+            &client,
+            &endpoint,
+            Some("test-secret-key"),
+            &magnet,
+            &trackers,
+            Some(&real_ih),
+            Duration::from_secs(5),
+        )
+        .await;
+        match res {
+            CloudTorrentMetaResult::Hit(hit) => {
+                assert_eq!(hit.preview.name, "demo-vid.mkv");
+                assert_eq!(hit.preview.total_bytes, 12345);
+                assert_eq!(hit.preview.info_hash, real_ih);
+                assert_eq!(hit.cache_status.as_deref(), Some("HIT"));
+                assert_eq!(hit.header_infohash.as_deref(), Some(real_ih.as_str()));
+            }
+            other => panic!("expected Hit, got {other:?}"),
+        }
+        assert_eq!(*received_key.lock().await, "test-secret-key");
+        let sent_json = received_body.lock().await.clone();
+        assert_eq!(sent_json["magnet"].as_str(), Some(magnet.as_str()));
+        assert_eq!(
+            sent_json["trackers"].as_array().unwrap().len(),
+            1,
+            "non-udp/http/https trackers must be stripped before POST"
+        );
+
+        // 2. HTTP 404 (metadata_timeout) -> graceful Fallback
+        mode.store(404, Ordering::SeqCst);
+        let res_404 = fetch_cloud_torrent_meta(
+            &client,
+            &endpoint,
+            Some("test-secret-key"),
+            &magnet,
+            &trackers,
+            Some(&real_ih),
+            Duration::from_secs(5),
+        )
+        .await;
+        match res_404 {
+            CloudTorrentMetaResult::Fallback { reason } => {
+                assert_eq!(reason, CloudTorrentMetaFallbackReason::MetadataTimeout404);
+                assert!(reason.user_hint().contains("本地 DHT"));
+                assert!(!reason.user_hint().contains("test-secret-key"));
+            }
+            _ => panic!("expected Fallback on 404"),
+        }
+
+        // 3. HTTP 429 -> graceful Fallback
+        mode.store(429, Ordering::SeqCst);
+        let res_429 = fetch_cloud_torrent_meta(
+            &client,
+            &endpoint,
+            Some("test-secret-key"),
+            &magnet,
+            &trackers,
+            Some(&real_ih),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(
+            res_429,
+            CloudTorrentMetaResult::Fallback {
+                reason: CloudTorrentMetaFallbackReason::RateLimited429
+            }
+        ));
+
+        // 4. HTTP 503 -> graceful Fallback
+        mode.store(503, Ordering::SeqCst);
+        let res_503 = fetch_cloud_torrent_meta(
+            &client,
+            &endpoint,
+            Some("test-secret-key"),
+            &magnet,
+            &trackers,
+            Some(&real_ih),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(
+            res_503,
+            CloudTorrentMetaResult::Fallback {
+                reason: CloudTorrentMetaFallbackReason::ServerError(503)
+            }
+        ));
+
+        // 5. Timeout -> graceful Fallback
+        mode.store(999, Ordering::SeqCst);
+        let res_timeout = fetch_cloud_torrent_meta(
+            &client,
+            &endpoint,
+            Some("test-secret-key"),
+            &magnet,
+            &trackers,
+            Some(&real_ih),
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(matches!(
+            res_timeout,
+            CloudTorrentMetaResult::Fallback {
+                reason: CloudTorrentMetaFallbackReason::Timeout
+            }
+        ));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_magnet_cloud_meta_cancel_skips_aria2_and_fallback_works() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let app = Router::new().route(
+            "/torrent-meta",
+            post(move || {
+                let hits = hits_c.clone();
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // First request sleeps so the test can delete/cancel while in flight
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    (
+                        StatusCode::NOT_FOUND,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":"metadata_timeout"}"#,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = DownloadManager::new(tmp.path().join("meta-flow-data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.search_api_url = format!("http://{addr}/search");
+        settings.search_app_key = "unit-test-key".to_string();
+        settings.cloud_torrent_meta = true;
+        settings.enable_upnp = false;
+        mgr.update_settings(settings).await.unwrap();
+
+        // Case A: Submit magnet -> returns immediately without blocking UI -> delete during cloud wait -> BT engine stays untouched!
+        let magnet_a = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=CancelMe";
+        let added = mgr
+            .add_tasks(AddTaskRequest {
+                source: magnet_a.to_string(),
+                start_immediately: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        let task_id_a = added[0].id.clone();
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let snap_before_del = mgr.snapshot().await;
+        let task_a = snap_before_del.tasks.iter().find(|t| t.id == task_id_a).unwrap();
+        assert_eq!(task_a.status, TaskStatus::FetchingMeta);
+        assert_eq!(
+            task_a.status_note.as_deref(),
+            Some("正在云端秒拉种子元数据...")
+        );
+
+        // Delete while POST /torrent-meta is still pending
+        mgr.delete_task(&task_id_a, false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !mgr.is_bt_started(),
+            "deleting a magnet during cloud /torrent-meta wait must NOT start/call aria2 or librqbit"
+        );
+        assert!(mgr.list_tasks().await.is_empty());
+
+        // Case B: Submit second magnet -> cloud returns 404 -> silently falls back to local BT without erroring task
+        let magnet_b = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=FallbackDemo";
+        let added_b = mgr
+            .add_tasks(AddTaskRequest {
+                source: magnet_b.to_string(),
+                start_immediately: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let task_id_b = added_b[0].id.clone();
+
+        // Wait up to 4s for 404 fallback -> local BT engine boot & fallback note
+        let mut saw_fallback = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let tasks = mgr.list_tasks().await;
+            if let Some(tb) = tasks.iter().find(|t| t.id == task_id_b) {
+                if tb.status == TaskStatus::FetchingMeta
+                    && tb
+                        .status_note
+                        .as_deref()
+                        .map(|n| n.contains("已切回本地 DHT 解析"))
+                        .unwrap_or(false)
+                {
+                    saw_fallback = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_fallback,
+            "404 from /torrent-meta must silently fall back to local DHT with fallback status_note"
+        );
+        assert!(
+            mgr.is_bt_started(),
+            "local BT backend should start when falling back from /torrent-meta 404"
+        );
+
+        let _ = mgr.delete_task(&task_id_b, false).await;
+        mgr.shutdown().await;
+        server_task.abort();
+    }
 }
+

@@ -31,38 +31,6 @@ const DHT_BOOTSTRAP_NODES: &[&str] = &[
     "dht.anacrolix.link:42069",
 ];
 
-/// Curated built-in fallback public trackers merged automatically in the background
-/// so users NEVER have to manually hunt for or paste tracker lists.
-const BUILTIN_PUBLIC_TRACKERS: &[&str] = &[
-    "https://tracker.tamersunion.org:443/announce",
-    "https://tracker.gbitt.info:443/announce",
-    "https://tracker.loligirl.cn:443/announce",
-    "https://tr.burnabyhighstar.com:443/announce",
-    "https://tracker.renfei.net:443/announce",
-    "http://tracker.bt4g.com:2095/announce",
-    "http://tracker.dler.org:6969/announce",
-    "http://tracker.files.fm:6969/announce",
-    "http://tracker.mywaifu.best:6969/announce",
-    "http://open.acgnxtracker.com:80/announce",
-    "http://t.nyaatracker.com:80/announce",
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-    "udp://open.demonii.com:1337/announce",
-    "udp://exodus.desync.com:6969/announce",
-    "udp://tracker.openbittorrent.com:6969/announce",
-    "udp://explodie.org:6969/announce",
-    "udp://tracker.tiny-vps.com:6969/announce",
-    "udp://tracker.dler.org:6969/announce",
-    "udp://tracker.moeking.me:6969/announce",
-    "udp://tracker1.bt.moack.co.kr:80/announce",
-    "udp://tracker.bittor.pw:1337/announce",
-    "udp://opentracker.io:6969/announce",
-    "udp://tracker.theoks.net:6969/announce",
-    "udp://p4p.arenabg.com:1337/announce",
-    "udp://tracker.tryhackx.org:6969/announce",
-];
-
 /// Mirrors of public live-checked tracker lists fetched silently in the background.
 const AUTO_TRACKER_LIST_URLS: &[&str] = &[
     "https://cf.trackerslist.com/best.txt",
@@ -514,25 +482,18 @@ impl BtEngine {
 }
 
 pub async fn load_initial_trackers(cache_file: &Path) -> Vec<String> {
-    let mut set = HashSet::new();
-    let mut out = Vec::new();
-
-    for &t in BUILTIN_PUBLIC_TRACKERS {
-        if set.insert(t.to_string()) {
-            out.push(t.to_string());
-        }
-    }
-
+    let mut cached = Vec::new();
     if let Ok(content) = tokio::fs::read_to_string(cache_file).await {
         for line in content.lines() {
-            let trimmed = line.trim();
-            if is_valid_tracker_url(trimmed) && set.insert(trimmed.to_string()) {
-                out.push(trimmed.to_string());
-            }
+            cached.push(line.to_string());
         }
     }
-
-    out
+    crate::torrent_meta::merge_and_dedup_trackers(
+        &cached,
+        &[],
+        true,
+        crate::torrent_meta::MAX_MERGED_TRACKERS,
+    )
 }
 
 pub async fn refresh_public_trackers_to_cache(cache_file: &Path) -> Option<Vec<String>> {
@@ -550,9 +511,10 @@ pub async fn refresh_public_trackers_to_cache(cache_file: &Path) -> Option<Vec<S
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(text) = resp.text().await {
                     for line in text.lines() {
-                        let trimmed = line.trim();
-                        if is_valid_tracker_url(trimmed) && seen.insert(trimmed.to_string()) {
-                            fetched.push(trimmed.to_string());
+                        if let Some(norm) = crate::torrent_meta::normalize_tracker_url(line) {
+                            if seen.insert(norm.clone()) {
+                                fetched.push(norm);
+                            }
                         }
                     }
                     if fetched.len() >= 20 {
@@ -568,34 +530,24 @@ pub async fn refresh_public_trackers_to_cache(cache_file: &Path) -> Option<Vec<S
         return None;
     }
 
-    // Merge with curated built-ins and cap at 60 best trackers
-    for &t in BUILTIN_PUBLIC_TRACKERS {
-        if seen.insert(t.to_string()) {
-            fetched.push(t.to_string());
-        }
-    }
-    fetched.truncate(60);
+    // Merge with curated built-ins and cap at MAX_MERGED_TRACKERS (32) active sources
+    let merged = crate::torrent_meta::merge_and_dedup_trackers(
+        &fetched,
+        &[],
+        true,
+        crate::torrent_meta::MAX_MERGED_TRACKERS,
+    );
 
-    let payload = fetched.join("\n");
+    let payload = merged.join("\n");
     let _ = tokio::fs::write(cache_file, payload).await;
-    info!(count = fetched.len(), "auto-synced public BT trackers in background");
-    Some(fetched)
+    info!(count = merged.len(), "auto-synced public BT trackers in background");
+    Some(merged)
 }
 
 async fn refresh_public_trackers_bg(store: Arc<RwLock<Vec<String>>>, cache_file: PathBuf) {
     if let Some(fetched) = refresh_public_trackers_to_cache(&cache_file).await {
         *store.write().await = fetched;
     }
-}
-
-fn is_valid_tracker_url(s: &str) -> bool {
-    if s.is_empty() || s.starts_with('#') {
-        return false;
-    }
-    let Ok(u) = Url::parse(s) else {
-        return false;
-    };
-    matches!(u.scheme(), "udp" | "http" | "https")
 }
 
 fn snapshot_from_handle(handle: &Arc<ManagedTorrent>) -> BtTaskSnapshot {

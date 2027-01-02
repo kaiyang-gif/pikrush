@@ -160,6 +160,7 @@ export interface EngineSettings {
   bt_proxy_url: string;
   use_aria2_bt: boolean;
   bt_force_encryption: boolean;
+  cloud_torrent_meta?: boolean;
   cf_worker_url: string;
   cf_worker_token: string;
   cf_worker_mode: "off" | "domains" | "all";
@@ -281,6 +282,9 @@ export interface GlobalStats {
   cf_worker_active: boolean;
   disk_free_bytes?: number;
   cache_disk_free_bytes?: number;
+  upnp_status?: string;
+  upnp_mapped?: boolean;
+  bt_listen_port?: number;
 }
 
 export interface EngineSnapshot {

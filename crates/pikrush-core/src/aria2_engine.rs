@@ -3,13 +3,17 @@ use crate::bt_engine::{
 };
 use crate::http_engine::build_http_client_with_proxy;
 use crate::model::{EngineSettings, TorrentFileInfo};
+use crate::torrent_meta::{
+    extract_and_normalize_info_hash, format_aria2_tracker_csv, merge_and_dedup_trackers,
+    MAX_MERGED_TRACKERS,
+};
+use crate::upnp::UpnpPortMapper;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
-use percent_encoding::percent_decode_str;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -20,104 +24,22 @@ use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
 
-/// Public HTTPS `.torrent` metadata caches raced in parallel (with cryptographic `info_hash` verification!)
-/// so magnet links resolve instantaneously in < 1s over the user's system proxy instead of waiting on DHT!
+/// Public HTTPS `.torrent` metadata caches (fallback helper when cloud `/torrent-meta` is disabled).
 const ONLINE_TORRENT_CACHE_URLS: &[&str] = &[
     "https://itorrents.org/torrent/{HASH_UPPER}.torrent",
     "https://torrage.info/torrent.php?h={HASH_UPPER}",
     "https://btcache.me/torrent/{HASH_UPPER}",
 ];
 
-/// Decodes an RFC-4648 Base32-encoded 20-byte BitTorrent v1 InfoHash (32 chars) into 40-char lowercase hex.
-fn decode_base32_info_hash(input: &str) -> Option<String> {
-    let clean = input.trim().to_ascii_uppercase();
-    if clean.len() != 32 {
-        return None;
-    }
-    let mut bits: u64 = 0;
-    let mut bit_count: u32 = 0;
-    let mut bytes = Vec::with_capacity(20);
-    for ch in clean.bytes() {
-        let val: u64 = match ch {
-            b'A'..=b'Z' => (ch - b'A') as u64,
-            b'2'..=b'7' => (ch - b'2' + 26) as u64,
-            _ => return None,
-        };
-        bits = (bits << 5) | val;
-        bit_count += 5;
-        while bit_count >= 8 {
-            bit_count -= 8;
-            bytes.push(((bits >> bit_count) & 0xFF) as u8);
-        }
-    }
-    if bytes.len() != 20 {
-        return None;
-    }
-    let mut hex = String::with_capacity(40);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Some(hex)
-}
-
 /// Extracts the canonical 40-char lowercase hex BitTorrent v1 InfoHash from a `magnet:?` URI
 /// (supporting both 40-char hex and 32-char Base32 `xt=urn:btih:` formats).
 pub fn extract_magnet_info_hash(source: &str) -> Option<String> {
-    let trimmed = source.trim();
-    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some(trimmed.to_ascii_lowercase());
-    }
-    if !trimmed.to_ascii_lowercase().starts_with("magnet:?") {
-        return None;
-    }
-    let query = trimmed.split_once('?')?.1;
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if !k.eq_ignore_ascii_case("xt") {
-            continue;
-        }
-        let decoded = percent_decode_str(v).decode_utf8_lossy();
-        let low = decoded.trim().to_ascii_lowercase();
-        if let Some(hash_raw) = low.strip_prefix("urn:btih:") {
-            let hash = hash_raw.trim();
-            if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(hash.to_string());
-            }
-            if hash.len() == 32 {
-                if let Some(hex) = decode_base32_info_hash(hash) {
-                    return Some(hex);
-                }
-            }
-        }
-    }
-    None
+    extract_and_normalize_info_hash(source)
 }
 
-/// Extracts any embedded `tr=` tracker URLs from a magnet URI.
+/// Extracts, filters (`udp://`, `http://`, `https://`), and deduplicates `tr=` trackers from a magnet URI.
 pub fn extract_magnet_trackers(source: &str) -> Vec<String> {
-    let trimmed = source.trim();
-    let Some((_, query)) = trimmed.split_once('?') else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if !k.eq_ignore_ascii_case("tr") {
-            continue;
-        }
-        let decoded = percent_decode_str(v).decode_utf8_lossy().trim().to_string();
-        if let Ok(u) = Url::parse(&decoded) {
-            if matches!(u.scheme(), "udp" | "http" | "https" | "ws" | "wss") {
-                out.push(decoded);
-            }
-        }
-    }
-    out
+    crate::torrent_meta::extract_magnet_trackers(source)
 }
 
 fn extract_info_hash_from_error_msg(err: &str) -> Option<String> {
@@ -141,6 +63,8 @@ pub struct Aria2BtEngine {
     /// Latest curated + auto-synced public trackers merged into every newly added magnet/torrent
     trackers: Arc<RwLock<Vec<String>>>,
     dht_enabled: bool,
+    bt_listen_port: u16,
+    upnp: UpnpPortMapper,
     live_peer_sum: AtomicU32,
     tracker_count: Arc<AtomicU32>,
     shutdown_flag: AtomicBool,
@@ -214,15 +138,25 @@ impl Aria2BtEngine {
         let default_dir = PathBuf::from(&settings.download_dir);
         tokio::fs::create_dir_all(&default_dir).await.ok();
 
-        let dht_file = data_dir.join("aria2_dht.dat");
-        let dht6_file = data_dir.join("aria2_dht6.dat");
+        let bt_port = pick_fixed_bt_port();
+        let dht_file = data_dir.join("dht.dat");
+        let dht6_file = data_dir.join("dht6.dat");
+        let legacy_dht_file = data_dir.join("aria2_dht.dat");
+        let legacy_dht6_file = data_dir.join("aria2_dht6.dat");
+        if !dht_file.exists() && legacy_dht_file.exists() {
+            let _ = tokio::fs::copy(&legacy_dht_file, &dht_file).await;
+        }
+        if !dht6_file.exists() && legacy_dht6_file.exists() {
+            let _ = tokio::fs::copy(&legacy_dht6_file, &dht6_file).await;
+        }
+
         let session_file = data_dir.join("aria2.session");
         let cache_file = data_dir.join("auto_trackers.txt");
 
         let trackers = if settings.auto_sync_trackers {
             load_initial_trackers(&cache_file).await
         } else {
-            Vec::new()
+            merge_and_dedup_trackers(&[], &[], true, MAX_MERGED_TRACKERS)
         };
         let initial_tracker_count = trackers.len() as u32;
 
@@ -255,8 +189,8 @@ impl Aria2BtEngine {
             .arg("--bt-max-open-files=256")
             .arg("--bt-tracker-connect-timeout=10")
             .arg("--bt-tracker-timeout=10")
-            .arg("--listen-port=51413-52413")
-            .arg("--dht-listen-port=51413-52413")
+            .arg(format!("--listen-port={bt_port}"))
+            .arg(format!("--dht-listen-port={bt_port}"))
             .arg("--peer-agent=qBittorrent/4.6.7")
             .arg("--peer-id-prefix=-qB4670-")
             .arg(format!(
@@ -276,12 +210,11 @@ impl Aria2BtEngine {
         }
 
         if settings.enable_dht {
-            // `router.bittorrent.com:6881` is far more reliable for IPv4 DHT cold-start than transmissionbt alone.
             cmd.arg("--enable-dht=true")
                 .arg("--enable-dht6=true")
                 .arg(format!("--dht-file-path={}", dht_file.display()))
                 .arg(format!("--dht-file-path6={}", dht6_file.display()))
-                .arg("--dht-entry-point=router.bittorrent.com:6881")
+                .arg("--dht-entry-point=dht.transmissionbt.com:6881")
                 .arg("--dht-entry-point6=dht.transmissionbt.com:6881");
         } else {
             cmd.arg("--enable-dht=false").arg("--enable-dht6=false");
@@ -330,6 +263,12 @@ impl Aria2BtEngine {
             .no_proxy()
             .build()?;
 
+        let upnp = if settings.enable_upnp {
+            UpnpPortMapper::spawn(bt_port)
+        } else {
+            UpnpPortMapper::disabled(bt_port)
+        };
+
         let tracker_count = Arc::new(AtomicU32::new(initial_tracker_count));
         let trackers_store = Arc::new(RwLock::new(trackers));
         let engine = Self {
@@ -340,6 +279,8 @@ impl Aria2BtEngine {
             handles: RwLock::new(HashMap::new()),
             trackers: trackers_store.clone(),
             dht_enabled: settings.enable_dht,
+            bt_listen_port: bt_port,
+            upnp,
             live_peer_sum: AtomicU32::new(0),
             tracker_count: tracker_count.clone(),
             shutdown_flag: AtomicBool::new(false),
@@ -361,8 +302,10 @@ impl Aria2BtEngine {
 
         info!(
             bin = %bin_path.display(),
-            port = port,
+            rpc_port = port,
+            bt_port = bt_port,
             dht = settings.enable_dht,
+            upnp = settings.enable_upnp,
             trackers = initial_tracker_count,
             "aria2c BitTorrent sidecar started"
         );
@@ -572,25 +515,18 @@ impl Aria2BtEngine {
     }
 
     async fn build_merged_tracker_csv(&self, extra_trackers: &[String]) -> Option<String> {
-        let mut seen = HashSet::new();
-        let mut merged = Vec::new();
-        for t in extra_trackers {
-            if seen.insert(t.clone()) {
-                merged.push(t.clone());
-            }
-        }
         let global = self.trackers.read().await;
-        for t in global.iter() {
-            if seen.insert(t.clone()) {
-                merged.push(t.clone());
-            }
-        }
-        if merged.is_empty() {
-            None
-        } else {
-            merged.truncate(80);
-            Some(merged.join(","))
-        }
+        format_aria2_tracker_csv(extra_trackers, &global, true)
+    }
+
+    pub async fn current_merged_trackers(&self, extra_trackers: &[String]) -> Vec<String> {
+        let global = self.trackers.read().await;
+        merge_and_dedup_trackers(extra_trackers, &global, true, MAX_MERGED_TRACKERS)
+    }
+
+    pub fn upnp_status(&self) -> (bool, String, u16) {
+        let snap = self.upnp.snapshot();
+        (snap.mapped, snap.status, self.bt_listen_port)
     }
 
     pub async fn apply_limits(&self, download_bps: u64, upload_bps: u64) {
@@ -1032,6 +968,7 @@ impl Aria2BtEngine {
         if self.shutdown_flag.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.upnp.stop().await;
         let _ = self.rpc_call("aria2.saveSession", vec![]).await;
         let _ = self.rpc_call("aria2.forceShutdown", vec![]).await;
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1159,6 +1096,21 @@ fn parse_aria2_status(val: &Value) -> BtTaskSnapshot {
 fn pick_free_local_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
+}
+
+/// Picks a deterministic fixed BT listening port (preferring 51413, probing 51413..=51513)
+/// that is simultaneously free on TCP and UDP so aria2c and UPnP map the exact same port.
+fn pick_fixed_bt_port() -> u16 {
+    for port in 51413u16..=51513u16 {
+        if let Ok(tcp) = TcpListener::bind(("0.0.0.0", port)) {
+            if let Ok(udp) = UdpSocket::bind(("0.0.0.0", port)) {
+                drop(udp);
+                drop(tcp);
+                return port;
+            }
+        }
+    }
+    51413
 }
 
 /// Races public HTTPS `.torrent` metadata caches in parallel (2.5s budget, automatically inheriting
@@ -1301,6 +1253,7 @@ pub struct BtBackend {
     settings: RwLock<EngineSettings>,
     expected_aria2: AtomicBool,
     dht_enabled: AtomicBool,
+    upnp_enabled: AtomicBool,
     inner: std::sync::RwLock<Option<Arc<BtBackendInner>>>,
     init_lock: Mutex<()>,
 }
@@ -1320,6 +1273,7 @@ impl BtBackend {
             settings: RwLock::new(settings.clone()),
             expected_aria2: AtomicBool::new(expected_aria2),
             dht_enabled: AtomicBool::new(settings.enable_dht),
+            upnp_enabled: AtomicBool::new(settings.enable_upnp),
             inner: std::sync::RwLock::new(None),
             init_lock: Mutex::new(()),
         }
@@ -1348,6 +1302,7 @@ impl BtBackend {
 
     pub async fn update_cached_settings(&self, next: &EngineSettings) {
         self.dht_enabled.store(next.enable_dht, Ordering::Relaxed);
+        self.upnp_enabled.store(next.enable_upnp, Ordering::Relaxed);
         if !self.is_started() {
             let expected_aria2 =
                 next.use_aria2_bt && find_aria2c_binary(self.bundled_aria2_hint.as_deref()).is_some();
@@ -1467,12 +1422,84 @@ impl BtBackend {
         }
     }
 
+    pub fn upnp_status(&self) -> (bool, String, u16) {
+        if let Some(inner) = self.current_inner() {
+            match inner.as_ref() {
+                BtBackendInner::Aria2 { aria2, .. } => aria2.upnp_status(),
+                BtBackendInner::Rqbit(_) => {
+                    if self.upnp_enabled.load(Ordering::Relaxed) {
+                        (false, "由内置 librqbit 自动托管".to_string(), 0)
+                    } else {
+                        (false, "已关闭".to_string(), 0)
+                    }
+                }
+            }
+        } else if self.upnp_enabled.load(Ordering::Relaxed) {
+            (false, "待机（启动 BT 任务时自动映射）".to_string(), 0)
+        } else {
+            (false, "已关闭".to_string(), 0)
+        }
+    }
+
+    pub async fn current_merged_trackers(&self, extra_trackers: &[String]) -> Vec<String> {
+        if let Some(inner) = self.current_inner() {
+            if let BtBackendInner::Aria2 { aria2, .. } = inner.as_ref() {
+                return aria2.current_merged_trackers(extra_trackers).await;
+            }
+        }
+        let cache_file = self.data_dir.join("auto_trackers.txt");
+        let cached = load_initial_trackers(&cache_file).await;
+        merge_and_dedup_trackers(extra_trackers, &cached, true, MAX_MERGED_TRACKERS)
+    }
+
     pub async fn preview_torrent_bytes(
         &self,
         bytes: Vec<u8>,
         fallback_name: &str,
     ) -> Result<crate::model::TorrentPreviewResponse> {
         crate::bt_engine::parse_torrent_preview_bytes(&bytes, fallback_name)
+    }
+
+    /// Submits a magnet or HTTP `.torrent` URL directly to the local BT engine
+    /// (with merged/deduped <= 32 public trackers) without invoking external public metadata caches.
+    pub async fn add_magnet_direct(
+        &self,
+        task_id: &str,
+        source: &str,
+        save_dir: &str,
+        paused: bool,
+    ) -> Result<BtTaskSnapshot> {
+        let inner = self.ensure_started().await?;
+        match inner.as_ref() {
+            BtBackendInner::Aria2 {
+                aria2,
+                custom_proxy,
+            } => {
+                if let Some((torrent_bytes, ih)) =
+                    fetch_direct_torrent_url(source, custom_proxy.as_deref()).await
+                {
+                    match aria2
+                        .add_torrent_bytes(
+                            task_id,
+                            torrent_bytes,
+                            save_dir,
+                            paused,
+                            None,
+                            Some(&ih),
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(snap) => return Ok(snap),
+                        Err(e) => {
+                            warn!(task_id, err = %e, "addTorrent from direct .torrent URL failed; falling back to addUri");
+                        }
+                    }
+                }
+                aria2.add_magnet_or_url(task_id, source, save_dir, paused).await
+            }
+            BtBackendInner::Rqbit(r) => r.add_magnet_or_url(task_id, source, save_dir, paused).await,
+        }
     }
 
     pub async fn add_magnet_or_url(
@@ -1556,12 +1583,31 @@ impl BtBackend {
         paused: bool,
         only_files: Option<Vec<usize>>,
     ) -> Result<BtTaskSnapshot> {
+        self.add_torrent_bytes_with_trackers(task_id, bytes, save_dir, paused, only_files, None, &[])
+            .await
+    }
+
+    pub async fn add_torrent_bytes_with_trackers(
+        &self,
+        task_id: &str,
+        bytes: Vec<u8>,
+        save_dir: &str,
+        paused: bool,
+        only_files: Option<Vec<usize>>,
+        known_info_hash: Option<&str>,
+        extra_trackers: &[String],
+    ) -> Result<BtTaskSnapshot> {
         let inner = self.ensure_started().await?;
         match inner.as_ref() {
             BtBackendInner::Aria2 { aria2, .. } => {
-                let known_ih = crate::bt_engine::parse_torrent_preview_bytes(&bytes, "upload.torrent")
-                    .ok()
-                    .map(|m| m.info_hash);
+                let parsed_ih = if known_info_hash.is_none() {
+                    crate::bt_engine::parse_torrent_preview_bytes(&bytes, "upload.torrent")
+                        .ok()
+                        .map(|m| m.info_hash.to_ascii_lowercase())
+                } else {
+                    None
+                };
+                let effective_ih = known_info_hash.or(parsed_ih.as_deref());
                 aria2
                     .add_torrent_bytes(
                         task_id,
@@ -1569,8 +1615,8 @@ impl BtBackend {
                         save_dir,
                         paused,
                         only_files,
-                        known_ih.as_deref(),
-                        &[],
+                        effective_ih,
+                        extra_trackers,
                     )
                     .await
             }

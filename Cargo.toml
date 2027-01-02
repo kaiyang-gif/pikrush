@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 license = "MIT"
 
@@ -32,6 +32,7 @@ percent-encoding = "2.3"
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tower-http = { version = "0.6", features = ["fs", "cors"] }
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
 
 [profile.release]
 opt-level = 3

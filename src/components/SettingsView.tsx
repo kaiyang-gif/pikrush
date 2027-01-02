@@ -17,6 +17,7 @@ import {
 import { api, formatBytes, formatSpeed, isTauriRuntime } from "../api";
 import type {
   EngineSettings,
+  GlobalStats,
   PanTestConnectionResponse,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -24,6 +25,7 @@ import type {
 
 interface SettingsViewProps {
   settings: EngineSettings | null;
+  stats?: GlobalStats | null;
   onSaved: (next: EngineSettings) => void;
   onError: (msg: string) => void;
   updateInfo: UpdateCheckResult | null;
@@ -35,6 +37,7 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  stats,
   onSaved,
   onError,
   updateInfo,
@@ -361,8 +364,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="setting-row">
             <div className="setting-desc">
+              <strong>云端仅拉取种子元数据（省流量加速解析）</strong>
+              <span>
+                提交磁力链时优先借道云端秒拉几十 KB 的 .torrent 种子目录，正文数据 100% 走本地宽带；未命中或超时自动静默切回本地 DHT 解析
+              </span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={form.cloud_torrent_meta ?? true}
+                onChange={(e) =>
+                  setForm({ ...form, cloud_torrent_meta: e.target.checked })
+                }
+              />
+              <span className="switch-slider" />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-desc">
               <strong>启用 Mainline DHT 自动去中心化寻源</strong>
-              <span>无需手动配置 Tracker，自动通过全球 DHT 网络发现磁力/种子节点（重启后生效）</span>
+              <span>无需手动配置 Tracker，自动通过全球 DHT 网络与本地持久化路由表发现磁力/种子节点（重启后生效）</span>
             </div>
             <label className="switch">
               <input
@@ -377,7 +399,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="setting-row">
             <div className="setting-desc">
               <strong>启用 UPnP 端口自动映射</strong>
-              <span>自动穿透路由器 NAT，提升 BT 节点连通率与拉取速度</span>
+              <span>
+                自动为本地 BT 监听端口申请路由器 TCP/UDP 映射；若路由器不支持或处于运营商大内网则静默降级，不阻塞下载
+                {stats?.upnp_status ? (
+                  <>
+                    {" · "}
+                    <span
+                      style={{
+                        color: stats.upnp_mapped ? "var(--success)" : "var(--text-secondary)",
+                        fontWeight: 600,
+                      }}
+                    >
+                      当前状态：{stats.upnp_status}
+                    </span>
+                  </>
+                ) : null}
+              </span>
             </div>
             <label className="switch">
               <input
@@ -848,7 +885,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <section className="settings-card">
           <h3>
             <Sparkles size={17} color="var(--accent)" />
-            <span>在线热更新与版本管理（当前 v1.0.4）</span>
+            <span>在线热更新与版本管理（当前 v1.0.5）</span>
           </h3>
 
           <div className="setting-row">

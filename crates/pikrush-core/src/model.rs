@@ -217,6 +217,9 @@ pub struct EngineSettings {
     /// Force BitTorrent protocol encryption (MSE/PE) to bypass ISP DPI throttling.
     #[serde(default = "default_true")]
     pub bt_force_encryption: bool,
+    /// Fetch only tens of KB of `.torrent` metadata via cloud `/torrent-meta` while keeping 100% of download traffic local.
+    #[serde(default = "default_true")]
+    pub cloud_torrent_meta: bool,
     /// Optional Cloudflare Worker base URL for free overseas HTTP direct-link acceleration.
     #[serde(default)]
     pub cf_worker_url: String,
@@ -327,6 +330,7 @@ impl Default for EngineSettings {
             bt_proxy_url: String::new(),
             use_aria2_bt: true,
             bt_force_encryption: true,
+            cloud_torrent_meta: true,
             cf_worker_url: String::new(),
             cf_worker_token: String::new(),
             cf_worker_mode: default_cf_mode(),
@@ -644,6 +648,15 @@ pub struct GlobalStats {
     /// Available free space on `cache_dir` drive (bytes; 0 if using default download_dir).
     #[serde(default)]
     pub cache_disk_free_bytes: u64,
+    /// Human-readable UPnP port mapping status for local aria2 BT engine.
+    #[serde(default)]
+    pub upnp_status: String,
+    /// Whether UPnP TCP/UDP port mapping is currently active.
+    #[serde(default)]
+    pub upnp_mapped: bool,
+    /// Active fixed local BT listening port (0 when BT engine is standby).
+    #[serde(default)]
+    pub bt_listen_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
