@@ -5,12 +5,12 @@ import {
   ArrowUp,
   CheckCircle2,
   Cloud,
-  Compass,
   Download,
   HardDrive,
   Layers,
   PauseCircle,
   Plus,
+  Search,
   Settings,
 } from "lucide-react";
 import { formatBytes, formatSpeed } from "../api";
@@ -142,10 +142,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           onClick={() => onSelectNav("search")}
         >
           <span className="nav-item-left">
-            <Compass size={16} />
-            <span>磁力搜索</span>
+            <Search size={16} />
+            <span>网盘搜索</span>
           </span>
-          <span className="nav-badge nav-badge-gold">活种</span>
+          <span className="nav-badge nav-badge-gold">聚合</span>
         </button>
 
         <button

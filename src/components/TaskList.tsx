@@ -375,7 +375,7 @@ export const TaskList: React.FC<TaskListProps> = ({
           <p>
             粘贴或直接拖入 HTTP/HTTPS 直链、YouTube 合集、Magnet 磁力链或{" "}
             <span className="mono">.torrent</span> 种子即可满速下载，内置加密{" "}
-            <span className="mono">aria2</span>、实时活种搜索、WebDAV 网盘挂载与链接过期续传。
+            <span className="mono">aria2</span>、网盘资源搜索、WebDAV 网盘挂载与链接过期续传。
           </p>
           <div className="empty-protocols">
             <span className="protocol-chip">单句柄双缓冲异步写盘</span>

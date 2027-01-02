@@ -10,14 +10,15 @@ import type {
   EngineSnapshot,
   ExtractArchiveResult,
   FileChecksumResult,
-  MagnetHealthItem,
   OpenTorrentFilePayload,
+  PanSearchRequest,
+  PanSearchResponse,
+  PanTestConnectionRequest,
+  PanTestConnectionResponse,
   PlaylistInspectResponse,
   TaskCompletedEvent,
   TorrentPreviewRequest,
   TorrentPreviewResponse,
-  TorrentSearchRequest,
-  TorrentSearchResponse,
   UpdateCheckResult,
   UpdateProgressEvent,
   WebDavListResponse,
@@ -188,25 +189,25 @@ export const api = {
     });
   },
 
-  async searchTorrents(request: TorrentSearchRequest): Promise<TorrentSearchResponse> {
+  async searchResources(request: PanSearchRequest): Promise<PanSearchResponse> {
     if (isTauriRuntime()) {
-      return tauriInvoke<TorrentSearchResponse>("search_torrents", { request });
+      return tauriInvoke<PanSearchResponse>("search_resources", { request });
     }
-    return httpJson<TorrentSearchResponse>("/api/search/torrents", {
+    return httpJson<PanSearchResponse>("/api/search", {
       method: "POST",
       body: JSON.stringify(request),
     });
   },
 
-  async checkMagnetsHealth(sources: string): Promise<MagnetHealthItem[]> {
+  async testSearchGateway(
+    request: PanTestConnectionRequest
+  ): Promise<PanTestConnectionResponse> {
     if (isTauriRuntime()) {
-      return tauriInvoke<MagnetHealthItem[]>("check_magnets_health", {
-        request: { sources },
-      });
+      return tauriInvoke<PanTestConnectionResponse>("test_search_gateway", { request });
     }
-    return httpJson<MagnetHealthItem[]>("/api/search/check-magnets", {
+    return httpJson<PanTestConnectionResponse>("/api/search/test", {
       method: "POST",
-      body: JSON.stringify({ sources }),
+      body: JSON.stringify(request),
     });
   },
 
@@ -339,6 +340,14 @@ export const api = {
       filters: [{ name: "Netscape Cookies", extensions: ["txt"] }],
     });
     return typeof selected === "string" ? selected : null;
+  },
+
+  async openUrl(url: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("open_url", { url });
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
   },
 
   async openPath(path: string): Promise<void> {

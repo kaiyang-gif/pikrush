@@ -5,8 +5,8 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use pikrush_core::{
-    AddTaskRequest, AddTorrentBytesRequest, CheckMagnetsHealthRequest, DownloadManager,
-    EngineSettings, RefreshTaskSourceRequest, TorrentPreviewRequest, TorrentSearchRequest,
+    AddTaskRequest, AddTorrentBytesRequest, DownloadManager, EngineSettings, PanSearchRequest,
+    PanTestConnectionRequest, RefreshTaskSourceRequest, TorrentPreviewRequest,
     WebDavDownloadRequest, WebDavListRequest, WebDavProfile,
 };
 use serde::Deserialize;
@@ -95,8 +95,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/tasks/{id}/extract", post(api_extract_archive))
         .route("/tasks/{id}/files", put(api_update_torrent_files))
         .route("/tasks/{id}", delete(api_delete_task))
-        .route("/search/torrents", post(api_search_torrents))
-        .route("/search/check-magnets", post(api_check_magnets))
+        .route("/search", post(api_search_resources))
+        .route("/search/test", post(api_test_search_gateway))
         .route("/webdav/list", post(api_webdav_list))
         .route("/webdav/test", post(api_webdav_test))
         .route("/webdav/download", post(api_webdav_download))
@@ -264,11 +264,11 @@ async fn api_update_settings(
     }
 }
 
-async fn api_search_torrents(
+async fn api_search_resources(
     State(mgr): State<Arc<DownloadManager>>,
-    Json(req): Json<TorrentSearchRequest>,
+    Json(req): Json<PanSearchRequest>,
 ) -> impl IntoResponse {
-    match mgr.search_torrents(req).await {
+    match mgr.search_resources(req).await {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -278,12 +278,12 @@ async fn api_search_torrents(
     }
 }
 
-async fn api_check_magnets(
+async fn api_test_search_gateway(
     State(mgr): State<Arc<DownloadManager>>,
-    Json(req): Json<CheckMagnetsHealthRequest>,
+    Json(req): Json<PanTestConnectionRequest>,
 ) -> impl IntoResponse {
-    match mgr.check_magnets_health(&req.sources).await {
-        Ok(items) => (StatusCode::OK, Json(serde_json::json!(items))).into_response(),
+    match mgr.test_search_gateway(req).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),

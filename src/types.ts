@@ -168,7 +168,9 @@ export interface EngineSettings {
   update_repo: string;
   youtube_cookies_path: string;
   youtube_cookies_browser: "auto" | "none" | "firefox" | "edge" | "chrome";
-  search_sources?: TorrentSearchSource[];
+  search_api_url?: string;
+  search_app_key?: string;
+  search_timeout_secs?: number;
   auto_categorize?: boolean;
   disk_space_check?: boolean;
   auto_extract_zip?: boolean;
@@ -183,70 +185,44 @@ export interface EngineSettings {
   webdav_profiles?: WebDavProfile[];
 }
 
-export type SearchSourceKind = "archive_org" | "torznab" | "rss" | "json";
-
-export interface TorrentSearchSource {
-  id: string;
-  name: string;
-  kind: SearchSourceKind;
-  url_template: string;
-  api_key: string;
-  enabled: boolean;
-  builtin: boolean;
+export interface PanSearchRequest {
+  kw: string;
 }
 
-export interface TorrentSearchRequest {
-  query: string;
-  filter_dead?: boolean;
-  verify_live_trackers?: boolean;
-  min_seeders?: number;
-  sort_by?: "seeders" | "size" | "date";
-  source_ids?: string[];
+export interface PanSearchItem {
+  cloud_type: string;
+  url: string;
+  password: string;
+  note: string;
+  datetime: string;
+  source: string;
+  images: string[];
+  is_direct_download: boolean;
 }
 
-export interface TorrentSearchResult {
-  title: string;
-  info_hash: string;
-  magnet: string;
-  torrent_url?: string | null;
-  size_bytes: number;
-  seeders: number;
-  leechers: number;
-  completed: number;
-  swarm_verified: boolean;
-  health: "hot" | "alive" | "dead" | "unknown";
-  source_name: string;
-  category: string;
-  published_at?: string | null;
-}
-
-export interface SearchSourceStat {
-  source_id: string;
-  source_name: string;
+export interface PanCloudGroup {
+  cloud_type: string;
   count: number;
-  elapsed_ms: number;
-  error?: string | null;
 }
 
-export interface TorrentSearchResponse {
-  query: string;
-  results: TorrentSearchResult[];
-  total_found: number;
-  filtered_dead_count: number;
-  verified_swarm_count: number;
+export interface PanSearchResponse {
+  kw: string;
+  total: number;
+  items: PanSearchItem[];
+  groups: PanCloudGroup[];
   elapsed_ms: number;
-  source_stats: SearchSourceStat[];
 }
 
-export interface MagnetHealthItem {
-  title: string;
-  info_hash: string;
-  magnet: string;
-  seeders: number;
-  leechers: number;
-  completed: number;
-  verified: boolean;
-  health: "hot" | "alive" | "dead" | "unknown";
+export interface PanTestConnectionRequest {
+  api_url: string;
+  app_key: string;
+  timeout_secs: number;
+}
+
+export interface PanTestConnectionResponse {
+  ok: boolean;
+  message: string;
+  elapsed_ms: number;
 }
 
 export type DuplicatePolicy = "overwrite" | "skip" | "rename" | "resume_existing";

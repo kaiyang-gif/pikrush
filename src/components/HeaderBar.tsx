@@ -40,7 +40,7 @@ const TITLES: Record<NavFilter, string> = {
   paused: "已暂停任务",
   completed: "已完成文件",
   error: "异常任务",
-  search: "种子资源搜索与活种检测",
+  search: "网盘聚合搜索",
   webdav: "WebDAV / NAS 个人云盘",
   settings: "引擎与网络设置",
 };

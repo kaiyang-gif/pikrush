@@ -5,24 +5,22 @@ pub mod http_engine;
 pub mod manager;
 pub mod model;
 pub mod ratelimit;
+pub mod search_gateway;
 pub mod storage;
 pub mod sys_utils;
-pub mod torrent_search;
-pub mod tracker_scrape;
 pub mod updater;
 pub mod webdav;
 pub mod ytdlp_engine;
 
 pub use manager::{classify_source, extract_clipboard_download_links, DownloadManager};
 pub use model::{
-    AddTaskRequest, AddTorrentBytesRequest, CheckMagnetsHealthRequest, DownloadTask,
-    DuplicatePolicy, DuplicateTaskMatch, EngineSettings, EngineSnapshot, ExtractArchiveResult,
-    FileChecksumResult, GlobalStats, MagnetHealthItem, PlaylistEntry, PlaylistInspectResponse,
-    RefreshTaskSourceRequest, SearchSourceKind, SearchSourceStat, SegmentState, TaskKind,
-    TaskStatus, TorrentFileInfo, TorrentPreviewRequest, TorrentPreviewResponse,
-    TorrentSearchRequest, TorrentSearchResponse, TorrentSearchResult, TorrentSearchSource,
-    UpdateCheckResult, UpdateProgressEvent, UpdateTorrentFilesRequest, WebDavDownloadRequest,
-    WebDavEntry, WebDavListRequest, WebDavListResponse, WebDavProfile,
+    AddTaskRequest, AddTorrentBytesRequest, DownloadTask, DuplicatePolicy, DuplicateTaskMatch,
+    EngineSettings, EngineSnapshot, ExtractArchiveResult, FileChecksumResult, GlobalStats,
+    PanCloudGroup, PanSearchItem, PanSearchRequest, PanSearchResponse, PanTestConnectionRequest,
+    PanTestConnectionResponse, PlaylistEntry, PlaylistInspectResponse, RefreshTaskSourceRequest,
+    SegmentState, TaskKind, TaskStatus, TorrentFileInfo, TorrentPreviewRequest,
+    TorrentPreviewResponse, UpdateCheckResult, UpdateProgressEvent, UpdateTorrentFilesRequest,
+    WebDavDownloadRequest, WebDavEntry, WebDavListRequest, WebDavListResponse, WebDavProfile,
 };
 
 #[cfg(test)]
@@ -2677,442 +2675,301 @@ sys.exit(2)
     }
 
     #[tokio::test]
-    async fn test_torrent_search_bep15_udp_bep48_http_scrape_and_dead_filter() {
-        use crate::model::{SearchSourceKind, TorrentSearchRequest, TorrentSearchSource};
-        use crate::torrent_search::{check_magnets_health, search_torrents};
-        use tokio::net::UdpSocket;
+    async fn test_search_gateway_x_app_key_gzip_dynamic_types_errors_and_direct_guard() {
+        use axum::routing::post;
+        use axum::Json;
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU16, Ordering};
 
-        let hash_hot_hex = "1111111111111111111111111111111111111111";
-        let hash_alive_hex = "2222222222222222222222222222222222222222";
-        let hash_dead_hex = "deaddeaddeaddeaddeaddeaddeaddeaddeaddead";
-
-        let hash_hot_bytes = [0x11u8; 20];
-        let hash_alive_bytes = [0x22u8; 20];
-        let hash_dead_bytes = [0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad, 0xde, 0xad];
-
-        // 1. Real local BEP-15 UDP Tracker (reports HASH_HOT = 85 seeders, HASH_DEAD = 0 seeders)
-        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let udp_addr = udp_sock.local_addr().unwrap();
-        let udp_srv = tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
-                if n < 16 {
-                    continue;
-                }
-                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
-                let tx = u32::from_be_bytes(buf[12..16].try_into().unwrap());
-                if action == 0 {
-                    let mut resp = [0u8; 16];
-                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
-                    resp[4..8].copy_from_slice(&tx.to_be_bytes());
-                    resp[8..16].copy_from_slice(&0x1234_5678_9abc_def0u64.to_be_bytes());
-                    let _ = udp_sock.send_to(&resp, peer).await;
-                } else if action == 2 {
-                    let count = (n - 16) / 20;
-                    let mut resp = Vec::with_capacity(8 + count * 12);
-                    resp.extend_from_slice(&2u32.to_be_bytes());
-                    resp.extend_from_slice(&tx.to_be_bytes());
-                    for i in 0..count {
-                        let h = &buf[16 + i * 20..16 + (i + 1) * 20];
-                        let (seeds, completed, leech) = if h == hash_hot_bytes {
-                            (85u32, 900u32, 14u32)
-                        } else {
-                            (0u32, 0u32, 0u32)
-                        };
-                        resp.extend_from_slice(&seeds.to_be_bytes());
-                        resp.extend_from_slice(&completed.to_be_bytes());
-                        resp.extend_from_slice(&leech.to_be_bytes());
-                    }
-                    let _ = udp_sock.send_to(&resp, peer).await;
-                }
-            }
-        });
-
-        // 2. Real local BEP-48 HTTP `/scrape` + Torznab XML + Generic JSON + Archive.org JSON server
-        let app = Router::new()
-            .route(
-                "/scrape",
-                get(move || async move {
-                    // Build valid bencode: d5:filesd20:<alive>d8:completei12e10:downloadedi45e10:incompletei3ee20:<dead>d8:completei0e10:downloadedi2e10:incompletei0eeee
-                    let mut b = Vec::new();
-                    b.extend_from_slice(b"d5:filesd");
-                    b.extend_from_slice(b"20:");
-                    b.extend_from_slice(&hash_alive_bytes);
-                    b.extend_from_slice(b"d8:completei12e10:downloadedi45e10:incompletei3ee");
-                    b.extend_from_slice(b"20:");
-                    b.extend_from_slice(&hash_dead_bytes);
-                    b.extend_from_slice(b"d8:completei0e10:downloadedi2e10:incompletei0ee");
-                    b.extend_from_slice(b"ee");
-                    (StatusCode::OK, Body::from(b))
-                }),
-            )
-            .route(
-                "/torznab",
-                get(move || async move {
-                    format!(
-                        r#"<?xml version="1.0" encoding="UTF-8"?>
-                        <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
-                          <channel>
-                            <item>
-                              <title>Ubuntu 24.04.2 LTS Desktop amd64</title>
-                              <pubDate>2026-12-20</pubDate>
-                              <size>6291456000</size>
-                              <torznab:attr name="infohash" value="{hash_hot_hex}"/>
-                              <torznab:attr name="seeders" value="5"/>
-                              <torznab:attr name="peers" value="7"/>
-                            </item>
-                            <item>
-                              <title>Stale Dead Archive ISO</title>
-                              <pubDate>2020-01-01</pubDate>
-                              <size>104857600</size>
-                              <torznab:attr name="infohash" value="{hash_dead_hex}"/>
-                              <torznab:attr name="seeders" value="3"/>
-                            </item>
-                          </channel>
-                        </rss>"#
-                    )
-                }),
-            )
-            .route(
-                "/json",
-                get(move || async move {
-                    serde_json::json!({
-                        "results": [
-                            {
-                                "title": "Ubuntu 24.04.2 LTS Desktop amd64 (Official Mirror)",
-                                "info_hash": hash_hot_hex,
-                                "size": "6.0 GB",
-                                "seeders": 10
-                            },
-                            {
-                                "title": "Blender Open Movie 4K Pack",
-                                "info_hash": hash_alive_hex,
-                                "size": "2.5 GB",
-                                "seeders": 2
-                            }
-                        ]
-                    })
-                    .to_string()
-                }),
-            )
-            .route(
-                "/archive",
-                get(|| async {
-                    serde_json::json!({
-                        "response": {
-                            "docs": [
-                                {
-                                    "identifier": "blender-open-movie-demo",
-                                    "title": "Big Buck Bunny 4K Open Movie",
-                                    "item_size": 734003200u64,
-                                    "downloads": 50000,
-                                    "publicdate": "2025-05-01T00:00:00Z",
-                                    "mediatype": "movies"
-                                }
-                            ]
-                        }
-                    })
-                    .to_string()
-                }),
-            );
-
-        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http_addr = http_listener.local_addr().unwrap();
-        let http_srv = tokio::spawn(async move {
-            axum::serve(http_listener, app).await.unwrap();
-        });
-
-        let sources = vec![
-            TorrentSearchSource {
-                id: "mock-torznab".into(),
-                name: "Mock Torznab".into(),
-                kind: SearchSourceKind::Torznab,
-                url_template: format!("http://{http_addr}/torznab?q={{query}}"),
-                api_key: "secret".into(),
-                enabled: true,
-                builtin: false,
-            },
-            TorrentSearchSource {
-                id: "mock-json".into(),
-                name: "Mock JSON".into(),
-                kind: SearchSourceKind::Json,
-                url_template: format!("http://{http_addr}/json?q={{query}}"),
-                api_key: String::new(),
-                enabled: true,
-                builtin: false,
-            },
-            TorrentSearchSource {
-                id: "mock-archive".into(),
-                name: "Mock Archive".into(),
-                kind: SearchSourceKind::ArchiveOrg,
-                url_template: format!("http://{http_addr}/archive?q={{query}}"),
-                api_key: String::new(),
-                enabled: true,
-                builtin: true,
-            },
-        ];
-
-        let trackers = vec![
-            format!("udp://{udp_addr}/announce"),
-            format!("http://{http_addr}/announce"),
-        ];
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-
-        let res = search_torrents(
-            &client,
-            &sources,
-            &TorrentSearchRequest {
-                query: "ubuntu".into(),
-                filter_dead: true,
-                verify_live_trackers: true,
-                min_seeders: 1,
-                sort_by: "seeders".into(),
-                source_ids: None,
-            },
-            &trackers,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(res.total_found, 4, "4 unique items across 3 sources after deduplicating HASH_HOT");
-        assert_eq!(res.filtered_dead_count, 1, "HASH_DEAD verified 0 seeders must be auto-filtered");
-        assert_eq!(res.results.len(), 3);
-        assert!(
-            !res.results.iter().any(|r| r.info_hash == hash_dead_hex),
-            "dead torrent must NOT appear in filtered results"
+        // 1. Direct-download guard: NEVER allow cloud-drive share pages; allow magnet & explicit direct links
+        assert!(!crate::search_gateway::is_direct_downloadable_url(
+            "https://pan.quark.cn/s/abc123456789"
+        ));
+        assert!(!crate::search_gateway::is_direct_downloadable_url(
+            "https://pan.baidu.com/s/1abcdefg"
+        ));
+        assert!(!crate::search_gateway::is_direct_downloadable_url(
+            "https://www.alipan.com/s/xyz987654"
+        ));
+        assert!(!crate::search_gateway::is_direct_downloadable_url(
+            "https://115cdn.com/s/xxxx?password=jf10#"
+        ));
+        assert!(!crate::search_gateway::is_direct_downloadable_url(
+            "https://pan.xunlei.com/s/VN12345"
+        ));
+        assert!(!crate::search_gateway::is_direct_downloadable_url(
+            "https://www.123pan.com/s/demo.html"
+        ));
+        use base64::Engine as _;
+        let thunder_direct = format!(
+            "thunder://{}",
+            base64::engine::general_purpose::STANDARD.encode("AAhttps://mirror.example.org/releases/app-v1.0.zipZZ")
         );
+        let thunder_cloud = format!(
+            "thunder://{}",
+            base64::engine::general_purpose::STANDARD.encode("AAhttps://pan.quark.cn/s/abc123456789ZZ")
+        );
+        let thunder_ed2k = format!(
+            "thunder://{}",
+            base64::engine::general_purpose::STANDARD.encode("AAed2k://|file|demo.mkv|12345|abcdef|/ZZ")
+        );
+        assert!(crate::search_gateway::is_direct_downloadable_url(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo"
+        ));
+        assert!(crate::search_gateway::is_direct_downloadable_url(
+            "https://mirror.example.org/releases/app-v1.0.zip"
+        ));
+        assert!(crate::search_gateway::is_direct_downloadable_url(&thunder_direct));
+        assert!(!crate::search_gateway::is_direct_downloadable_url(&thunder_cloud));
+        assert!(!crate::search_gateway::is_direct_downloadable_url(&thunder_ed2k));
 
-        let top = &res.results[0];
-        assert_eq!(top.info_hash, hash_hot_hex);
-        assert_eq!(top.seeders, 85, "live BEP-15 UDP scrape must override stale source seeders");
-        assert_eq!(top.health, "hot");
-        assert!(top.swarm_verified);
-        assert!(top.source_name.contains("Mock Torznab") && top.source_name.contains("Mock JSON"));
-        assert!(top.magnet.contains("127.0.0.1"), "live responding tracker must be injected into magnet");
-
-        let alive = res
-            .results
-            .iter()
-            .find(|r| r.info_hash == hash_alive_hex)
-            .expect("HASH_ALIVE must be present");
-        assert_eq!(alive.seeders, 12, "live BEP-48 HTTP bencode scrape must populate seeders=12");
-        assert_eq!(alive.health, "alive");
-        assert!(alive.size_bytes > 2 * 1024 * 1024 * 1024);
-
-        // 3. Batch Magnet Health Check API
-        let batch = check_magnets_health(
-            &client,
-            &format!("magnet:?xt=urn:btih:{hash_dead_hex}&dn=DeadOne\n{hash_hot_hex}\n"),
-            &trackers,
-        )
-        .await
-        .unwrap();
-        assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].info_hash, hash_hot_hex);
-        assert_eq!(batch[0].health, "hot");
-        assert_eq!(batch[0].seeders, 85);
-        assert_eq!(batch[1].info_hash, hash_dead_hex);
-        assert_eq!(batch[1].health, "dead");
-        assert_eq!(batch[1].seeders, 0);
-        assert!(batch[1].verified);
-
-        udp_srv.abort();
-        http_srv.abort();
-    }
-
-    #[tokio::test]
-    async fn test_torrent_only_rss_enrichment_and_webseed_health() {
-        use crate::model::{SearchSourceKind, TorrentSearchRequest, TorrentSearchSource};
-        use crate::torrent_search::search_torrents;
-        use tokio::net::UdpSocket;
-
-        // Helper to build a valid minimal single-file bencoded `.torrent`
-        fn make_torrent(name: &str, length: u64, announce: &str, webseed: Option<&str>) -> Vec<u8> {
-            let piece_hash = [0xABu8; 20];
-            let mut out = Vec::new();
-            out.extend_from_slice(b"d");
-            out.extend_from_slice(format!("8:announce{}:{}", announce.len(), announce).as_bytes());
-            out.extend_from_slice(b"4:infod");
-            out.extend_from_slice(format!("6:lengthi{}e", length).as_bytes());
-            out.extend_from_slice(format!("4:name{}:{}", name.len(), name).as_bytes());
-            out.extend_from_slice(b"12:piece lengthi262144e6:pieces20:");
-            out.extend_from_slice(&piece_hash);
-            out.extend_from_slice(b"e");
-            if let Some(ws) = webseed {
-                out.extend_from_slice(format!("8:url-listl{}:{}e", ws.len(), ws).as_bytes());
+        // Helper: wrap payload in a valid RFC 8878 Zstandard frame (single raw block) to verify real reqwest zstd decoding
+        fn encode_zstd_raw_frame(input: &[u8]) -> Vec<u8> {
+            assert!(input.len() < (1 << 17), "single raw block < 128 KiB");
+            let mut out = Vec::with_capacity(9 + input.len());
+            // Zstd magic number (little-endian 0xFD2FB528)
+            out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+            // Frame_Header_Descriptor: Single_Segment_Flag=1 (0x20), FCS_Field_Size=01 (2-byte, 0x40) => 0x60
+            // Note: with FCS_Field_Size=1 (2 bytes), Frame_Content_Size = val + 256 (valid for len >= 256)
+            if input.len() >= 256 {
+                out.push(0x60);
+                let fcs = (input.len() - 256) as u16;
+                out.extend_from_slice(&fcs.to_le_bytes());
+            } else {
+                out.push(0x20);
+                out.push(input.len() as u8);
             }
-            out.extend_from_slice(b"e");
+            // Block_Header (3 bytes LE): Last_Block=1 (bit 0), Block_Type=0 Raw (bits 1..2), Block_Size=(len << 3)
+            let bh: u32 = 1 | ((input.len() as u32) << 3);
+            out.push((bh & 0xFF) as u8);
+            out.push(((bh >> 8) & 0xFF) as u8);
+            out.push(((bh >> 16) & 0xFF) as u8);
+            out.extend_from_slice(input);
             out
         }
 
-        // Start a mock BEP-15 UDP tracker that is ONLY referenced inside the `.torrent` files (NOT in caller trackers!)
-        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let udp_addr = udp_sock.local_addr().unwrap();
-        let announce_url = format!("udp://{udp_addr}/announce");
+        // 2. Mock passwordless search gateway verifying exact body {"kw": ...}, X-App-Key, gzip, zstd, and error codes
+        let forced_status = Arc::new(AtomicU16::new(200));
+        let use_zstd = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = forced_status.clone();
+        let uz = use_zstd.clone();
 
-        let t_hot = make_torrent(
-            "blender-5.2.6-windows-x64.msi",
-            365_000_000,
-            &announce_url,
-            Some("https://mirror.example.org/blender.msi"),
-        );
-        let t_webseed_only = make_torrent(
-            "blender-5.2.6-portable.zip",
-            410_000_000,
-            &announce_url,
-            Some("https://mirror.example.org/blender.zip"),
-        );
-        let t_dead_no_webseed = make_torrent(
-            "blender-1.0-dead.tar.gz",
-            50_000_000,
-            &announce_url,
-            None,
-        );
+        let app = Router::new().route(
+            "/search",
+            post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                let st = st.clone();
+                let uz = uz.clone();
+                async move {
+                    // Request body MUST ONLY contain "kw" (never username, password, token, res, src)
+                    let obj = body.as_object().expect("request body must be JSON object");
+                    assert_eq!(obj.len(), 1, "gateway body must contain only kw");
+                    assert!(obj.contains_key("kw"));
 
-        let hash_hot_meta = librqbit::torrent_from_bytes(&t_hot).unwrap();
-        let hash_hot_bytes = hash_hot_meta.info_hash.0;
-        let hash_hot_hex = hash_hot_meta.info_hash.as_string().to_ascii_lowercase();
+                    // Client MUST advertise both gzip and zstd in Accept-Encoding
+                    let ae = headers
+                        .get(header::ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    assert!(ae.contains("gzip"), "Accept-Encoding must include gzip: {ae}");
+                    assert!(ae.contains("zstd"), "Accept-Encoding must include zstd: {ae}");
 
-        let hash_ws_meta = librqbit::torrent_from_bytes(&t_webseed_only).unwrap();
-        let hash_ws_bytes = hash_ws_meta.info_hash.0;
-        let hash_ws_hex = hash_ws_meta.info_hash.as_string().to_ascii_lowercase();
-
-        let hash_dead_meta = librqbit::torrent_from_bytes(&t_dead_no_webseed).unwrap();
-        let hash_dead_bytes = hash_dead_meta.info_hash.0;
-        let hash_dead_hex = hash_dead_meta.info_hash.as_string().to_ascii_lowercase();
-
-        let udp_srv = tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            let conn_id: u64 = 0xCAFE_BABE_1122_3344;
-            for _ in 0..8 {
-                let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await else {
-                    break;
-                };
-                if n < 16 {
-                    continue;
-                }
-                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
-                let tx_id = u32::from_be_bytes(buf[12..16].try_into().unwrap());
-                if action == 0 {
-                    let mut resp = [0u8; 16];
-                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
-                    resp[4..8].copy_from_slice(&tx_id.to_be_bytes());
-                    resp[8..16].copy_from_slice(&conn_id.to_be_bytes());
-                    let _ = udp_sock.send_to(&resp, peer).await;
-                } else if action == 2 {
-                    let count = (n - 16) / 20;
-                    let mut resp = Vec::with_capacity(8 + count * 12);
-                    resp.extend_from_slice(&2u32.to_be_bytes());
-                    resp.extend_from_slice(&tx_id.to_be_bytes());
-                    for i in 0..count {
-                        let h = &buf[16 + i * 20..16 + (i + 1) * 20];
-                        let (s, c, l): (u32, u32, u32) = if h == hash_hot_bytes {
-                            (42, 999, 6)
-                        } else if h == hash_ws_bytes || h == hash_dead_bytes {
-                            (0, 10, 0)
-                        } else {
-                            (0, 0, 0)
-                        };
-                        resp.extend_from_slice(&s.to_be_bytes());
-                        resp.extend_from_slice(&c.to_be_bytes());
-                        resp.extend_from_slice(&l.to_be_bytes());
+                    let app_key = headers
+                        .get("x-app-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if app_key != "secret-client-key" {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            HeaderMap::new(),
+                            Body::from(r#"{"code":403,"message":"invalid key"}"#),
+                        );
                     }
-                    let _ = udp_sock.send_to(&resp, peer).await;
+
+                    match st.load(Ordering::SeqCst) {
+                        429 => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            HeaderMap::new(),
+                            Body::from(r#"{"code":429,"message":"请求过于频繁，请 10 秒后再试"}"#),
+                        ),
+                        503 => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            HeaderMap::new(),
+                            Body::from(r#"{"code":503,"message":"上游索引集群繁忙"}"#),
+                        ),
+                        502 => (StatusCode::BAD_GATEWAY, HeaderMap::new(), Body::from("Bad Gateway")),
+                        504 => (StatusCode::GATEWAY_TIMEOUT, HeaderMap::new(), Body::from("Timeout")),
+                        _ => {
+                            let payload = serde_json::json!({
+                                "code": 0,
+                                "message": "success",
+                                "data": {
+                                    "total": 4,
+                                    "merged_by_type": {
+                                        "115": [
+                                            {
+                                                "url": "https://115cdn.com/s/xxxx?password=jf10#",
+                                                "password": "jf10",
+                                                "note": "示例电影 4K HDR",
+                                                "datetime": "2026-06-15T04:00:57Z",
+                                                "source": "tg:QukanMovie",
+                                                "images": ["https://cdn4.telesco.pe/file/demo.jpg"]
+                                            },
+                                            {
+                                                "url": "https://115cdn.com/s/yyyy",
+                                                "password": "",
+                                                "note": "示例剧集全集",
+                                                "datetime": "2026-06-14T04:00:57Z",
+                                                "source": "tg:QukanMovie",
+                                                "images": []
+                                            }
+                                        ],
+                                        "magnet": [
+                                            {
+                                                "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                                                "note": "示例磁力资源",
+                                                "datetime": "2026-06-16T08:00:00Z",
+                                                "source": "plugin:bt"
+                                            }
+                                        ],
+                                        "futurecloud": [
+                                            {
+                                                "url": "https://future.example.net/s/abc",
+                                                "note": "未知新增网盘分类测试",
+                                                "datetime": "2026-06-13T01:00:00Z",
+                                                "source": "plugin:new"
+                                            }
+                                        ]
+                                    }
+                                }
+                            });
+                            let raw_json = payload.to_string();
+                            let mut rh = HeaderMap::new();
+                            rh.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                            if uz.load(Ordering::SeqCst) {
+                                let compressed = encode_zstd_raw_frame(raw_json.as_bytes());
+                                rh.insert(header::CONTENT_ENCODING, "zstd".parse().unwrap());
+                                (StatusCode::OK, rh, Body::from(compressed))
+                            } else {
+                                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                                enc.write_all(raw_json.as_bytes()).unwrap();
+                                let compressed = enc.finish().unwrap();
+                                rh.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+                                (StatusCode::OK, rh, Body::from(compressed))
+                            }
+                        }
+                    }
                 }
-            }
-        });
+            }),
+        );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http_addr = listener.local_addr().unwrap();
-        let t_hot_c = t_hot.clone();
-        let t_ws_c = t_webseed_only.clone();
-        let t_dead_c = t_dead_no_webseed.clone();
-
-        let app = Router::new()
-            .route(
-                "/feed.xml",
-                get(move || async move {
-                    format!(
-                        r#"<?xml version="1.0" encoding="UTF-8"?>
-                        <rss version="2.0"><channel>
-                          <item>
-                            <title>Blender 5.2.6 - Windows (Installer - msi)</title>
-                            <link>http://{http_addr}/hot.torrent</link>
-                          </item>
-                          <item>
-                            <title>Blender 5.2.6 - Windows (Portable)</title>
-                            <link>http://{http_addr}/webseed.torrent</link>
-                          </item>
-                          <item>
-                            <title>Blender 1.0 - Dead Legacy Archive</title>
-                            <link>http://{http_addr}/dead.torrent</link>
-                          </item>
-                        </channel></rss>"#
-                    )
-                }),
-            )
-            .route("/hot.torrent", get(move || async move { t_hot_c.clone() }))
-            .route("/webseed.torrent", get(move || async move { t_ws_c.clone() }))
-            .route("/dead.torrent", get(move || async move { t_dead_c.clone() }));
-
-        let http_srv = tokio::spawn(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let sources = vec![TorrentSearchSource {
-            id: "mock-foss".into(),
-            name: "Mock FOSS RSS".into(),
-            kind: SearchSourceKind::Rss,
-            url_template: format!("http://{http_addr}/feed.xml"),
-            api_key: String::new(),
-            enabled: true,
-            builtin: true,
-        }];
+        let tmp = TempDir::new().unwrap();
+        let mgr = DownloadManager::new(tmp.path().join("data")).await.unwrap();
+        let mut settings = mgr.get_settings().await;
+        settings.search_api_url = format!("http://{addr}/search");
+        settings.search_app_key = "secret-client-key".to_string();
+        settings.search_timeout_secs = 30;
+        mgr.update_settings(settings).await.unwrap();
 
-        // Pass an unused non-listening tracker in caller list so ONLY the tracker discovered inside `.torrent` responds!
-        let caller_trackers = vec!["http://127.0.0.1:1/announce".to_string()];
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Success case with gzip response + dynamic unknown category + count-descending groups
+        let res = mgr
+            .search_resources(PanSearchRequest { kw: "示例".into() })
+            .await
+            .unwrap();
+        assert_eq!(res.total, 4);
+        assert_eq!(res.items.len(), 4);
+        assert_eq!(res.groups[0].cloud_type, "115");
+        assert_eq!(res.groups[0].count, 2);
+        assert!(
+            res.groups.iter().any(|g| g.cloud_type == "futurecloud" && g.count == 1),
+            "unknown dynamic category keys must be preserved"
+        );
+        // Default sorted newest datetime first
+        assert_eq!(res.items[0].cloud_type, "magnet");
+        assert!(res.items[0].is_direct_download);
+        let c115 = res.items.iter().find(|i| i.cloud_type == "115" && !i.password.is_empty()).unwrap();
+        assert!(!c115.is_direct_download);
 
-        let res = search_torrents(
-            &client,
-            &sources,
-            &TorrentSearchRequest {
-                query: "blender".into(),
-                filter_dead: true,
-                verify_live_trackers: true,
-                min_seeders: 1,
-                sort_by: "seeders".into(),
-                source_ids: None,
-            },
-            &caller_trackers,
-        )
-        .await
-        .unwrap();
+        // Real Content-Encoding: zstd response decompression verification
+        use_zstd.store(true, Ordering::SeqCst);
+        let res_zstd = mgr
+            .search_resources(PanSearchRequest { kw: "示例".into() })
+            .await
+            .unwrap();
+        assert_eq!(res_zstd.total, 4);
+        assert_eq!(res_zstd.items.len(), 4);
+        assert_eq!(res_zstd.items[0].cloud_type, "magnet");
+        use_zstd.store(false, Ordering::SeqCst);
 
-        assert_eq!(res.total_found, 3);
-        assert_eq!(res.filtered_dead_count, 1, "0-seeder torrent without WebSeed must be filtered out");
-        assert_eq!(res.results.len(), 2);
-        assert!(!res.results.iter().any(|r| r.info_hash == hash_dead_hex));
+        // 429 & 503 surface server message
+        forced_status.store(429, Ordering::SeqCst);
+        let err_429 = mgr
+            .search_resources(PanSearchRequest { kw: "示例".into() })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_429.contains("请求过于频繁，请 10 秒后再试"));
 
-        // Top result: enriched from `.torrent` with exact info_hash, size, embedded tracker, and 42 live seeders!
-        let hot = &res.results[0];
-        assert_eq!(hot.info_hash, hash_hot_hex);
-        assert_eq!(hot.size_bytes, 365_000_000);
-        assert_eq!(hot.seeders, 42);
-        assert_eq!(hot.health, "hot");
-        assert!(hot.swarm_verified);
-        assert!(hot.magnet.contains(&hash_hot_hex));
-        assert!(hot.magnet.contains("127.0.0.1"));
+        forced_status.store(503, Ordering::SeqCst);
+        let err_503 = mgr
+            .search_resources(PanSearchRequest { kw: "示例".into() })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_503.contains("上游索引集群繁忙"));
 
-        // Second result: 0 BT seeders, BUT confirmed BEP-19 `url-list` WebSeed keeps it alive & downloadable!
-        let ws = &res.results[1];
-        assert_eq!(ws.info_hash, hash_ws_hex);
-        assert_eq!(ws.size_bytes, 410_000_000);
-        assert_eq!(ws.seeders, 0);
-        assert_eq!(ws.health, "alive");
+        // 502 & 504 map to friendly unavailable message
+        forced_status.store(502, Ordering::SeqCst);
+        let err_502 = mgr
+            .search_resources(PanSearchRequest { kw: "示例".into() })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err_502, "搜索服务暂不可用或超时，请稍后重试");
 
-        udp_srv.abort();
-        http_srv.abort();
+        forced_status.store(504, Ordering::SeqCst);
+        let err_504 = mgr
+            .search_resources(PanSearchRequest { kw: "示例".into() })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err_504, "搜索服务暂不可用或超时，请稍后重试");
+
+        // 403 maps to client update prompt without echoing key
+        forced_status.store(200, Ordering::SeqCst);
+        let bad_key_err = mgr
+            .test_search_gateway(PanTestConnectionRequest {
+                api_url: format!("http://{addr}/search"),
+                app_key: "wrong-key".into(),
+                timeout_secs: 15,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(bad_key_err, "当前客户端版本需要更新，请获取最新版");
+        assert!(!bad_key_err.contains("wrong-key"));
+
+        // Valid test connection succeeds
+        let ok = mgr
+            .test_search_gateway(PanTestConnectionRequest {
+                api_url: format!("http://{addr}/search"),
+                app_key: "secret-client-key".into(),
+                timeout_secs: 15,
+            })
+            .await
+            .unwrap();
+        assert!(ok.ok);
+
+        srv.abort();
+        mgr.shutdown().await;
     }
 
     #[tokio::test]

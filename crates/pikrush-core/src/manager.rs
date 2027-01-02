@@ -9,9 +9,10 @@ use crate::http_engine::{
 use crate::model::{
     now_ms, AddTaskRequest, AddTorrentBytesRequest, DownloadTask, DuplicatePolicy,
     DuplicateTaskMatch, EngineSettings, EngineSnapshot, ExtractArchiveResult, FileChecksumResult,
-    GlobalStats, PlaylistInspectResponse, RefreshTaskSourceRequest, TaskKind, TaskStatus,
-    TorrentPreviewRequest, TorrentPreviewResponse, WebDavDownloadRequest, WebDavListRequest,
-    WebDavListResponse, WebDavProfile,
+    GlobalStats, PanSearchRequest, PanSearchResponse, PanTestConnectionRequest,
+    PanTestConnectionResponse, PlaylistInspectResponse, RefreshTaskSourceRequest, TaskKind,
+    TaskStatus, TorrentPreviewRequest, TorrentPreviewResponse, WebDavDownloadRequest,
+    WebDavListRequest, WebDavListResponse, WebDavProfile,
 };
 use crate::ratelimit::RateLimiter;
 use crate::storage::TaskStore;
@@ -236,6 +237,9 @@ impl DownloadManager {
         if !matches!(next.cf_worker_mode.as_str(), "off" | "domains" | "all") {
             next.cf_worker_mode = "domains".to_string();
         }
+        next.search_api_url = next.search_api_url.trim().to_string();
+        next.search_app_key = next.search_app_key.trim().to_string();
+        next.search_timeout_secs = next.search_timeout_secs.clamp(5, 120);
         if !matches!(next.post_complete_action.as_str(), "none" | "sleep" | "shutdown") {
             next.post_complete_action = "none".to_string();
         }
@@ -265,36 +269,28 @@ impl DownloadManager {
         Ok(next)
     }
 
-    /// Searches all enabled built-in and user-configured torrent sources concurrently,
-    /// verifies live swarm health via BEP-15 UDP + BEP-48 HTTP/HTTPS trackers, and filters dead torrents.
-    pub async fn search_torrents(
-        &self,
-        req: crate::model::TorrentSearchRequest,
-    ) -> Result<crate::model::TorrentSearchResponse> {
+    /// Queries the passwordless aggregated search gateway (`POST /search`) from the desktop backend.
+    pub async fn search_resources(&self, req: PanSearchRequest) -> Result<PanSearchResponse> {
         let settings = self.settings.read().await.clone();
-        let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
-            .then_some(settings.bt_proxy_url.trim());
-        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
-            .unwrap_or_else(|_| self.http_client.clone());
-        let sources = if settings.search_sources.is_empty() {
-            crate::model::default_search_sources()
-        } else {
-            settings.search_sources
-        };
-        crate::torrent_search::search_torrents(&client, &sources, &req, &[]).await
+        let client = crate::search_gateway::build_search_client(&settings.user_agent)?;
+        crate::search_gateway::search_gateway(
+            &client,
+            &settings.search_api_url,
+            &settings.search_app_key,
+            settings.search_timeout_secs,
+            &req,
+        )
+        .await
     }
 
-    /// Batch-checks real-time seeders/leechers/health for user-supplied magnet URIs or 40-char hashes.
-    pub async fn check_magnets_health(
+    /// Tests connectivity against the default or custom search gateway without echoing any App Key.
+    pub async fn test_search_gateway(
         &self,
-        sources_text: &str,
-    ) -> Result<Vec<crate::model::MagnetHealthItem>> {
+        req: PanTestConnectionRequest,
+    ) -> Result<PanTestConnectionResponse> {
         let settings = self.settings.read().await.clone();
-        let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
-            .then_some(settings.bt_proxy_url.trim());
-        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
-            .unwrap_or_else(|_| self.http_client.clone());
-        crate::torrent_search::check_magnets_health(&client, sources_text, &[]).await
+        let client = crate::search_gateway::build_search_client(&settings.user_agent)?;
+        crate::search_gateway::test_search_gateway(&client, &req).await
     }
 
     /// Refreshes an expired HTTP/HLS download URL while preserving the existing `.pikrush.part`

@@ -1,5 +1,8 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronRight,
   Download,
   FolderOpen,
   Gauge,
@@ -8,10 +11,16 @@ import {
   Magnet,
   RefreshCw,
   Save,
+  Search,
   Sparkles,
 } from "lucide-react";
 import { api, formatBytes, formatSpeed, isTauriRuntime } from "../api";
-import type { EngineSettings, UpdateCheckResult, UpdateProgressEvent } from "../types";
+import type {
+  EngineSettings,
+  PanTestConnectionResponse,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+} from "../types";
 
 interface SettingsViewProps {
   settings: EngineSettings | null;
@@ -36,6 +45,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const [form, setForm] = useState<EngineSettings | null>(settings);
   const [saving, setSaving] = useState(false);
+  const [testingSearch, setTestingSearch] = useState(false);
+  const [searchTestResult, setSearchTestResult] = useState<
+    | { ok: true; data: PanTestConnectionResponse }
+    | { ok: false; message: string }
+    | null
+  >(null);
 
   useEffect(() => {
     if (settings) setForm(settings);
@@ -81,6 +96,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handlePickCookieFile = async () => {
     const file = await api.pickCookieFile("选择 YouTube cookies.txt 文件");
     if (file) setForm({ ...form, youtube_cookies_path: file });
+  };
+
+  const handleTestSearchGateway = async () => {
+    setTestingSearch(true);
+    setSearchTestResult(null);
+    try {
+      const res = await api.testSearchGateway({
+        api_url: (form.search_api_url || "").trim(),
+        app_key: (form.search_app_key || "").trim(),
+        timeout_secs: Math.max(5, Math.min(120, Number(form.search_timeout_secs) || 30)),
+      });
+      setSearchTestResult({ ok: true, data: res });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setSearchTestResult({ ok: false, message: msg });
+      onError(msg);
+    } finally {
+      setTestingSearch(false);
+    }
   };
 
   return (
@@ -814,7 +848,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <section className="settings-card">
           <h3>
             <Sparkles size={17} color="var(--accent)" />
-            <span>在线热更新与版本管理（当前 v0.7.0）</span>
+            <span>在线热更新与版本管理（当前 v1.0.0）</span>
           </h3>
 
           <div className="setting-row">
@@ -915,6 +949,123 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
         </section>
+
+        <details className="settings-card adv-details">
+          <summary className="adv-summary">
+            <span className="adv-summary-left">
+              <Search size={16} color="var(--accent)" />
+              <span>高级：自定义搜索 API</span>
+              <span className="adv-summary-hint">默认开箱即用，无需配置</span>
+            </span>
+            <ChevronRight size={16} className="adv-chevron" />
+          </summary>
+
+          <div className="adv-body">
+            <div className="field-group">
+              <label className="field-label" htmlFor="set-search-api-url">
+                <span>自定义搜索网关地址（可选）</span>
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  留空则使用内置默认网关；如自建网关可在此填写完整 POST 搜索地址
+                </span>
+              </label>
+              <input
+                id="set-search-api-url"
+                className="text-input mono"
+                type="url"
+                placeholder="留空使用默认搜索网关"
+                value={form.search_api_url ?? ""}
+                onChange={(e) => {
+                  setSearchTestResult(null);
+                  setForm({ ...form, search_api_url: e.target.value });
+                }}
+              />
+            </div>
+
+            <div className="two-col">
+              <div className="field-group">
+                <label className="field-label" htmlFor="set-search-app-key">
+                  <span>自定义 App Key（可选）</span>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    留空使用内置密钥，绝不在日志或报错中回显
+                  </span>
+                </label>
+                <input
+                  id="set-search-app-key"
+                  className="text-input mono"
+                  type="password"
+                  autoComplete="off"
+                  placeholder="留空使用内置客户端 Key"
+                  value={form.search_app_key ?? ""}
+                  onChange={(e) => {
+                    setSearchTestResult(null);
+                    setForm({ ...form, search_app_key: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="set-search-timeout">
+                  <span>请求超时时间（秒）</span>
+                  <span className="mono">{form.search_timeout_secs || 30} 秒</span>
+                </label>
+                <input
+                  id="set-search-timeout"
+                  className="text-input mono"
+                  type="number"
+                  min={5}
+                  max={120}
+                  value={form.search_timeout_secs ?? 30}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      search_timeout_secs: Math.max(
+                        5,
+                        Math.min(120, Number(e.target.value) || 30)
+                      ),
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                可使用当前表单参数验证网关连通性（测试不会暴露密钥）
+              </span>
+              <button
+                id="btn-test-search-gateway"
+                type="button"
+                className="ghost-btn"
+                disabled={testingSearch}
+                onClick={() => void handleTestSearchGateway()}
+              >
+                <RefreshCw size={14} className={testingSearch ? "spin" : ""} />
+                <span>{testingSearch ? "测试连接中..." : "测试连接"}</span>
+              </button>
+            </div>
+
+            {searchTestResult && (
+              <div
+                className={`ps-test-feedback ${searchTestResult.ok ? "ok" : "err"}`}
+                role="status"
+              >
+                {searchTestResult.ok ? (
+                  <>
+                    <CheckCircle2 size={15} />
+                    <span>
+                      {searchTestResult.data.message}（耗时 {searchTestResult.data.elapsed_ms} ms）
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <AlertCircle size={15} />
+                    <span>{searchTestResult.message}</span>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </details>
 
         <div style={{ display: "flex", justifyContent: "flex-end" }}>
           <button id="btn-save-settings" type="submit" className="primary-btn" disabled={saving}>

@@ -90,6 +90,9 @@ impl TaskStore {
             }
         }
 
+        // Purge any legacy JWT cache rows left from earlier dev builds (passwordless gateway needs none)
+        let _ = conn.execute("DELETE FROM settings WHERE key = 'pansou_token_cache'", []);
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -106,12 +109,7 @@ impl TaskStore {
                 if settings.user_agent.starts_with("PikRush/") || settings.user_agent.trim().is_empty() {
                     settings.user_agent = DEFAULT_BROWSER_USER_AGENT.to_string();
                 }
-                // Auto-migrate v0.6.9 full-text Archive.org template to v0.6.10+ title/identifier/creator relevance query
-                for src in &mut settings.search_sources {
-                    if src.id == "archive-org" && src.url_template == crate::model::ARCHIVE_ORG_URL_LEGACY {
-                        src.url_template = crate::model::ARCHIVE_ORG_URL_V2.to_string();
-                    }
-                }
+                settings.search_timeout_secs = settings.search_timeout_secs.clamp(5, 120);
                 return Ok(settings);
             }
         }

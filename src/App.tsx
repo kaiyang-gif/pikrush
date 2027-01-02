@@ -20,8 +20,8 @@ const SettingsView = lazy(() =>
 const TaskDetailDrawer = lazy(() =>
   import("./components/TaskDetailDrawer").then((m) => ({ default: m.TaskDetailDrawer }))
 );
-const TorrentSearchView = lazy(() =>
-  import("./components/TorrentSearchView").then((m) => ({ default: m.TorrentSearchView }))
+const PanSearchView = lazy(() =>
+  import("./components/PanSearchView").then((m) => ({ default: m.PanSearchView }))
 );
 const WebDavView = lazy(() =>
   import("./components/WebDavView").then((m) => ({ default: m.WebDavView }))
@@ -803,31 +803,15 @@ export const App: React.FC = () => {
               />
             </Suspense>
           ) : activeNav === "search" ? (
-            <Suspense fallback={<div className="settings-scroll"><p style={{ color: "var(--text-muted)" }}>加载搜索模块中...</p></div>}>
-              <TorrentSearchView
-                settings={settings}
-                onSettingsUpdated={(next) => setSettings(next)}
-                onToast={showToast}
-                onDownloadItem={async (source, name) => {
-                  try {
-                    const created = await api.addTasks({
-                      source,
-                      file_name: name,
-                      start_immediately: true,
-                    });
-                    showToast(
-                      created.length > 1
-                        ? `已加入 ${created.length} 个活种下载任务`
-                        : `已加入高速下载队列：${created[0]?.name || name || "磁力任务"}`
-                    );
-                  } catch (err) {
-                    showToast(
-                      `添加下载失败: ${err instanceof Error ? err.message : String(err)}`,
-                      true
-                    );
-                    throw err;
-                  }
+            <Suspense fallback={<div className="settings-scroll"><p style={{ color: "var(--text-muted)" }}>加载网盘搜索模块中...</p></div>}>
+              <PanSearchView
+                onDirectDownload={(url) => {
+                  setDroppedTorrent(null);
+                  setOsTorrentPayload(null);
+                  setPrefillSource(url);
+                  setAddModalOpen(true);
                 }}
+                onToast={showToast}
               />
             </Suspense>
           ) : activeNav === "webdav" ? (

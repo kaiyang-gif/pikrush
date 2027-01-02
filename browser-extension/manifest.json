@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "PikRush 视频嗅探与高速下载助手",
   "short_name": "PikRush",
-  "version": "0.7.1",
+  "version": "1.0.0",
   "description": "精准锁定当前正在播放的视频最高画质（4K/1080P/HLS/MP4 音画合并），智能屏蔽页面推荐与广告视频，支持 302 重定向直链全自动接管。",
   "icons": {
     "32": "icons/icon32.png",

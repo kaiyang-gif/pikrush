@@ -241,9 +241,15 @@ pub struct EngineSettings {
     /// Browser cookie auto-import policy for YouTube: "auto" | "none" | "firefox" | "edge" | "chrome".
     #[serde(default = "default_youtube_cookies_browser")]
     pub youtube_cookies_browser: String,
-    /// Configured torrent/magnet search engines (built-in legal open archives + user custom Torznab/Jackett/Prowlarr/RSS/JSON sources).
-    #[serde(default = "default_search_sources")]
-    pub search_sources: Vec<TorrentSearchSource>,
+    /// Optional custom search gateway endpoint override (empty uses built-in default gateway).
+    #[serde(default)]
+    pub search_api_url: String,
+    /// Optional custom X-App-Key override (empty uses compile-time injected key; never logged or echoed).
+    #[serde(default)]
+    pub search_app_key: String,
+    /// Request timeout in seconds for search gateway requests (5..=120, default 30).
+    #[serde(default = "default_search_timeout_secs")]
+    pub search_timeout_secs: u64,
     /// Automatically sort downloaded files into category subfolders (安装包/视频/音频/压缩包/文档/图片).
     #[serde(default)]
     pub auto_categorize: bool,
@@ -286,39 +292,10 @@ fn default_youtube_cookies_browser() -> String {
     "auto".to_string()
 }
 
-pub const ARCHIVE_ORG_URL_LEGACY: &str = "https://archive.org/advancedsearch.php?q=({query})+AND+format:BitTorrent&fl[]=identifier,title,item_size,downloads,publicdate,mediatype,btih&sort[]=downloads+desc&rows=35&output=json";
-pub const ARCHIVE_ORG_URL_V2: &str = "https://archive.org/advancedsearch.php?q=(title:({query})+OR+identifier:({query})+OR+creator:({query}))+AND+format:BitTorrent&fl[]=identifier,title,item_size,downloads,publicdate,mediatype,btih&sort[]=downloads+desc&rows=40&output=json";
+pub const DEFAULT_SEARCH_GATEWAY_URL: &str = "https://so-api.wulindan.cc.cd/search";
 
-pub fn default_search_sources() -> Vec<TorrentSearchSource> {
-    vec![
-        TorrentSearchSource {
-            id: "archive-org".to_string(),
-            name: "Internet Archive 公开档案库".to_string(),
-            kind: SearchSourceKind::ArchiveOrg,
-            url_template: ARCHIVE_ORG_URL_V2.to_string(),
-            api_key: String::new(),
-            enabled: true,
-            builtin: true,
-        },
-        TorrentSearchSource {
-            id: "academic-torrents".to_string(),
-            name: "Academic Torrents 开源数据集".to_string(),
-            kind: SearchSourceKind::Rss,
-            url_template: "https://academictorrents.com/browse.php?search={query}&format=rss".to_string(),
-            api_key: String::new(),
-            enabled: true,
-            builtin: true,
-        },
-        TorrentSearchSource {
-            id: "foss-torrents".to_string(),
-            name: "FOSS Torrents 开源镜像".to_string(),
-            kind: SearchSourceKind::Rss,
-            url_template: "https://fosstorrents.com/feed/torrents.xml".to_string(),
-            api_key: String::new(),
-            enabled: true,
-            builtin: true,
-        },
-    ]
+fn default_search_timeout_secs() -> u64 {
+    30
 }
 
 impl Default for EngineSettings {
@@ -358,7 +335,9 @@ impl Default for EngineSettings {
             update_repo: default_update_repo(),
             youtube_cookies_path: String::new(),
             youtube_cookies_browser: default_youtube_cookies_browser(),
-            search_sources: default_search_sources(),
+            search_api_url: String::new(),
+            search_app_key: String::new(),
+            search_timeout_secs: default_search_timeout_secs(),
             auto_categorize: false,
             disk_space_check: true,
             auto_extract_zip: false,
@@ -375,109 +354,60 @@ impl Default for EngineSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SearchSourceKind {
-    ArchiveOrg,
-    Torznab,
-    Rss,
-    Json,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanSearchRequest {
+    pub kw: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TorrentSearchSource {
-    pub id: String,
-    pub name: String,
-    pub kind: SearchSourceKind,
-    pub url_template: String,
+pub struct PanSearchItem {
+    pub cloud_type: String,
+    pub url: String,
     #[serde(default)]
-    pub api_key: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+    pub password: String,
     #[serde(default)]
-    pub builtin: bool,
+    pub note: String,
+    #[serde(default)]
+    pub datetime: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub images: Vec<String>,
+    /// True ONLY when the URL is `magnet:` / `thunder://` or an explicit non-cloud-share direct file link.
+    #[serde(default)]
+    pub is_direct_download: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TorrentSearchRequest {
-    pub query: String,
-    #[serde(default = "default_true")]
-    pub filter_dead: bool,
-    #[serde(default = "default_true")]
-    pub verify_live_trackers: bool,
-    #[serde(default = "default_min_seeders")]
-    pub min_seeders: u32,
-    #[serde(default = "default_sort_seeders")]
-    pub sort_by: String,
-    #[serde(default)]
-    pub source_ids: Option<Vec<String>>,
-}
-
-fn default_min_seeders() -> u32 {
-    1
-}
-
-fn default_sort_seeders() -> String {
-    "seeders".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TorrentSearchResult {
-    pub title: String,
-    pub info_hash: String,
-    pub magnet: String,
-    #[serde(default)]
-    pub torrent_url: Option<String>,
-    pub size_bytes: u64,
-    pub seeders: u32,
-    pub leechers: u32,
-    pub completed: u32,
-    pub swarm_verified: bool,
-    /// "hot" (>=20 seeders) | "alive" (>=1 seeder) | "dead" (0 seeders) | "unknown"
-    pub health: String,
-    pub source_name: String,
-    pub category: String,
-    #[serde(default)]
-    pub published_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchSourceStat {
-    pub source_id: String,
-    pub source_name: String,
+pub struct PanCloudGroup {
+    pub cloud_type: String,
     pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanSearchResponse {
+    pub kw: String,
+    pub total: usize,
+    pub items: Vec<PanSearchItem>,
+    pub groups: Vec<PanCloudGroup>,
     pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanTestConnectionRequest {
     #[serde(default)]
-    pub error: Option<String>,
+    pub api_url: String,
+    #[serde(default)]
+    pub app_key: String,
+    #[serde(default = "default_search_timeout_secs")]
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TorrentSearchResponse {
-    pub query: String,
-    pub results: Vec<TorrentSearchResult>,
-    pub total_found: usize,
-    pub filtered_dead_count: usize,
-    pub verified_swarm_count: usize,
+pub struct PanTestConnectionResponse {
+    pub ok: bool,
+    pub message: String,
     pub elapsed_ms: u64,
-    pub source_stats: Vec<SearchSourceStat>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckMagnetsHealthRequest {
-    /// One or more magnet URIs or 40-char info hashes separated by newlines.
-    pub sources: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MagnetHealthItem {
-    pub title: String,
-    pub info_hash: String,
-    pub magnet: String,
-    pub seeders: u32,
-    pub leechers: u32,
-    pub completed: u32,
-    pub verified: bool,
-    pub health: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

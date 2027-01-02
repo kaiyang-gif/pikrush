@@ -4,11 +4,11 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use pikrush_core::{
-    extract_clipboard_download_links, AddTaskRequest, AddTorrentBytesRequest,
-    CheckMagnetsHealthRequest, DownloadManager, DownloadTask, DuplicateTaskMatch, EngineSettings,
-    EngineSnapshot, ExtractArchiveResult, FileChecksumResult, MagnetHealthItem,
-    PlaylistInspectResponse, RefreshTaskSourceRequest, TaskStatus, TorrentPreviewRequest,
-    TorrentPreviewResponse, TorrentSearchRequest, TorrentSearchResponse, UpdateTorrentFilesRequest,
+    extract_clipboard_download_links, AddTaskRequest, AddTorrentBytesRequest, DownloadManager,
+    DownloadTask, DuplicateTaskMatch, EngineSettings, EngineSnapshot, ExtractArchiveResult,
+    FileChecksumResult, PanSearchRequest, PanSearchResponse, PanTestConnectionRequest,
+    PanTestConnectionResponse, PlaylistInspectResponse, RefreshTaskSourceRequest, TaskStatus,
+    TorrentPreviewRequest, TorrentPreviewResponse, UpdateTorrentFilesRequest,
     WebDavDownloadRequest, WebDavListRequest, WebDavListResponse, WebDavProfile,
 };
 use serde::{Deserialize, Serialize};
@@ -313,26 +313,38 @@ async fn execute_power_action(action: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn search_torrents(
+async fn search_resources(
     state: State<'_, AppState>,
-    request: TorrentSearchRequest,
-) -> Result<TorrentSearchResponse, String> {
+    request: PanSearchRequest,
+) -> Result<PanSearchResponse, String> {
     state
         .manager
-        .search_torrents(request)
+        .search_resources(request)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn check_magnets_health(
+async fn test_search_gateway(
     state: State<'_, AppState>,
-    request: CheckMagnetsHealthRequest,
-) -> Result<Vec<MagnetHealthItem>, String> {
+    request: PanTestConnectionRequest,
+) -> Result<PanTestConnectionResponse, String> {
     state
         .manager
-        .check_magnets_health(&request.sources)
+        .test_search_gateway(request)
         .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("仅支持使用系统浏览器打开 http:// 或 https:// 链接".to_string());
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
         .map_err(|e| e.to_string())
 }
 
@@ -1106,13 +1118,14 @@ pub fn run() {
             clear_completed,
             get_settings,
             update_settings,
-            search_torrents,
-            check_magnets_health,
+            search_resources,
+            test_search_gateway,
             list_webdav,
             test_webdav_profile,
             download_webdav_files,
             inspect_playlist,
             execute_power_action,
+            open_url,
             open_path,
             reveal_in_folder,
             check_for_updates,
