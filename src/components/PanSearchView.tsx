@@ -15,6 +15,18 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { PanSearchItem, PanSearchResponse } from "../types";
+import {
+  comparePanEntriesBySort,
+  computeQualityCounts,
+  detectQualityFromNote,
+  matchesQualityFilter,
+  nextPanSortOrder,
+  PAN_QUALITY_FILTER_OPTIONS,
+  PAN_QUALITY_LABELS,
+  PAN_SORT_LABELS,
+  type PanQualityFilter,
+  type PanSortOrder,
+} from "../utils/panQuality";
 
 interface PanSearchViewProps {
   onDirectDownload: (url: string) => void;
@@ -67,12 +79,6 @@ function formatDatetime(raw: string): string {
     return `${y}-${m}-${day} ${hh}:${mm}`;
   }
   return cleaned.slice(0, 19);
-}
-
-function parseTimestamp(raw: string): number {
-  if (!raw) return 0;
-  const ts = Date.parse(raw.trim());
-  return Number.isNaN(ts) ? 0 : ts;
 }
 
 function formatSourceLabel(raw: string): string {
@@ -135,7 +141,8 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
   const [response, setResponse] = useState<PanSearchResponse | null>(null);
 
   const [selectedCloud, setSelectedCloud] = useState<string>("all");
-  const [sortOrder, setSortOrder] = useState<"newest" | "oldest">("newest");
+  const [selectedQuality, setSelectedQuality] = useState<PanQualityFilter>("all");
+  const [sortOrder, setSortOrder] = useState<PanSortOrder>("newest");
   const [resultFilter, setResultFilter] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -152,6 +159,7 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
       const res = await api.searchResources({ kw: trimmed });
       setResponse(res);
       setSelectedCloud("all");
+      setSelectedQuality("all");
       setResultFilter("");
       if (res.items.length === 0) {
         onToast(`未找到与「${trimmed}」相关的网盘资源`);
@@ -186,10 +194,20 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
     }
   };
 
-  const filteredItems = useMemo(() => {
+  // Precompute quality strictly from `item.note` once per search response
+  const annotatedItems = useMemo(() => {
     if (!response) return [];
+    return response.items.map((item) => ({
+      item,
+      datetime: item.datetime,
+      quality: detectQualityFromNote(item.note),
+    }));
+  }, [response]);
+
+  // Apply cloud category + secondary keyword filter (used for real-time quality pill counts)
+  const baseFilteredItems = useMemo(() => {
     const filterTerm = resultFilter.trim().toLowerCase();
-    const matched = response.items.filter((item) => {
+    return annotatedItems.filter(({ item }) => {
       if (selectedCloud !== "all" && item.cloud_type !== selectedCloud) {
         return false;
       }
@@ -204,18 +222,19 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
         item.cloud_type.toLowerCase().includes(filterTerm)
       );
     });
+  }, [annotatedItems, selectedCloud, resultFilter]);
 
-    return [...matched].sort((a, b) => {
-      const ta = parseTimestamp(a.datetime);
-      const tb = parseTimestamp(b.datetime);
-      if (ta !== tb) {
-        return sortOrder === "newest" ? tb - ta : ta - tb;
-      }
-      return sortOrder === "newest"
-        ? b.datetime.localeCompare(a.datetime)
-        : a.datetime.localeCompare(b.datetime);
-    });
-  }, [response, selectedCloud, resultFilter, sortOrder]);
+  const qualityCounts = useMemo(
+    () => computeQualityCounts(baseFilteredItems.map((entry) => entry.quality)),
+    [baseFilteredItems]
+  );
+
+  const filteredItems = useMemo(() => {
+    const matched = baseFilteredItems.filter((entry) =>
+      matchesQualityFilter(entry.quality, selectedQuality)
+    );
+    return [...matched].sort((a, b) => comparePanEntriesBySort(a, b, sortOrder));
+  }, [baseFilteredItems, selectedQuality, sortOrder]);
 
   return (
     <div className="ts-scroll">
@@ -297,14 +316,13 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
               <div className="ps-filter-controls">
                 <button
                   type="button"
-                  className="ghost-btn ps-sort-btn"
-                  onClick={() =>
-                    setSortOrder((prev) => (prev === "newest" ? "oldest" : "newest"))
-                  }
-                  title="切换时间排序顺序"
+                  id="btn-search-sort"
+                  className={`ghost-btn ps-sort-btn ${sortOrder === "quality" ? "quality-active" : ""}`}
+                  onClick={() => setSortOrder((prev) => nextPanSortOrder(prev))}
+                  title="点击切换排序：时间最新优先 → 时间最早优先 → 画质优先"
                 >
                   <ArrowDownUp size={13} />
-                  <span>{sortOrder === "newest" ? "时间：最新优先" : "时间：最早优先"}</span>
+                  <span>{PAN_SORT_LABELS[sortOrder]}</span>
                 </button>
 
                 <div className="ps-secondary-filter">
@@ -362,15 +380,39 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
               </div>
             )}
 
+            {response.items.length > 0 && (
+              <div className="ps-quality-tabs" role="tablist" aria-label="按清晰度筛选">
+                {PAN_QUALITY_FILTER_OPTIONS.map((opt) => {
+                  const count = qualityCounts[opt.value];
+                  const isActive = selectedQuality === opt.value;
+                  const tierClass = opt.value === "all" ? "tier-all" : `tier-${opt.value}`;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      className={`ps-quality-chip ${tierClass} ${isActive ? "active" : ""} ${count === 0 ? "is-empty" : ""}`}
+                      onClick={() => setSelectedQuality(opt.value)}
+                    >
+                      <span>{opt.label}</span>
+                      <span className="ps-chip-count mono">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {filteredItems.length === 0 ? (
               <div className="ps-empty-box">
                 <p>当前筛选条件下没有匹配的资源。</p>
-                {(selectedCloud !== "all" || resultFilter) && (
+                {(selectedCloud !== "all" || selectedQuality !== "all" || resultFilter) && (
                   <button
                     type="button"
                     className="ghost-btn"
                     onClick={() => {
                       setSelectedCloud("all");
+                      setSelectedQuality("all");
                       setResultFilter("");
                     }}
                   >
@@ -380,7 +422,7 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
               </div>
             ) : (
               <div className="ps-result-list">
-                {filteredItems.map((item, idx) => {
+                {filteredItems.map(({ item, quality }, idx) => {
                   const meta = getCloudMeta(item.cloud_type);
                   const rowKey = `${item.cloud_type}-${idx}-${item.url}`;
                   const canOpenInBrowser = !item.is_direct_download && isHttpUrl(item.url);
@@ -395,6 +437,21 @@ export const PanSearchView: React.FC<PanSearchViewProps> = ({
                           <span className={`ps-cloud-badge tone-${meta.tone}`}>
                             {meta.label}
                           </span>
+                          <span
+                            className={`ps-quality-badge tier-${quality.primary}`}
+                            title={
+                              quality.tiers.length > 1
+                                ? `检测到多画质：${quality.tiers.map((t) => PAN_QUALITY_LABELS[t]).join(" / ")}`
+                                : `画质检测：${PAN_QUALITY_LABELS[quality.primary]}`
+                            }
+                          >
+                            {PAN_QUALITY_LABELS[quality.primary]}
+                          </span>
+                          {quality.tags.map((tag) => (
+                            <span key={tag} className="ps-quality-tag">
+                              {tag}
+                            </span>
+                          ))}
                           {item.password && (
                             <button
                               type="button"
