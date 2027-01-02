@@ -56,6 +56,17 @@ struct ActiveHttpRuntime {
     smoothed_speed: f64,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QuickBridgeStats {
+    pub active_count: u32,
+    pub download_speed: u64,
+    pub dht_peers: u32,
+    pub bt_engine_name: String,
+    pub cf_worker_active: bool,
+}
+
+const HTTP_CLIENT_CACHE_TTL: Duration = Duration::from_secs(120);
+
 pub struct DownloadManager {
     store: Arc<TaskStore>,
     settings: RwLock<EngineSettings>,
@@ -63,9 +74,13 @@ pub struct DownloadManager {
     http_runtimes: RwLock<HashMap<String, ActiveHttpRuntime>>,
     next_run_id: AtomicU64,
     http_client: Client,
+    parallel_client_cache: RwLock<Option<(String, Instant, Client)>>,
+    h2_client_cache: RwLock<Option<(String, Instant, Client)>>,
+    search_client_cache: RwLock<Option<(String, Instant, Client)>>,
     rate_limiter: Arc<RateLimiter>,
     bt_engine: Arc<BtBackend>,
-    bt_rebound_once: tokio::sync::OnceCell<()>,
+    bt_rebound_done: AtomicBool,
+    bt_rebound_lock: tokio::sync::Mutex<()>,
     clipboard_monitor: AtomicBool,
     clipboard_auto_popup: AtomicBool,
     ticker_notify: Arc<Notify>,
@@ -106,6 +121,11 @@ impl DownloadManager {
         let mut task_map = HashMap::with_capacity(loaded_tasks.len());
         let mut has_active_bt = false;
         for mut task in loaded_tasks {
+            if task.status == TaskStatus::Completed {
+                // Reclaim stale auth headers/cookies & historical segment chunks for already-completed tasks
+                task.headers.clear();
+                task.segments.clear();
+            }
             if task.kind == TaskKind::Torrent {
                 if task.info_hash.as_deref().map(str::trim).unwrap_or("").is_empty() {
                     if let Some(hash) = extract_magnet_info_hash(&task.source) {
@@ -136,9 +156,13 @@ impl DownloadManager {
             http_runtimes: RwLock::new(HashMap::new()),
             next_run_id: AtomicU64::new(1),
             http_client,
+            parallel_client_cache: RwLock::new(None),
+            h2_client_cache: RwLock::new(None),
+            search_client_cache: RwLock::new(None),
             rate_limiter,
             bt_engine,
-            bt_rebound_once: tokio::sync::OnceCell::new(),
+            bt_rebound_done: AtomicBool::new(false),
+            bt_rebound_lock: tokio::sync::Mutex::new(()),
             clipboard_monitor: AtomicBool::new(clip_mon),
             clipboard_auto_popup: AtomicBool::new(clip_pop),
             ticker_notify: Arc::new(Notify::new()),
@@ -172,39 +196,80 @@ impl DownloadManager {
         )
     }
 
+    /// Returns whether the background BT backend (`aria2c` / `librqbit`) is currently running.
+    pub fn is_bt_started(&self) -> bool {
+        self.bt_engine.is_started()
+    }
+
     /// Lazily starts the BT engine (`aria2c` or `librqbit` fallback) on first BT demand, rebinds
     /// persisted SQLite torrent tasks, and purges orphaned GIDs from `aria2.session` (anti-duplicate self-healing).
     pub async fn ensure_bt_ready(&self) -> Result<()> {
         self.bt_engine.ensure_ready().await?;
-        let _ = self
-            .bt_rebound_once
-            .get_or_init(|| async {
-                let bt_tasks: Vec<(String, Option<String>, TaskStatus)> = {
-                    let map = self.tasks.read().await;
-                    map.values()
-                        .filter(|t| t.kind == TaskKind::Torrent)
-                        .map(|t| (t.id.clone(), t.info_hash.clone(), t.status))
-                        .collect()
-                };
-                let mut known_bt_hashes = std::collections::HashSet::new();
-                for (id, ih_opt, status) in bt_tasks {
-                    if let Some(hash) = ih_opt.filter(|h| !h.trim().is_empty()) {
-                        known_bt_hashes.insert(hash.to_ascii_lowercase());
-                        let rebound = self.bt_engine.try_rebind_by_info_hash(&id, &hash).await;
-                        if rebound
-                            && matches!(
-                                status,
-                                TaskStatus::Paused | TaskStatus::Error | TaskStatus::Completed
-                            )
-                        {
-                            let _ = self.bt_engine.pause(&id).await;
-                        }
-                    }
+        if self.bt_rebound_done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.bt_rebound_lock.lock().await;
+        if self.bt_rebound_done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let bt_tasks: Vec<(String, Option<String>, TaskStatus)> = {
+            let map = self.tasks.read().await;
+            map.values()
+                .filter(|t| t.kind == TaskKind::Torrent)
+                .map(|t| (t.id.clone(), t.info_hash.clone(), t.status))
+                .collect()
+        };
+        let mut known_bt_hashes = std::collections::HashSet::new();
+        for (id, ih_opt, status) in bt_tasks {
+            if let Some(hash) = ih_opt.filter(|h| !h.trim().is_empty()) {
+                known_bt_hashes.insert(hash.to_ascii_lowercase());
+                let rebound = self.bt_engine.try_rebind_by_info_hash(&id, &hash).await;
+                if rebound
+                    && matches!(
+                        status,
+                        TaskStatus::Paused | TaskStatus::Error | TaskStatus::Completed
+                    )
+                {
+                    let _ = self.bt_engine.pause(&id).await;
                 }
-                self.bt_engine.prune_orphan_gids(&known_bt_hashes).await;
-            })
-            .await;
+            }
+        }
+        self.bt_engine.prune_orphan_gids(&known_bt_hashes).await;
+        self.bt_rebound_done.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Hibernates the BT backend (`aria2c` / `librqbit`) when there are zero active, queued, or seeding
+    /// torrent tasks, reclaiming ~25-45 MB of idle RAM while preserving `aria2.session` for instant wakeup.
+    pub async fn suspend_bt_if_idle(&self) -> bool {
+        if !self.bt_engine.is_started() {
+            return false;
+        }
+        let has_bt_work = {
+            let map = self.tasks.read().await;
+            map.values().any(|t| {
+                t.kind == TaskKind::Torrent
+                    && matches!(
+                        t.status,
+                        TaskStatus::Downloading
+                            | TaskStatus::FetchingMeta
+                            | TaskStatus::Queued
+                            | TaskStatus::Seeding
+                    )
+            })
+        };
+        if has_bt_work {
+            return false;
+        }
+        let _guard = self.bt_rebound_lock.lock().await;
+        if self.bt_engine.suspend_if_idle().await {
+            self.bt_rebound_done.store(false, Ordering::Release);
+            drop(_guard);
+            self.emit_snapshot().await;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -213,6 +278,57 @@ impl DownloadManager {
 
     pub fn http_client(&self) -> Client {
         self.http_client.clone()
+    }
+
+    /// Returns a warm, connection-pooled parallel HTTP/1.1 client keyed by `(user_agent, proxy)` with a
+    /// gentle TTL so consecutive downloads reuse TLS/TCP sockets while still picking up OS proxy toggles.
+    pub async fn get_parallel_client(&self, user_agent: &str, proxy_opt: Option<&str>) -> Client {
+        let key = format!("{user_agent}\0{}", proxy_opt.unwrap_or(""));
+        {
+            let guard = self.parallel_client_cache.read().await;
+            if let Some((cached_key, ts, client)) = guard.as_ref() {
+                if cached_key == &key && ts.elapsed() < HTTP_CLIENT_CACHE_TTL {
+                    return client.clone();
+                }
+            }
+        }
+        let built = build_parallel_download_client(user_agent, proxy_opt)
+            .unwrap_or_else(|_| self.http_client.clone());
+        *self.parallel_client_cache.write().await = Some((key, Instant::now(), built.clone()));
+        built
+    }
+
+    /// Returns a warm, connection-pooled HTTP/2-capable client keyed by `(user_agent, proxy)`.
+    pub async fn get_h2_client(&self, user_agent: &str, proxy_opt: Option<&str>) -> Client {
+        let key = format!("{user_agent}\0{}", proxy_opt.unwrap_or(""));
+        {
+            let guard = self.h2_client_cache.read().await;
+            if let Some((cached_key, ts, client)) = guard.as_ref() {
+                if cached_key == &key && ts.elapsed() < HTTP_CLIENT_CACHE_TTL {
+                    return client.clone();
+                }
+            }
+        }
+        let built = build_http_client_with_proxy(user_agent, proxy_opt)
+            .unwrap_or_else(|_| self.http_client.clone());
+        *self.h2_client_cache.write().await = Some((key, Instant::now(), built.clone()));
+        built
+    }
+
+    /// Returns a warm search gateway client (with zstd + gzip decompression) keyed by `user_agent`.
+    async fn get_search_client(&self, user_agent: &str) -> Result<Client> {
+        {
+            let guard = self.search_client_cache.read().await;
+            if let Some((cached_key, ts, client)) = guard.as_ref() {
+                if cached_key == user_agent && ts.elapsed() < HTTP_CLIENT_CACHE_TTL {
+                    return Ok(client.clone());
+                }
+            }
+        }
+        let built = crate::search_gateway::build_search_client(user_agent)?;
+        *self.search_client_cache.write().await =
+            Some((user_agent.to_string(), Instant::now(), built.clone()));
+        Ok(built)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineSnapshot> {
@@ -263,8 +379,11 @@ impl DownloadManager {
             .await;
 
         *self.settings.write().await = next.clone();
-        // Invalidate cached disk free space so updated download_dir/cache_dir reflects immediately
+        // Invalidate cached disk space & HTTP client pools so updated UA/proxy/dirs apply immediately
         *self.disk_space_cache.write().await = (None, 0, 0);
+        *self.parallel_client_cache.write().await = None;
+        *self.h2_client_cache.write().await = None;
+        *self.search_client_cache.write().await = None;
         self.emit_snapshot().await;
         Ok(next)
     }
@@ -272,7 +391,7 @@ impl DownloadManager {
     /// Queries the passwordless aggregated search gateway (`POST /search`) from the desktop backend.
     pub async fn search_resources(&self, req: PanSearchRequest) -> Result<PanSearchResponse> {
         let settings = self.settings.read().await.clone();
-        let client = crate::search_gateway::build_search_client(&settings.user_agent)?;
+        let client = self.get_search_client(&settings.user_agent).await?;
         crate::search_gateway::search_gateway(
             &client,
             &settings.search_api_url,
@@ -289,7 +408,7 @@ impl DownloadManager {
         req: PanTestConnectionRequest,
     ) -> Result<PanTestConnectionResponse> {
         let settings = self.settings.read().await.clone();
-        let client = crate::search_gateway::build_search_client(&settings.user_agent)?;
+        let client = self.get_search_client(&settings.user_agent).await?;
         crate::search_gateway::test_search_gateway(&client, &req).await
     }
 
@@ -337,8 +456,9 @@ impl DownloadManager {
 
         let mut verified_url = normalized_new.clone();
         if existing.kind == TaskKind::Http {
-            let client = build_parallel_download_client(&settings.user_agent, proxy_opt)
-                .unwrap_or_else(|_| self.http_client.clone());
+            let client = self
+                .get_parallel_client(&settings.user_agent, proxy_opt)
+                .await;
             let mut probe_headers = merged_headers.clone();
             let (eff_url, used_cf) =
                 resolve_accelerated_url(&normalized_new, &mut probe_headers, &settings);
@@ -477,8 +597,7 @@ impl DownloadManager {
             .ok_or_else(|| anyhow!("未找到对应的 WebDAV 挂载配置"))?;
         let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
             .then_some(settings.bt_proxy_url.trim());
-        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
-            .unwrap_or_else(|_| self.http_client.clone());
+        let client = self.get_h2_client(&settings.user_agent, proxy_opt).await;
         list_webdav_directory(&client, &profile, &req.path).await
     }
 
@@ -487,8 +606,7 @@ impl DownloadManager {
         let settings = self.settings.read().await.clone();
         let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
             .then_some(settings.bt_proxy_url.trim());
-        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
-            .unwrap_or_else(|_| self.http_client.clone());
+        let client = self.get_h2_client(&settings.user_agent, proxy_opt).await;
         list_webdav_directory(&client, &profile, "/").await
     }
 
@@ -545,8 +663,7 @@ impl DownloadManager {
         let settings = self.settings.read().await.clone();
         let proxy_opt = (!settings.bt_proxy_url.trim().is_empty())
             .then_some(settings.bt_proxy_url.trim());
-        let client = build_http_client_with_proxy(&settings.user_agent, proxy_opt)
-            .unwrap_or_else(|_| self.http_client.clone());
+        let client = self.get_h2_client(&settings.user_agent, proxy_opt).await;
         inspect_playlist(
             &client,
             url,
@@ -566,6 +683,35 @@ impl DownloadManager {
                 .then_with(|| b.created_at.cmp(&a.created_at))
         });
         items
+    }
+
+    /// Zero-clone lightweight stats for high-frequency extension `/api/ping` health checks
+    /// (skips cloning the task list and skips disk free-space syscalls).
+    pub async fn quick_stats(&self) -> QuickBridgeStats {
+        let mut active_count = 0u32;
+        let mut download_speed = 0u64;
+        {
+            let map = self.tasks.read().await;
+            for t in map.values() {
+                if matches!(t.status, TaskStatus::Downloading | TaskStatus::FetchingMeta) {
+                    active_count += 1;
+                    download_speed = download_speed.saturating_add(t.download_speed);
+                }
+            }
+        }
+        let cf_worker_active = {
+            let settings = self.settings.read().await;
+            !settings.cf_worker_url.trim().is_empty() && settings.cf_worker_mode != "off"
+        };
+        let (_, dht_peers) = self.bt_engine.dht_status();
+        let bt_engine_name = self.bt_engine.engine_name().to_string();
+        QuickBridgeStats {
+            active_count,
+            download_speed,
+            dht_peers,
+            bt_engine_name,
+            cf_worker_active,
+        }
     }
 
     async fn cached_disk_free_bytes(&self, download_dir: &str, cache_dir: &str) -> (u64, u64) {
@@ -1431,8 +1577,9 @@ impl DownloadManager {
             } else {
                 Some(custom_proxy)
             };
-            let tool_client = build_http_client_with_proxy(&settings_snap.user_agent, custom_proxy_opt)
-                .unwrap_or_else(|_| mgr.http_client.clone());
+            let tool_client = mgr
+                .get_h2_client(&settings_snap.user_agent, custom_proxy_opt)
+                .await;
 
             let result = run_ytdlp_download(
                 tool_client,
@@ -1487,6 +1634,7 @@ impl DownloadManager {
                             t.eta_seconds = None;
                             t.status_note = None;
                             t.segments.clear();
+                            t.headers.clear();
                             t.status = TaskStatus::Completed;
                             t.progress = 100.0;
                             t.completed_at = Some(ts);
@@ -1606,8 +1754,9 @@ impl DownloadManager {
             } else {
                 Some(custom_proxy)
             };
-            let hls_client = build_parallel_download_client(&settings_snap.user_agent, custom_proxy_opt)
-                .unwrap_or_else(|_| mgr.http_client.clone());
+            let hls_client = mgr
+                .get_parallel_client(&settings_snap.user_agent, custom_proxy_opt)
+                .await;
             let ffmpeg_bin = find_ffmpeg_binary(mgr.bundled_bin_hint.as_deref(), &mgr.data_dir);
             let result = run_hls_download(
                 hls_client,
@@ -1654,6 +1803,8 @@ impl DownloadManager {
                             t.downloaded_bytes = total_bytes;
                             t.download_speed = 0;
                             t.eta_seconds = None;
+                            t.segments.clear();
+                            t.headers.clear();
                             t.status = TaskStatus::Completed;
                             t.progress = 100.0;
                             t.completed_at = Some(ts);
@@ -1715,16 +1866,13 @@ impl DownloadManager {
                 Some(custom_proxy)
             };
 
-            // Build a fresh IDM/MDM-grade parallel HTTP/1.1 multi-TCP client per task!
-            // 1. Automatically captures live Windows/macOS system proxy changes (Clash/v2rayN) without app restart.
-            // 2. Forces 16 threads = 16 independent TCP sockets (avoiding HTTP/2 single-socket multiplexing stalls).
-            // 3. HTTP/2 fallback client is built LAZILY only if HTTP/1.1 fails -> saves ~25ms on every task start!
-            let mut active_client =
-                build_parallel_download_client(&settings_snap.user_agent, custom_proxy_opt)
-                    .unwrap_or_else(|_| mgr.http_client.clone());
+            // Reuse warm IDM/MDM-grade parallel HTTP/1.1 multi-TCP client pool (zero TLS-config rebuilds
+            // per task while still refreshing on settings changes or TTL for Clash/v2rayN proxy switches).
+            let mut active_client = mgr
+                .get_parallel_client(&settings_snap.user_agent, custom_proxy_opt)
+                .await;
             let ua_for_h2 = settings_snap.user_agent.clone();
             let proxy_for_h2 = custom_proxy_opt.map(|s| s.to_string());
-            let fallback_base = mgr.http_client.clone();
 
             let normalized_origin = normalize_special_download_url(&task.source);
             let mut custom_headers = task.headers.clone();
@@ -1743,7 +1891,7 @@ impl DownloadManager {
             let probe_with_cf_fallback = |h1_client: Client,
                                           ua_h2: String,
                                           proxy_h2: Option<String>,
-                                          base_h2: Client,
+                                          mgr_h2: Arc<DownloadManager>,
                                           eff_url: String,
                                           orig_url: String,
                                           is_accel: bool,
@@ -1763,9 +1911,9 @@ impl DownloadManager {
                         {
                             Ok(direct) => Ok((direct, false, h1_client)),
                             Err(_) => {
-                                let h2_client =
-                                    build_http_client_with_proxy(&ua_h2, proxy_h2.as_deref())
-                                        .unwrap_or(base_h2);
+                                let h2_client = mgr_h2
+                                    .get_h2_client(&ua_h2, proxy_h2.as_deref())
+                                    .await;
                                 let direct_h2 = probe_http_target(
                                     &h2_client,
                                     &orig_url,
@@ -1778,8 +1926,9 @@ impl DownloadManager {
                         }
                     }
                     Err(h1_err) => {
-                        let h2_client = build_http_client_with_proxy(&ua_h2, proxy_h2.as_deref())
-                            .unwrap_or(base_h2);
+                        let h2_client = mgr_h2
+                            .get_h2_client(&ua_h2, proxy_h2.as_deref())
+                            .await;
                         match probe_http_target(&h2_client, &eff_url, pref_name.as_deref(), &eff_hdrs)
                             .await
                         {
@@ -1832,7 +1981,7 @@ impl DownloadManager {
                             active_client.clone(),
                             ua_for_h2.clone(),
                             proxy_for_h2.clone(),
-                            fallback_base.clone(),
+                            mgr.clone(),
                             effective_source.clone(),
                             normalized_origin.clone(),
                             accelerated,
@@ -1874,7 +2023,7 @@ impl DownloadManager {
                         active_client.clone(),
                         ua_for_h2.clone(),
                         proxy_for_h2.clone(),
-                        fallback_base.clone(),
+                        mgr.clone(),
                         effective_source.clone(),
                         normalized_origin.clone(),
                         accelerated,
@@ -2166,6 +2315,7 @@ impl DownloadManager {
                             t.download_speed = 0;
                             t.eta_seconds = None;
                             t.segments = final_segments;
+                            t.headers.clear();
                             t.status = TaskStatus::Completed;
                             t.status_note = None;
                             t.progress = 100.0;
@@ -2423,15 +2573,30 @@ impl DownloadManager {
     fn spawn_ticker(mgr: Arc<Self>) {
         tokio::spawn(async move {
             // Event-driven idle sleep (0 wakeups while idle, 30s gentle disk refresh) + snappy 333ms active tick!
+            // Also hibernates the BT backend (aria2c/librqbit) after 5 minutes with zero active/queued/seeding BT tasks.
+            const BT_IDLE_HIBERNATE: Duration = Duration::from_secs(300);
             let mut tick_count = 0u64;
+            let mut bt_idle_since: Option<Instant> = None;
 
             loop {
                 let has_http = !mgr.http_runtimes.read().await.is_empty();
-                let (has_active_any, has_active_bt) = {
+                let (has_active_any, has_active_bt, has_any_bt_work) = {
                     let map = mgr.tasks.read().await;
                     let mut any = false;
-                    let mut bt = false;
+                    let mut active_bt = false;
+                    let mut any_bt_work = false;
                     for t in map.values() {
+                        if t.kind == TaskKind::Torrent
+                            && matches!(
+                                t.status,
+                                TaskStatus::Downloading
+                                    | TaskStatus::FetchingMeta
+                                    | TaskStatus::Queued
+                                    | TaskStatus::Seeding
+                            )
+                        {
+                            any_bt_work = true;
+                        }
                         if matches!(
                             t.status,
                             TaskStatus::Downloading
@@ -2440,12 +2605,25 @@ impl DownloadManager {
                         ) {
                             any = true;
                             if t.kind == TaskKind::Torrent {
-                                bt = true;
+                                active_bt = true;
                             }
                         }
                     }
-                    (any, bt && mgr.bt_engine.is_started())
+                    (any, active_bt && mgr.bt_engine.is_started(), any_bt_work)
                 };
+
+                // Track BT idle duration and hibernate aria2c/librqbit after 5 min of inactivity
+                if mgr.bt_engine.is_started() && !has_any_bt_work {
+                    let idle_start = *bt_idle_since.get_or_insert_with(Instant::now);
+                    if idle_start.elapsed() >= BT_IDLE_HIBERNATE {
+                        if mgr.suspend_bt_if_idle().await {
+                            bt_idle_since = None;
+                        }
+                    }
+                } else {
+                    bt_idle_since = None;
+                }
+
                 let is_active = has_http || has_active_any;
 
                 if !is_active {
@@ -2571,6 +2749,7 @@ impl DownloadManager {
                                 } else if snap.finished {
                                     t.error_message = None;
                                     t.status_note = None;
+                                    t.headers.clear();
                                     if t.completed_at.is_none() {
                                         t.completed_at = Some(now_ms());
                                     }
@@ -2613,12 +2792,12 @@ impl DownloadManager {
                     }
                 }
 
-                // Offload SQLite writes to blocking pool so Tokio workers never stall on disk fsync
+                // Offload SQLite writes to blocking pool in ONE atomic transaction with stale-write guard
                 if !dirty_for_db.is_empty() {
                     let store = mgr.store.clone();
                     tokio::task::spawn_blocking(move || {
-                        for task in dirty_for_db {
-                            let _ = store.upsert_task(&task);
+                        if let Err(e) = store.upsert_tasks_batch(&dirty_for_db) {
+                            warn!("batch SQLite checkpoint failed: {e}");
                         }
                     });
                 }

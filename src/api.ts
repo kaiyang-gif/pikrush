@@ -61,6 +61,12 @@ async function httpJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  async notifyFrontendReady(): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("frontend_ready");
+    }
+  },
+
   async getSnapshot(): Promise<EngineSnapshot> {
     if (isTauriRuntime()) {
       return tauriInvoke<EngineSnapshot>("get_snapshot");

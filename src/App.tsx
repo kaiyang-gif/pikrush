@@ -331,6 +331,9 @@ export const App: React.FC = () => {
       }
     });
 
+    // Signal Rust backend that open-torrent-file & clipboard-link-detected listeners are mounted
+    void api.notifyFrontendReady().catch(() => {});
+
     return () => {
       mounted = false;
       if (updateTimer) clearTimeout(updateTimer);

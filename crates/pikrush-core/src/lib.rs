@@ -12,7 +12,9 @@ pub mod updater;
 pub mod webdav;
 pub mod ytdlp_engine;
 
-pub use manager::{classify_source, extract_clipboard_download_links, DownloadManager};
+pub use manager::{
+    classify_source, extract_clipboard_download_links, DownloadManager, QuickBridgeStats,
+};
 pub use model::{
     AddTaskRequest, AddTorrentBytesRequest, DownloadTask, DuplicatePolicy, DuplicateTaskMatch,
     EngineSettings, EngineSnapshot, ExtractArchiveResult, FileChecksumResult, GlobalStats,
@@ -3299,6 +3301,125 @@ sys.exit(2)
         }
         let fp = done_path.expect("webdav download did not complete");
         assert_eq!(tokio::fs::read(fp).await.unwrap(), *dav_file_bytes);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_storage_batch_upsert_stale_guard_and_quick_stats() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("batch_guard.db");
+        let store = crate::storage::TaskStore::open(&db_path).unwrap();
+
+        let mut completed = DownloadTask {
+            id: "task-completed-1".into(),
+            kind: TaskKind::Http,
+            name: "archive.zip".into(),
+            source: "https://example.com/archive.zip".into(),
+            save_dir: tmp.path().to_string_lossy().to_string(),
+            file_path: Some(tmp.path().join("archive.zip").to_string_lossy().to_string()),
+            temp_path: None,
+            status: TaskStatus::Completed,
+            total_bytes: 1024,
+            downloaded_bytes: 1024,
+            uploaded_bytes: 0,
+            download_speed: 0,
+            upload_speed: 0,
+            progress: 100.0,
+            eta_seconds: None,
+            threads: 8,
+            supports_range: true,
+            peers_live: 0,
+            peers_seen: 0,
+            info_hash: None,
+            error_message: None,
+            status_note: None,
+            retry_count: 0,
+            max_retries: 3,
+            priority: 0,
+            download_subtitles: false,
+            embed_thumbnail: false,
+            headers: std::collections::HashMap::new(),
+            audio_url: None,
+            quality: None,
+            segments: Vec::new(),
+            files: Vec::new(),
+            created_at: 1_000,
+            updated_at: 5_000,
+            completed_at: Some(5_000),
+        };
+        store.upsert_task(&completed).unwrap();
+
+        // Simulate a stale background checkpoint with an earlier timestamp or regressing Completed -> Downloading
+        let mut stale_checkpoint = completed.clone();
+        stale_checkpoint.status = TaskStatus::Downloading;
+        stale_checkpoint.downloaded_bytes = 512;
+        stale_checkpoint.progress = 50.0;
+        stale_checkpoint.updated_at = 4_900;
+
+        let mut regressing_checkpoint = completed.clone();
+        regressing_checkpoint.status = TaskStatus::Downloading;
+        regressing_checkpoint.downloaded_bytes = 900;
+        regressing_checkpoint.updated_at = 6_000;
+
+        let mut active_task = completed.clone();
+        active_task.id = "task-active-2".into();
+        active_task.status = TaskStatus::Downloading;
+        active_task.downloaded_bytes = 256;
+        active_task.progress = 25.0;
+        active_task.updated_at = 5_100;
+
+        store
+            .upsert_tasks_batch(&[stale_checkpoint, active_task.clone()])
+            .unwrap();
+        store.upsert_tasks_batch(&[regressing_checkpoint]).unwrap();
+
+        let loaded = store.load_all_tasks().unwrap();
+        let t1 = loaded.iter().find(|t| t.id == "task-completed-1").unwrap();
+        assert_eq!(
+            t1.status,
+            TaskStatus::Completed,
+            "batch checkpoint must never regress Completed back to Downloading"
+        );
+        assert_eq!(t1.downloaded_bytes, 1024);
+
+        let t2 = loaded.iter().find(|t| t.id == "task-active-2").unwrap();
+        assert_eq!(
+            t2.status,
+            TaskStatus::Paused,
+            "load_all_tasks normalizes interrupted Downloading rows to Paused"
+        );
+        assert_eq!(t2.downloaded_bytes, 256);
+
+        // Verify quick_stats() returns zero-clone metrics matching engine state
+        completed.updated_at = 7_000;
+        store.upsert_tasks_batch(&[completed]).unwrap();
+        let mgr = DownloadManager::new(tmp.path().join("mgr-data")).await.unwrap();
+        let qs = mgr.quick_stats().await;
+        assert_eq!(qs.active_count, 0);
+        assert_eq!(qs.download_speed, 0);
+        assert!(!mgr.is_bt_started(), "BT backend must stay dormant on cold start");
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_bt_backend_idle_hibernate_and_rewake() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = DownloadManager::new(tmp.path().join("bt-hib-data")).await.unwrap();
+        assert!(!mgr.is_bt_started());
+
+        // Wake BT backend on demand
+        mgr.ensure_bt_ready().await.unwrap();
+        assert!(mgr.is_bt_started(), "BT backend should be active after ensure_bt_ready()");
+
+        // Hibernate when idle (no active/queued/seeding BT tasks)
+        let hibernated = mgr.suspend_bt_if_idle().await;
+        assert!(hibernated, "suspend_bt_if_idle() should shut down idle BT backend");
+        assert!(!mgr.is_bt_started(), "BT backend should be dormant after hibernation");
+
+        // Re-wake seamlessly on next demand
+        mgr.ensure_bt_ready().await.unwrap();
+        assert!(mgr.is_bt_started(), "BT backend should seamlessly re-wake after hibernation");
 
         mgr.shutdown().await;
     }

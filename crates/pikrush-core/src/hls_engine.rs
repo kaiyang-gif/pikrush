@@ -230,36 +230,54 @@ pub async fn run_hls_download(
     let staged_stitched = temp_dir.join(format!("stitched.{raw_ext}"));
 
     let worker_count = (threads.clamp(1, 32) as usize).min(total_segs.max(1));
-    let max_ram_bytes = (settings.disk_cache_mb.clamp(32, 512) as usize) * 1024 * 1024;
+    let max_ram_bytes = (settings.disk_cache_mb.clamp(16, 512) as usize) * 1024 * 1024;
+    // Tighter channel capacity + explicit RAM backpressure budget prevents 4K HLS segments from
+    // piling up hundreds of MiB inside channel queues when a head-of-line segment stalls.
+    let chan_cap = worker_count.clamp(4, 16);
+    const RAM_UNIT_BYTES: usize = 64 * 1024;
+    let total_ram_permits = (max_ram_bytes / RAM_UNIT_BYTES).max(64);
+    let ram_budget = Arc::new(tokio::sync::Semaphore::new(total_ram_permits));
+    let next_write_idx_shared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (seg_tx, mut seg_rx) =
-        tokio::sync::mpsc::channel::<(usize, bytes::Bytes)>((worker_count * 2).clamp(8, 64));
+        tokio::sync::mpsc::channel::<(usize, bytes::Bytes, u32)>(chan_cap);
 
     // Dedicated in-order streaming stitcher: writes segments sequentially straight from RAM
     // into ONE output file as soon as `next_write_idx` arrives (spilling to disk only if
     // out-of-order reorder buffer exceeds `disk_cache_mb`).
     let stitched_for_writer = staged_stitched.clone();
     let spill_dir = temp_dir.clone();
+    let ram_budget_writer = ram_budget.clone();
+    let next_write_for_writer = next_write_idx_shared.clone();
     let writer_handle = tokio::spawn(async move {
         let out_file = tokio::fs::File::create(&stitched_for_writer).await?;
-        let mut out = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
-        let mut pending: std::collections::BTreeMap<usize, HlsBufferedChunk> =
+        let mut out = BufWriter::with_capacity(2 * 1024 * 1024, out_file);
+        let mut pending: std::collections::BTreeMap<usize, (HlsBufferedChunk, u32)> =
             std::collections::BTreeMap::new();
         let mut buffered_ram = 0usize;
         let mut next_write_idx = 0usize;
         let mut total_written = 0u64;
 
-        while let Some((idx, data)) = seg_rx.recv().await {
+        while let Some((idx, data, permits)) = seg_rx.recv().await {
             if idx == next_write_idx {
                 out.write_all(&data).await?;
                 total_written += data.len() as u64;
+                drop(data);
+                if permits > 0 {
+                    ram_budget_writer.add_permits(permits as usize);
+                }
                 next_write_idx += 1;
+                next_write_for_writer.store(next_write_idx, Ordering::Release);
 
-                while let Some(chunk) = pending.remove(&next_write_idx) {
+                while let Some((chunk, p_held)) = pending.remove(&next_write_idx) {
                     match chunk {
                         HlsBufferedChunk::Ram(b) => {
                             buffered_ram = buffered_ram.saturating_sub(b.len());
                             out.write_all(&b).await?;
                             total_written += b.len() as u64;
+                            drop(b);
+                            if p_held > 0 {
+                                ram_budget_writer.add_permits(p_held as usize);
+                            }
                         }
                         HlsBufferedChunk::Spilled(p) => {
                             let spilled = tokio::fs::read(&p).await?;
@@ -269,23 +287,32 @@ pub async fn run_hls_download(
                         }
                     }
                     next_write_idx += 1;
+                    next_write_for_writer.store(next_write_idx, Ordering::Release);
                 }
             } else if buffered_ram.saturating_add(data.len()) <= max_ram_bytes {
                 buffered_ram += data.len();
-                pending.insert(idx, HlsBufferedChunk::Ram(data));
+                pending.insert(idx, (HlsBufferedChunk::Ram(data), permits));
             } else {
                 let spill_path = spill_dir.join(format!("{idx:06}.seg"));
                 tokio::fs::write(&spill_path, &data).await?;
-                pending.insert(idx, HlsBufferedChunk::Spilled(spill_path));
+                drop(data);
+                if permits > 0 {
+                    ram_budget_writer.add_permits(permits as usize);
+                }
+                pending.insert(idx, (HlsBufferedChunk::Spilled(spill_path), 0));
             }
         }
 
         // Drain any remaining ordered segments
-        while let Some(chunk) = pending.remove(&next_write_idx) {
+        while let Some((chunk, p_held)) = pending.remove(&next_write_idx) {
             match chunk {
                 HlsBufferedChunk::Ram(b) => {
                     out.write_all(&b).await?;
                     total_written += b.len() as u64;
+                    drop(b);
+                    if p_held > 0 {
+                        ram_budget_writer.add_permits(p_held as usize);
+                    }
                 }
                 HlsBufferedChunk::Spilled(p) => {
                     let spilled = tokio::fs::read(&p).await?;
@@ -295,12 +322,14 @@ pub async fn run_hls_download(
                 }
             }
             next_write_idx += 1;
+            next_write_for_writer.store(next_write_idx, Ordering::Release);
         }
 
         out.flush().await?;
         Ok::<(usize, u64), anyhow::Error>((next_write_idx, total_written))
     });
 
+    const HLS_HEDGE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
     let shared_urls = Arc::new(all_urls);
     let shared_headers = Arc::new(headers);
     let shared_settings = Arc::new(settings);
@@ -315,9 +344,11 @@ pub async fn run_hls_download(
         let headers = shared_headers.clone();
         let settings = shared_settings.clone();
         let next_seg_idx = next_seg_idx.clone();
+        let next_write_obs = next_write_idx_shared.clone();
         let completed_segs = completed_segs.clone();
         let abort_flag = abort_flag.clone();
         let seg_tx = seg_tx.clone();
+        let ram_budget_w = ram_budget.clone();
         let progress = progress.clone();
         let rate_limiter = rate_limiter.clone();
         let mut cancel_rx = cancel_rx.clone();
@@ -343,15 +374,51 @@ pub async fn run_hls_download(
                         return Ok(false);
                     }
 
+                    // Hedged request for head-of-line segments: if a critical front segment stalls
+                    // past 5s on a congested CDN socket, launch a racing second request immediately.
+                    let is_head_of_line =
+                        idx <= next_write_obs.load(Ordering::Acquire).saturating_add(4);
                     let fetch_fut = async {
-                        let r = apply_custom_headers(client.get(&eff_seg_url), &seg_headers)
-                            .send()
-                            .await?;
-                        if !r.status().is_success() {
-                            return Err(anyhow!("HTTP {}", r.status()));
+                        let primary = async {
+                            let r = apply_custom_headers(client.get(&eff_seg_url), &seg_headers)
+                                .send()
+                                .await?;
+                            if !r.status().is_success() {
+                                return Err(anyhow!("HTTP {}", r.status()));
+                            }
+                            let b = r.bytes().await?;
+                            Ok::<bytes::Bytes, anyhow::Error>(b)
+                        };
+                        if !is_head_of_line {
+                            return primary.await;
                         }
-                        let b = r.bytes().await?;
-                        Ok::<bytes::Bytes, anyhow::Error>(b)
+                        tokio::pin!(primary);
+                        tokio::select! {
+                            r = &mut primary => r,
+                            _ = tokio::time::sleep(HLS_HEDGE_DELAY) => {
+                                let hedge = async {
+                                    let r = apply_custom_headers(client.get(&eff_seg_url), &seg_headers)
+                                        .send()
+                                        .await?;
+                                    if !r.status().is_success() {
+                                        return Err(anyhow!("HTTP {}", r.status()));
+                                    }
+                                    let b = r.bytes().await?;
+                                    Ok::<bytes::Bytes, anyhow::Error>(b)
+                                };
+                                tokio::pin!(hedge);
+                                tokio::select! {
+                                    r1 = &mut primary => match r1 {
+                                        Ok(b) => Ok(b),
+                                        Err(_) => hedge.await,
+                                    },
+                                    r2 = &mut hedge => match r2 {
+                                        Ok(b) => Ok(b),
+                                        Err(_) => primary.await,
+                                    },
+                                }
+                            }
+                        }
                     };
 
                     let res = tokio::select! {
@@ -375,7 +442,27 @@ pub async fn run_hls_download(
                             let done = completed_segs.fetch_add(1, Ordering::Relaxed) + 1;
                             let est_total = (dl as f64 / done as f64 * total_segs as f64) as u64;
                             progress.total_bytes.store(est_total.max(dl), Ordering::Relaxed);
-                            if seg_tx.send((idx, bytes)).await.is_err() {
+
+                            // Acquire RAM backpressure permits (never deadlock on head-of-line segment!)
+                            let is_front_now =
+                                idx <= next_write_obs.load(Ordering::Acquire).saturating_add(1);
+                            let permits_needed = if is_front_now {
+                                0u32
+                            } else {
+                                ((bytes.len() + RAM_UNIT_BYTES - 1) / RAM_UNIT_BYTES)
+                                    .clamp(1, (total_ram_permits / 2).max(1)) as u32
+                            };
+                            if permits_needed > 0 {
+                                match ram_budget_w.acquire_many(permits_needed).await {
+                                    Ok(permit) => permit.forget(),
+                                    Err(_) => return Err(anyhow!("HLS 内存背压通道已关闭")),
+                                }
+                            }
+
+                            if seg_tx.send((idx, bytes, permits_needed)).await.is_err() {
+                                if permits_needed > 0 {
+                                    ram_budget_w.add_permits(permits_needed as usize);
+                                }
                                 return Err(anyhow!("HLS 写入通道已关闭"));
                             }
                             break;

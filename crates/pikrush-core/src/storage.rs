@@ -216,6 +216,107 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Persists multiple periodic progress checkpoints in a single SQLite transaction.
+    /// Guards against stale background writes overwriting newer terminal/paused states.
+    pub fn upsert_tasks_batch(&self, tasks: &[DownloadTask]) -> Result<()> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO tasks (
+                    id, kind, name, source, save_dir, file_path, temp_path, status,
+                    total_bytes, downloaded_bytes, uploaded_bytes, threads,
+                    supports_range, segments_json, files_json, info_hash,
+                    headers_json, audio_url, quality,
+                    priority, download_subtitles, embed_thumbnail,
+                    retry_count, max_retries, error_message,
+                    created_at, updated_at, completed_at
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16,
+                    ?17, ?18, ?19,
+                    ?20, ?21, ?22,
+                    ?23, ?24, ?25,
+                    ?26, ?27, ?28
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    name = excluded.name,
+                    source = excluded.source,
+                    save_dir = excluded.save_dir,
+                    file_path = excluded.file_path,
+                    temp_path = excluded.temp_path,
+                    status = excluded.status,
+                    total_bytes = excluded.total_bytes,
+                    downloaded_bytes = excluded.downloaded_bytes,
+                    uploaded_bytes = excluded.uploaded_bytes,
+                    threads = excluded.threads,
+                    supports_range = excluded.supports_range,
+                    segments_json = excluded.segments_json,
+                    files_json = excluded.files_json,
+                    info_hash = excluded.info_hash,
+                    headers_json = excluded.headers_json,
+                    audio_url = excluded.audio_url,
+                    quality = excluded.quality,
+                    priority = excluded.priority,
+                    download_subtitles = excluded.download_subtitles,
+                    embed_thumbnail = excluded.embed_thumbnail,
+                    retry_count = excluded.retry_count,
+                    max_retries = excluded.max_retries,
+                    error_message = excluded.error_message,
+                    updated_at = excluded.updated_at,
+                    completed_at = excluded.completed_at
+                WHERE excluded.updated_at >= tasks.updated_at
+                  AND (tasks.status != '"completed"' OR excluded.status = '"completed"')
+                "#,
+            )?;
+            for task in tasks {
+                let kind_str = serde_json::to_string(&task.kind)?;
+                let status_str = serde_json::to_string(&task.status)?;
+                let segments_json = serde_json::to_string(&task.segments)?;
+                let files_json = serde_json::to_string(&task.files)?;
+                let headers_json = serde_json::to_string(&task.headers)?;
+                stmt.execute(params![
+                    task.id,
+                    kind_str,
+                    task.name,
+                    task.source,
+                    task.save_dir,
+                    task.file_path,
+                    task.temp_path,
+                    status_str,
+                    task.total_bytes as i64,
+                    task.downloaded_bytes as i64,
+                    task.uploaded_bytes as i64,
+                    task.threads,
+                    if task.supports_range { 1 } else { 0 },
+                    segments_json,
+                    files_json,
+                    task.info_hash,
+                    headers_json,
+                    task.audio_url,
+                    task.quality,
+                    task.priority,
+                    if task.download_subtitles { 1 } else { 0 },
+                    if task.embed_thumbnail { 1 } else { 0 },
+                    task.retry_count,
+                    task.max_retries,
+                    task.error_message,
+                    task.created_at,
+                    task.updated_at,
+                    task.completed_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_task(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;

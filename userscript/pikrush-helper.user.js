@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PikRush 黑金视频嗅探与高速下载助手（免开发者模式）
 // @namespace    https://github.com/kaiyang-gif/pikrush
-// @version      1.0.0
+// @version      1.0.1
 // @description  无需开启浏览器开发者模式！100% 兼容 YouTube Trusted Types 安全策略，精准锁定当前播放视频最高画质（YouTube 4K/1080P/M4A 抗风控解析、抖音无水印、B站 4K、HLS、MP4），智能屏蔽推荐与广告视频；精准接管真实文件直链与磁力链接。
 // @author       PikRush
 // @match        *://*/*
@@ -1676,7 +1676,14 @@
     return best;
   }
 
+  let observedVideoEl = null;
+  const videoResizeObserver =
+    typeof ResizeObserver === "function"
+      ? new ResizeObserver(() => schedulePositionUpdate())
+      : null;
+
   function updatePosition() {
+    if (document.hidden) return;
     if (location.href !== lastHref) handleRouteChange();
     if (!showFloatingBar || !document.body || document.fullscreenElement) {
       if (hostEl) hostEl.style.display = "none";
@@ -1686,6 +1693,11 @@
 
     const v = findPrimaryVideo();
     activeVideo = v;
+    if (videoResizeObserver && v !== observedVideoEl) {
+      if (observedVideoEl) videoResizeObserver.unobserve(observedVideoEl);
+      if (v) videoResizeObserver.observe(v);
+      observedVideoEl = v;
+    }
 
     if (!v) {
       if (hostEl && !dropdownOpen) hostEl.style.display = "none";
@@ -2335,27 +2347,102 @@
       bridgeOnline = Boolean(ping.ok);
       if (ping.ok) {
         const eng = ping.data?.bt_engine === "aria2" ? "aria2 加密引擎" : "DHT 引擎";
-        showToast(`✓ PikRush v${ping.data?.version || "1.0.0"} 已连接（${eng}）`);
+        showToast(`✓ PikRush v${ping.data?.version || "1.0.1"} 已连接（${eng}）`);
       } else {
         showToast("未连接到 PikRush 桌面端，请确认客户端正在运行", true);
       }
     });
   }
 
+  let posRafPending = false;
+  const schedulePositionUpdate = () => {
+    if (posRafPending || document.hidden) return;
+    posRafPending = true;
+    requestAnimationFrame(() => {
+      posRafPending = false;
+      updatePosition();
+    });
+  };
+
   const startPolling = () => {
     refreshBridgeStatus(true);
+    let linkScanTimer = null;
+    const scheduleScan = () => {
+      if (document.hidden || linkScanTimer) return;
+      linkScanTimer = setTimeout(() => {
+        linkScanTimer = null;
+        if (!document.hidden) {
+          scanPageGlobals();
+          scanFileLinks();
+        }
+      }, 650);
+    };
+
     setTimeout(() => {
-      scanPageGlobals();
-      scanFileLinks();
+      if (!document.hidden) {
+        scanPageGlobals();
+        scanFileLinks();
+        updatePosition();
+      }
     }, 350);
+
+    if (document.body && typeof MutationObserver === "function") {
+      const mo = new MutationObserver((mutations) => {
+        if (document.hidden) return;
+        let sawDomChange = false;
+        let sawVideo = false;
+        for (let i = 0; i < mutations.length; i++) {
+          const added = mutations[i].addedNodes;
+          for (let j = 0; j < added.length; j++) {
+            const n = added[j];
+            if (n.nodeType !== 1) continue;
+            if (n.tagName === "VIDEO" || (n.querySelector && n.querySelector("video"))) {
+              sawVideo = true;
+            }
+            if (n.tagName === "A" || n.childElementCount > 0) {
+              sawDomChange = true;
+            }
+            if (sawVideo && sawDomChange) break;
+          }
+          if (sawVideo && sawDomChange) break;
+        }
+        if (sawVideo) schedulePositionUpdate();
+        if (sawDomChange) scheduleScan();
+      });
+      mo.observe(document.body, { childList: true, subtree: true });
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        refreshBridgeStatus(false);
+        scheduleScan();
+        schedulePositionUpdate();
+      }
+    });
+    document.addEventListener("play", schedulePositionUpdate, true);
+    document.addEventListener("loadedmetadata", schedulePositionUpdate, true);
+    window.addEventListener("scroll", schedulePositionUpdate, { passive: true });
+    window.addEventListener("resize", schedulePositionUpdate, { passive: true });
+
+    // Visibility-aware heartbeat: skips background tabs and avoids reflows on non-video pages
     setInterval(() => {
-      scanPageGlobals();
-      scanFileLinks();
-      if (!document.hidden) refreshBridgeStatus(false);
-    }, 2500);
-    window.addEventListener("scroll", updatePosition, { passive: true });
-    window.addEventListener("resize", updatePosition, { passive: true });
-    setInterval(updatePosition, 800);
+      if (document.hidden) return;
+      if (location.href !== lastHref) {
+        handleRouteChange();
+        scheduleScan();
+        schedulePositionUpdate();
+        return;
+      }
+      if (activeVideo || sortedMedia.length > 0 || document.getElementsByTagName("video").length > 0) {
+        updatePosition();
+      }
+    }, 1500);
+
+    setInterval(() => {
+      if (!document.hidden) {
+        refreshBridgeStatus(false);
+      }
+    }, 8000);
   };
 
   if (document.readyState === "loading") {

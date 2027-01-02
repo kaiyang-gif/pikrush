@@ -34,13 +34,27 @@ const reqHeadersCache = new Map();
 const bypassedUrls = new Set();
 const handledDownloadIds = new Set();
 
+let cachedSettings = null;
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local" && changes.pikrushSettings) {
+    cachedSettings = {
+      ...DEFAULT_SETTINGS,
+      ...(changes.pikrushSettings.newValue || {}),
+    };
+  }
+});
+
 async function getSettings() {
+  if (cachedSettings) return cachedSettings;
   const stored = await chrome.storage.local.get("pikrushSettings");
-  return { ...DEFAULT_SETTINGS, ...(stored.pikrushSettings || {}) };
+  cachedSettings = { ...DEFAULT_SETTINGS, ...(stored.pikrushSettings || {}) };
+  return cachedSettings;
 }
 
 async function saveSettings(next) {
   const merged = { ...(await getSettings()), ...next };
+  cachedSettings = merged;
   await chrome.storage.local.set({ pikrushSettings: merged });
   const tabs = await chrome.tabs.query({});
   for (const t of tabs) {
@@ -602,24 +616,23 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 // Only read cookies actually matching the target URL (never leak unrelated site cookies onto CDNs!)
 async function getCookieHeaderForUrl(targetUrl, refererUrl, isMediaStream) {
   const cookieMap = new Map();
-  const urlsToCheck = [targetUrl];
+  const urlsToCheck = new Set([targetUrl]);
   if (/(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/i.test(targetUrl)) {
-    urlsToCheck.push("https://www.youtube.com/", "https://youtube.com/");
+    urlsToCheck.add("https://www.youtube.com/");
+    urlsToCheck.add("https://youtube.com/");
   }
   // Only include referer cookies for same-site or protected video streams (e.g., Bilibili/Douyin/YouTube)
   if (isMediaStream && refererUrl && /^https?:\/\//i.test(refererUrl)) {
-    urlsToCheck.push(refererUrl);
+    urlsToCheck.add(refererUrl);
   } else if (refererUrl && sameRootSite(targetUrl, refererUrl)) {
-    urlsToCheck.push(refererUrl);
+    urlsToCheck.add(refererUrl);
   }
-  for (const u of urlsToCheck) {
-    try {
-      const list = await chrome.cookies.getAll({ url: u });
-      for (const c of list) {
-        cookieMap.set(c.name, c.value);
-      }
-    } catch {
-      // ignore
+  const lists = await Promise.all(
+    Array.from(urlsToCheck).map((u) => chrome.cookies.getAll({ url: u }).catch(() => []))
+  );
+  for (const list of lists) {
+    for (const c of list) {
+      cookieMap.set(c.name, c.value);
     }
   }
   if (cookieMap.size === 0) return "";
@@ -871,7 +884,7 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
         isMediaStream: false,
         focusWindow: true,
         promptConfirm: true,
-        timeoutMs: 1200,
+        timeoutMs: 1800,
       });
 
       await chrome.downloads.cancel(downloadItem.id).catch(() => {});

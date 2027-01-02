@@ -1301,7 +1301,8 @@ pub struct BtBackend {
     settings: RwLock<EngineSettings>,
     expected_aria2: AtomicBool,
     dht_enabled: AtomicBool,
-    inner: tokio::sync::OnceCell<BtBackendInner>,
+    inner: std::sync::RwLock<Option<Arc<BtBackendInner>>>,
+    init_lock: Mutex<()>,
 }
 
 impl BtBackend {
@@ -1319,7 +1320,8 @@ impl BtBackend {
             settings: RwLock::new(settings.clone()),
             expected_aria2: AtomicBool::new(expected_aria2),
             dht_enabled: AtomicBool::new(settings.enable_dht),
-            inner: tokio::sync::OnceCell::new(),
+            inner: std::sync::RwLock::new(None),
+            init_lock: Mutex::new(()),
         }
     }
 
@@ -1333,13 +1335,20 @@ impl BtBackend {
         Ok(backend)
     }
 
+    fn current_inner(&self) -> Option<Arc<BtBackendInner>> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn is_started(&self) -> bool {
-        self.inner.initialized()
+        self.current_inner().is_some()
     }
 
     pub async fn update_cached_settings(&self, next: &EngineSettings) {
         self.dht_enabled.store(next.enable_dht, Ordering::Relaxed);
-        if !self.inner.initialized() {
+        if !self.is_started() {
             let expected_aria2 =
                 next.use_aria2_bt && find_aria2c_binary(self.bundled_aria2_hint.as_deref()).is_some();
             self.expected_aria2.store(expected_aria2, Ordering::Relaxed);
@@ -1347,38 +1356,53 @@ impl BtBackend {
         *self.settings.write().await = next.clone();
     }
 
-    async fn ensure_started(&self) -> Result<&BtBackendInner> {
-        self.inner
-            .get_or_try_init(|| async {
-                let settings = self.settings.read().await.clone();
-                if settings.use_aria2_bt {
-                    match Aria2BtEngine::try_start(
-                        &self.data_dir,
-                        &settings,
-                        self.bundled_aria2_hint.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(aria2) => {
-                            let custom_proxy = (!settings.bt_proxy_url.trim().is_empty())
-                                .then(|| settings.bt_proxy_url.trim().to_string());
-                            self.expected_aria2.store(true, Ordering::Relaxed);
-                            return Ok(BtBackendInner::Aria2 {
-                                aria2: Arc::new(aria2),
-                                custom_proxy,
-                            });
-                        }
-                        Err(e) => {
-                            warn!("aria2c sidecar unavailable ({e}); falling back to built-in librqbit engine");
-                        }
-                    }
-                }
+    async fn ensure_started(&self) -> Result<Arc<BtBackendInner>> {
+        if let Some(existing) = self.current_inner() {
+            return Ok(existing);
+        }
+        let _guard = self.init_lock.lock().await;
+        if let Some(existing) = self.current_inner() {
+            return Ok(existing);
+        }
 
+        let settings = self.settings.read().await.clone();
+        let created = if settings.use_aria2_bt {
+            match Aria2BtEngine::try_start(
+                &self.data_dir,
+                &settings,
+                self.bundled_aria2_hint.as_deref(),
+            )
+            .await
+            {
+                Ok(aria2) => {
+                    let custom_proxy = (!settings.bt_proxy_url.trim().is_empty())
+                        .then(|| settings.bt_proxy_url.trim().to_string());
+                    self.expected_aria2.store(true, Ordering::Relaxed);
+                    Some(Arc::new(BtBackendInner::Aria2 {
+                        aria2: Arc::new(aria2),
+                        custom_proxy,
+                    }))
+                }
+                Err(e) => {
+                    warn!("aria2c sidecar unavailable ({e}); falling back to built-in librqbit engine");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let inner = match created {
+            Some(v) => v,
+            None => {
                 self.expected_aria2.store(false, Ordering::Relaxed);
                 let rqbit = crate::bt_engine::BtEngine::new(&self.data_dir, &settings).await?;
-                Ok(BtBackendInner::Rqbit(Arc::new(rqbit)))
-            })
-            .await
+                Arc::new(BtBackendInner::Rqbit(Arc::new(rqbit)))
+            }
+        };
+
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Some(inner.clone());
+        Ok(inner)
     }
 
     pub async fn ensure_ready(&self) -> Result<()> {
@@ -1386,9 +1410,31 @@ impl BtBackend {
         Ok(())
     }
 
+    /// Gracefully stops an idle BT backend (reclaiming aria2c/librqbit RAM while preserving aria2.session).
+    /// Returns `true` if a running backend was hibernated.
+    pub async fn suspend_if_idle(&self) -> bool {
+        let _guard = self.init_lock.lock().await;
+        let taken = self.inner.write().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(inner) = taken {
+            match inner.as_ref() {
+                BtBackendInner::Aria2 { aria2, .. } => {
+                    info!("BT backend idle timeout reached; gracefully hibernating aria2c sidecar to reclaim RAM");
+                    aria2.stop().await;
+                }
+                BtBackendInner::Rqbit(r) => {
+                    info!("BT backend idle timeout reached; hibernating librqbit session to reclaim RAM");
+                    r.stop().await;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn engine_name(&self) -> &'static str {
-        if let Some(inner) = self.inner.get() {
-            match inner {
+        if let Some(inner) = self.current_inner() {
+            match inner.as_ref() {
                 BtBackendInner::Aria2 { .. } => "aria2",
                 BtBackendInner::Rqbit(_) => "librqbit",
             }
@@ -1400,8 +1446,8 @@ impl BtBackend {
     }
 
     pub async fn apply_limits(&self, download_bps: u64, upload_bps: u64) {
-        if let Some(inner) = self.inner.get() {
-            match inner {
+        if let Some(inner) = self.current_inner() {
+            match inner.as_ref() {
                 BtBackendInner::Aria2 { aria2, .. } => {
                     aria2.apply_limits(download_bps, upload_bps).await
                 }
@@ -1411,8 +1457,8 @@ impl BtBackend {
     }
 
     pub fn dht_status(&self) -> (bool, u32) {
-        if let Some(inner) = self.inner.get() {
-            match inner {
+        if let Some(inner) = self.current_inner() {
+            match inner.as_ref() {
                 BtBackendInner::Aria2 { aria2, .. } => aria2.dht_status(),
                 BtBackendInner::Rqbit(r) => r.dht_status(),
             }
@@ -1436,7 +1482,8 @@ impl BtBackend {
         save_dir: &str,
         paused: bool,
     ) -> Result<BtTaskSnapshot> {
-        match self.ensure_started().await? {
+        let inner = self.ensure_started().await?;
+        match inner.as_ref() {
             BtBackendInner::Aria2 {
                 aria2,
                 custom_proxy,
@@ -1509,7 +1556,8 @@ impl BtBackend {
         paused: bool,
         only_files: Option<Vec<usize>>,
     ) -> Result<BtTaskSnapshot> {
-        match self.ensure_started().await? {
+        let inner = self.ensure_started().await?;
+        match inner.as_ref() {
             BtBackendInner::Aria2 { aria2, .. } => {
                 let known_ih = crate::bt_engine::parse_torrent_preview_bytes(&bytes, "upload.torrent")
                     .ok()
@@ -1538,15 +1586,16 @@ impl BtBackend {
         task_id: &str,
         only_files: &[usize],
     ) -> Result<BtTaskSnapshot> {
-        match self.ensure_started().await? {
+        let inner = self.ensure_started().await?;
+        match inner.as_ref() {
             BtBackendInner::Aria2 { aria2, .. } => aria2.update_only_files(task_id, only_files).await,
             BtBackendInner::Rqbit(r) => r.update_only_files(task_id, only_files).await,
         }
     }
 
     pub async fn try_rebind_by_info_hash(&self, task_id: &str, info_hash: &str) -> bool {
-        if let Some(inner) = self.inner.get() {
-            match inner {
+        if let Some(inner) = self.current_inner() {
+            match inner.as_ref() {
                 BtBackendInner::Aria2 { aria2, .. } => {
                     aria2.try_rebind_by_info_hash(task_id, info_hash).await
                 }
@@ -1558,31 +1607,34 @@ impl BtBackend {
     }
 
     pub async fn prune_orphan_gids(&self, known_info_hashes: &HashSet<String>) {
-        if let Some(BtBackendInner::Aria2 { aria2, .. }) = self.inner.get() {
-            aria2.prune_orphan_gids(known_info_hashes).await;
+        if let Some(inner) = self.current_inner() {
+            if let BtBackendInner::Aria2 { aria2, .. } = inner.as_ref() {
+                aria2.prune_orphan_gids(known_info_hashes).await;
+            }
         }
     }
 
     pub async fn get_snapshot(&self, task_id: &str) -> Option<BtTaskSnapshot> {
-        let inner = self.inner.get()?;
-        match inner {
+        let inner = self.current_inner()?;
+        match inner.as_ref() {
             BtBackendInner::Aria2 { aria2, .. } => aria2.get_snapshot(task_id).await,
             BtBackendInner::Rqbit(r) => r.get_snapshot(task_id).await,
         }
     }
 
     pub async fn pause(&self, task_id: &str) -> Result<()> {
-        let Some(inner) = self.inner.get() else {
+        let Some(inner) = self.current_inner() else {
             return Ok(());
         };
-        match inner {
+        match inner.as_ref() {
             BtBackendInner::Aria2 { aria2, .. } => aria2.pause(task_id).await,
             BtBackendInner::Rqbit(r) => r.pause(task_id).await,
         }
     }
 
     pub async fn resume(&self, task_id: &str) -> Result<bool> {
-        match self.ensure_started().await? {
+        let inner = self.ensure_started().await?;
+        match inner.as_ref() {
             BtBackendInner::Aria2 { aria2, .. } => aria2.resume(task_id).await,
             BtBackendInner::Rqbit(r) => r.resume(task_id).await,
         }
@@ -1598,10 +1650,10 @@ impl BtBackend {
         info_hash: Option<&str>,
         delete_files: bool,
     ) -> Result<()> {
-        let Some(inner) = self.inner.get() else {
+        let Some(inner) = self.current_inner() else {
             return Ok(());
         };
-        match inner {
+        match inner.as_ref() {
             BtBackendInner::Aria2 { aria2, .. } => {
                 aria2.delete(task_id, info_hash, delete_files).await
             }
@@ -1610,8 +1662,15 @@ impl BtBackend {
     }
 
     pub async fn stop(&self) {
-        if let Some(inner) = self.inner.get() {
-            match inner {
+        let _guard = self.init_lock.lock().await;
+        let taken = {
+            self.inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        };
+        if let Some(inner) = taken {
+            match inner.as_ref() {
                 BtBackendInner::Aria2 { aria2, .. } => aria2.stop().await,
                 BtBackendInner::Rqbit(r) => r.stop().await,
             }

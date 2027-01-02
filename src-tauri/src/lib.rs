@@ -1,5 +1,5 @@
 use axum::extract::State as AxumState;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{header::ORIGIN, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
@@ -29,12 +29,14 @@ const EXTENSION_BRIDGE_PORT: u16 = 16889;
 
 struct AppState {
     manager: Arc<DownloadManager>,
+    pending_open_args: Arc<StdMutex<Vec<String>>>,
 }
 
 #[derive(Clone)]
 struct BridgeState {
     manager: Arc<DownloadManager>,
     app: AppHandle,
+    web_origin_rate: Arc<StdMutex<(Instant, u32)>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +72,20 @@ struct BridgeAddTaskRequest {
     /// Optional known file size in bytes (from browser extension chrome.downloads.onDeterminingFilename).
     #[serde(default)]
     file_size: Option<u64>,
+}
+
+#[tauri::command]
+fn frontend_ready(app: AppHandle, state: State<'_, AppState>) {
+    let args = {
+        let mut guard = state
+            .pending_open_args
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if !args.is_empty() {
+        handle_external_args(&app, &args);
+    }
 }
 
 #[tauri::command]
@@ -370,11 +386,10 @@ async fn check_for_updates(
 ) -> Result<pikrush_core::UpdateCheckResult, String> {
     let settings = state.manager.get_settings().await;
     let proxy_opt = (!settings.bt_proxy_url.trim().is_empty()).then_some(settings.bt_proxy_url.trim());
-    let client = pikrush_core::http_engine::build_http_client_with_proxy(
-        &settings.user_agent,
-        proxy_opt,
-    )
-    .unwrap_or_else(|_| state.manager.http_client());
+    let client = state
+        .manager
+        .get_h2_client(&settings.user_agent, proxy_opt)
+        .await;
     pikrush_core::updater::check_for_updates(
         &client,
         &settings,
@@ -393,11 +408,10 @@ async fn install_online_update(
 ) -> Result<(), String> {
     let settings = state.manager.get_settings().await;
     let proxy_opt = (!settings.bt_proxy_url.trim().is_empty()).then_some(settings.bt_proxy_url.trim());
-    let client = pikrush_core::http_engine::build_parallel_download_client(
-        &settings.user_agent,
-        proxy_opt,
-    )
-    .unwrap_or_else(|_| state.manager.http_client());
+    let client = state
+        .manager
+        .get_parallel_client(&settings.user_agent, proxy_opt)
+        .await;
     let app_for_prog = app.clone();
     let installer_path = pikrush_core::updater::download_update_installer(
         client,
@@ -481,10 +495,34 @@ fn format_speed_short(bps: u64) -> String {
     }
 }
 
+/// Returns true when the bridge request comes from a trusted browser extension, local app, or
+/// userscript/native caller (no Origin header). Arbitrary external websites return false.
+fn is_trusted_bridge_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let lower = origin.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "null"
+        || lower.starts_with("chrome-extension://")
+        || lower.starts_with("moz-extension://")
+        || lower.starts_with("edge-extension://")
+        || lower.starts_with("extension://")
+        || lower.starts_with("tauri://")
+        || lower.starts_with("http://tauri.localhost")
+        || lower.starts_with("https://tauri.localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+}
+
 /// Built-in localhost RPC bridge (http://127.0.0.1:16889) for the PikRush Chrome/Edge sniffer extension.
 fn spawn_extension_bridge(app: AppHandle, manager: Arc<DownloadManager>) {
     tauri::async_runtime::spawn(async move {
-        let state = BridgeState { manager, app };
+        let state = BridgeState {
+            manager,
+            app,
+            web_origin_rate: Arc::new(StdMutex::new((Instant::now(), 0))),
+        };
 
         let cors = CorsLayer::new()
             .allow_origin(Any)
@@ -660,16 +698,16 @@ async fn bridge_yt_prewarm(
 }
 
 async fn bridge_ping(AxumState(state): AxumState<BridgeState>) -> impl IntoResponse {
-    let snap = state.manager.snapshot().await;
+    let stats = state.manager.quick_stats().await;
     Json(serde_json::json!({
         "ok": true,
         "app": "PikRush",
         "version": env!("CARGO_PKG_VERSION"),
-        "active_count": snap.stats.active_count,
-        "download_speed": snap.stats.download_speed,
-        "dht_peers": snap.stats.dht_peers,
-        "bt_engine": snap.stats.bt_engine_name,
-        "cf_worker_active": snap.stats.cf_worker_active,
+        "active_count": stats.active_count,
+        "download_speed": stats.download_speed,
+        "dht_peers": stats.dht_peers,
+        "bt_engine": stats.bt_engine_name,
+        "cf_worker_active": stats.cf_worker_active,
     }))
 }
 
@@ -679,8 +717,34 @@ async fn bridge_snapshot(AxumState(state): AxumState<BridgeState>) -> impl IntoR
 
 async fn bridge_add_task(
     AxumState(state): AxumState<BridgeState>,
-    Json(req): Json<BridgeAddTaskRequest>,
+    headers: HeaderMap,
+    Json(mut req): Json<BridgeAddTaskRequest>,
 ) -> impl IntoResponse {
+    // Defense-in-depth: arbitrary external websites calling localhost:16889 cannot start silent
+    // background downloads or flood the desktop app — enforce rate limiting and always require confirmation.
+    if !is_trusted_bridge_origin(&headers) {
+        let mut rate = state
+            .web_origin_rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if rate.0.elapsed() >= Duration::from_secs(60) {
+            rate.0 = Instant::now();
+            rate.1 = 0;
+        }
+        if rate.1 >= 15 {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "外部网页请求过于频繁，请稍后再试"
+                })),
+            )
+                .into_response();
+        }
+        rate.1 += 1;
+        req.prompt_confirm = true;
+    }
+
     if req.task.duplicate_policy.is_none() {
         let duplicates = state.manager.find_duplicates(&req.task.source).await;
         if !duplicates.is_empty() {
@@ -837,8 +901,28 @@ fn setup_system_tray(app: &tauri::App, manager: Arc<DownloadManager>) -> tauri::
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn GetClipboardSequenceNumber() -> u32;
+}
+
+/// On Windows, reads the lock-free Win32 clipboard sequence counter without opening the clipboard
+/// handle (zero interference with Excel/Photoshop/IDEs while idle).
+fn clipboard_sequence_number() -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(unsafe { GetClipboardSequenceNumber() })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 fn spawn_clipboard_watcher(app_handle: AppHandle, manager: Arc<DownloadManager>) {
     tauri::async_runtime::spawn(async move {
+        let mut last_seq = clipboard_sequence_number();
         let mut last_seen = app_handle.clipboard().read_text().unwrap_or_default();
         let mut interval = tokio::time::interval(Duration::from_millis(600));
 
@@ -847,6 +931,13 @@ fn spawn_clipboard_watcher(app_handle: AppHandle, manager: Arc<DownloadManager>)
             let (clipboard_monitor, clipboard_auto_popup) = manager.clipboard_flags();
             if !clipboard_monitor {
                 continue;
+            }
+
+            if let Some(seq) = clipboard_sequence_number() {
+                if last_seq == Some(seq) {
+                    continue;
+                }
+                last_seq = Some(seq);
             }
 
             let Ok(text) = app_handle.clipboard().read_text() else {
@@ -936,14 +1027,23 @@ pub fn run() {
             // Start built-in browser extension & single-instance RPC bridge on 127.0.0.1:16889
             spawn_extension_bridge(app.handle().clone(), manager.clone());
 
-            // If launched directly by double-clicking a `.torrent` or clicking a `magnet:` link,
-            // forward those arguments right after the WebView mounts
+            // Store cold-start `.torrent` / `magnet:` arguments so `frontend_ready` drains them the
+            // instant React listeners mount (with a 3s safety fallback if WebView loads unusually slowly).
+            let pending_open_args = Arc::new(StdMutex::new(openable_args.clone()));
             if !openable_args.is_empty() {
                 let app_init = app.handle().clone();
-                let args_init = openable_args.clone();
+                let pending_fallback = pending_open_args.clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(1400)).await;
-                    handle_external_args(&app_init, &args_init);
+                    tokio::time::sleep(Duration::from_millis(3000)).await;
+                    let remaining = {
+                        let mut guard = pending_fallback
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *guard)
+                    };
+                    if !remaining.is_empty() {
+                        handle_external_args(&app_init, &remaining);
+                    }
                 });
             }
 
@@ -1075,7 +1175,10 @@ pub fn run() {
             spawn_clipboard_watcher(app.handle().clone(), manager.clone());
 
             info!("PikRush Tauri desktop application initialized");
-            app.manage(AppState { manager });
+            app.manage(AppState {
+                manager,
+                pending_open_args,
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1099,6 +1202,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            frontend_ready,
             get_snapshot,
             check_duplicates,
             add_tasks,

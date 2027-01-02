@@ -1656,7 +1656,24 @@
     }
   }
 
+  let observedVideoEl = null;
+  const videoResizeObserver =
+    typeof ResizeObserver === "function"
+      ? new ResizeObserver(() => schedulePositionUpdate())
+      : null;
+
+  let posRafPending = false;
+  function schedulePositionUpdate() {
+    if (posRafPending || document.hidden) return;
+    posRafPending = true;
+    requestAnimationFrame(() => {
+      posRafPending = false;
+      updatePosition();
+    });
+  }
+
   function updatePosition() {
+    if (document.hidden) return;
     if (location.href !== lastHref) handleRouteChange();
     if (!showFloatingBar || document.fullscreenElement) {
       if (hostEl) hostEl.style.display = "none";
@@ -1666,6 +1683,11 @@
 
     const v = findPrimaryVideo();
     activeVideo = v;
+    if (videoResizeObserver && v !== observedVideoEl) {
+      if (observedVideoEl) videoResizeObserver.unobserve(observedVideoEl);
+      if (v) videoResizeObserver.observe(v);
+      observedVideoEl = v;
+    }
 
     if (!v) {
       reportActiveStateToBackground(null, [], tabMediaItems);
@@ -1757,11 +1779,84 @@
     },
     true
   );
-  document.addEventListener("fullscreenchange", updatePosition);
 
-  window.addEventListener("scroll", updatePosition, { passive: true });
-  window.addEventListener("resize", updatePosition, { passive: true });
-  setTimeout(scanFileLinks, 350);
-  setInterval(scanFileLinks, 2200);
-  setInterval(updatePosition, 800);
+  // Event-driven DOM observation (replaces continuous setInterval scanning on idle text pages)
+  let linkScanTimer = null;
+  function scheduleLinkScan() {
+    if (document.hidden || linkScanTimer) return;
+    linkScanTimer = setTimeout(() => {
+      linkScanTimer = null;
+      if (!document.hidden) scanFileLinks();
+    }, 650);
+  }
+
+  function startDomObserver() {
+    if (!document.body || typeof MutationObserver !== "function") return;
+    const mo = new MutationObserver((mutations) => {
+      if (document.hidden) return;
+      let sawAnchorOrContainer = false;
+      let sawVideo = false;
+      for (let i = 0; i < mutations.length; i++) {
+        const added = mutations[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {
+          const n = added[j];
+          if (n.nodeType !== 1) continue;
+          const tag = n.tagName;
+          if (tag === "VIDEO") {
+            sawVideo = true;
+          } else if (tag === "A") {
+            sawAnchorOrContainer = true;
+          } else if (n.childElementCount > 0) {
+            if (!sawVideo && n.querySelector && n.querySelector("video")) sawVideo = true;
+            sawAnchorOrContainer = true;
+          }
+          if (sawVideo && sawAnchorOrContainer) break;
+        }
+        if (sawVideo && sawAnchorOrContainer) break;
+      }
+      if (sawVideo) schedulePositionUpdate();
+      if (sawAnchorOrContainer && IS_TOP_FRAME) scheduleLinkScan();
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+  }
+
+  if (document.body) {
+    startDomObserver();
+  } else {
+    document.addEventListener("DOMContentLoaded", startDomObserver, { once: true });
+  }
+
+  document.addEventListener("fullscreenchange", schedulePositionUpdate);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      schedulePositionUpdate();
+      if (IS_TOP_FRAME) scheduleLinkScan();
+    }
+  });
+  // React immediately to video play/loadedmetadata/resize events (capture phase catches shadow/nested videos)
+  document.addEventListener("play", schedulePositionUpdate, true);
+  document.addEventListener("loadedmetadata", schedulePositionUpdate, true);
+
+  window.addEventListener("scroll", schedulePositionUpdate, { passive: true });
+  window.addEventListener("resize", schedulePositionUpdate, { passive: true });
+  setTimeout(() => {
+    if (!document.hidden) {
+      scanFileLinks();
+      updatePosition();
+    }
+  }, 350);
+
+  // Lightweight visibility-aware heartbeat: zero reflows on background tabs or non-video article pages
+  setInterval(() => {
+    if (document.hidden) return;
+    if (location.href !== lastHref) {
+      handleRouteChange();
+      scheduleLinkScan();
+      schedulePositionUpdate();
+      return;
+    }
+    if (activeVideo || tabMediaItems.length > 0 || document.getElementsByTagName("video").length > 0) {
+      updatePosition();
+    }
+  }, 1500);
 })();
